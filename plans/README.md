@@ -13,7 +13,7 @@ manifest, no tests. Audit was `quick`-effort, scoped to both files directly
 
 | Plan | Title | Priority | Effort | Depends on | Status |
 |------|-------|----------|--------|------------|--------|
-| 001  | Remove hardcoded bearer token and PII from source | P1 | S | — | TODO |
+| 001  | Remove hardcoded bearer token and PII from source | P1 | S | — | DONE |
 
 ## Dependency notes
 
