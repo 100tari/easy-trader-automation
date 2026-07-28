@@ -153,6 +153,29 @@ async def send_order(session, order_spec, label=""):
 
 
 # ---------------------------------------------------------------------------
+# Response classification
+# ---------------------------------------------------------------------------
+
+ACCEPT_ID_FIELDS = ("id", "orderId", "order_id")
+
+# ASSUMPTION — not yet verified against real captured responses from this
+# broker. Both this and ACCEPT_ID_FIELDS above need correcting from the
+# first real run's logged raw response bodies (see log_attempt).
+NOT_YET_OPEN_MARKERS = ("market", "not open", "closed")
+
+
+def classify_response(status, data):
+    """Returns "accepted" | "not_yet_open" | "real_failure"."""
+    if status is not None and 200 <= status < 300 and isinstance(data, dict):
+        if any(field in data for field in ACCEPT_ID_FIELDS):
+            return "accepted"
+    text = str(data).lower() if data is not None else ""
+    if any(marker in text for marker in NOT_YET_OPEN_MARKERS):
+        return "not_yet_open"
+    return "real_failure"
+
+
+# ---------------------------------------------------------------------------
 # Rate-limited pacing loop
 # ---------------------------------------------------------------------------
 
