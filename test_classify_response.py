@@ -38,6 +38,12 @@ class TestClassifyResponse(unittest.TestCase):
     def test_empty_dict_is_real_failure(self):
         self.assertEqual(classify_response(400, {}), "real_failure")
 
+    def test_accepted_takes_precedence_over_not_yet_open_marker(self):
+        self.assertEqual(
+            classify_response(200, {"id": 1, "note": "market open"}),
+            "accepted",
+        )
+
 
 if __name__ == "__main__":
     unittest.main()
