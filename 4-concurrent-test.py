@@ -11,6 +11,7 @@ Precision-timed order submission script.
 import asyncio
 import aiohttp
 import time
+import json
 import os
 from datetime import datetime, timedelta, timezone
 
@@ -119,6 +120,16 @@ def sleep_until(target_epoch_time, spin_wait_window=0.015):
             return
 
 
+def _epoch_today_at(time_str):
+    now = datetime.now()
+    h, m, s_ms = time_str.split(":")[0], time_str.split(":")[1], time_str.split(":")[2]
+    s, ms = s_ms.split(".")
+    target_dt = now.replace(hour=int(h), minute=int(m), second=int(s), microsecond=int(ms) * 1000)
+    if target_dt < now:
+        target_dt += timedelta(days=1)
+    return target_dt.timestamp()
+
+
 # ---------------------------------------------------------------------------
 # Order construction + sending
 # ---------------------------------------------------------------------------
@@ -173,6 +184,25 @@ def classify_response(status, data):
     if any(marker in text for marker in NOT_YET_OPEN_MARKERS):
         return "not_yet_open"
     return "real_failure"
+
+
+# ---------------------------------------------------------------------------
+# Structured logging (one JSONL file per day, under logs/ — gitignored)
+# ---------------------------------------------------------------------------
+
+def log_attempt(label, wall_send_time, rtt, status, data, classification):
+    os.makedirs("logs", exist_ok=True)
+    entry = {
+        "label": label,
+        "wall_time": datetime.fromtimestamp(wall_send_time).isoformat(timespec="milliseconds"),
+        "rtt_ms": round(rtt * 1000, 1),
+        "status": status,
+        "classification": classification,
+        "response": data,
+    }
+    date_str = datetime.now().strftime("%Y-%m-%d")
+    with open(f"logs/run-{date_str}.jsonl", "a") as f:
+        f.write(json.dumps(entry, ensure_ascii=False) + "\n")
 
 
 # ---------------------------------------------------------------------------
