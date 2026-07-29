@@ -221,9 +221,16 @@ async def run_open_window(session, target_epoch, orders):
         elif classification == "not_yet_open":
             pass  # expected pre-open, not a failure
         else:
-            consecutive_real_failures += 1
+            if wall_send_time >= target_epoch:
+                consecutive_real_failures += 1
+            # else: pre-open real_failure — still logged below for later marker
+            # calibration, but can't trip the breaker before the market has even
+            # opened; we can't yet tell a genuine API problem from a marker miss.
 
-        log_attempt(label, wall_send_time, rtt, status, data, classification)
+        try:
+            log_attempt(label, wall_send_time, rtt, status, data, classification)
+        except Exception as e:
+            print(f"[{label}] log_attempt failed (order sending continues): {e}")
 
         order_idx += 1
         sent_count += 1
