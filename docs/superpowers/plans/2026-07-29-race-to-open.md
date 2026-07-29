@@ -26,13 +26,13 @@
 
 **Interfaces:** none.
 
-- [ ] **Step 1: Check whether the hardcoded token is still present**
+- [x] **Step 1: Check whether the hardcoded token is still present**
 
 Run: `grep -n '"authorization"' 4-concurrent-test.py`
 
 Expected: the line shows a variable/expression (e.g. reads from `os.environ`), **not** a literal string starting with `"Bearer ey`.
 
-- [ ] **Step 2: Gate on the result**
+- [x] **Step 2: Gate on the result**
 
 If the grep output still shows a literal `"Bearer ey..."` string: **STOP.** Do not proceed to Task 2 or any later task in this plan. Either execute `plans/001-secure-auth-token.md` first, or get explicit confirmation from the user that they accept a live token entering git history before continuing. This is not optional — it's the difference between a rotatable mistake and a permanent one.
 
@@ -49,7 +49,7 @@ If the grep output shows the token is already externalized (plan 001 has landed)
 **Interfaces:**
 - Produces: `classify_response(status: int | None, data) -> str`, returning one of `"accepted"`, `"not_yet_open"`, `"real_failure"`. Also produces module-level `ACCEPT_ID_FIELDS` and `NOT_YET_OPEN_MARKERS` tuples in `4-concurrent-test.py`. Task 4 (`run_open_window`) consumes this function by name.
 
-- [ ] **Step 1: Write the failing test**
+- [x] **Step 1: Write the failing test**
 
 Create `test_classify_response.py`:
 
@@ -101,13 +101,13 @@ if __name__ == "__main__":
 
 Note the `os.environ.setdefault("EASYTRADER_BEARER_TOKEN", ...)` before importing the module — plan 001 makes the module raise `SystemExit` at import time if that variable is unset, which would otherwise crash test collection.
 
-- [ ] **Step 2: Run test to verify it fails**
+- [x] **Step 2: Run test to verify it fails**
 
 Run: `python3 -m unittest test_classify_response.py -v`
 
 Expected: FAIL/ERROR — `AttributeError: module 'concurrent_test_module' has no attribute 'classify_response'` (the function doesn't exist yet).
 
-- [ ] **Step 3: Write the implementation**
+- [x] **Step 3: Write the implementation**
 
 In `4-concurrent-test.py`, insert this new section immediately after the `send_order` function (after the current line 138) and before the `# Rate-limited pacing loop` comment block:
 
@@ -135,13 +135,13 @@ def classify_response(status, data):
     return "real_failure"
 ```
 
-- [ ] **Step 4: Run test to verify it passes**
+- [x] **Step 4: Run test to verify it passes**
 
 Run: `python3 -m unittest test_classify_response.py -v`
 
 Expected: PASS, 8 tests, 0 failures.
 
-- [ ] **Step 5: Commit**
+- [x] **Step 5: Commit**
 
 ```bash
 git add 4-concurrent-test.py test_classify_response.py
@@ -159,7 +159,7 @@ git commit -m "feat: add classify_response for accepted/not_yet_open/real_failur
 - Consumes: nothing from Task 2.
 - Produces: `_epoch_today_at(time_str: str) -> float` and `log_attempt(label: str, wall_send_time: float, rtt: float, status, data, classification: str) -> None`. Task 4 consumes both by name.
 
-- [ ] **Step 1: Add `_epoch_today_at`**
+- [x] **Step 1: Add `_epoch_today_at`**
 
 Insert near the top of the file, directly after the `sleep_until` function (after current line 105):
 
@@ -176,7 +176,7 @@ def _epoch_today_at(time_str):
 
 This is a straight extraction of the existing inline logic currently in `main` (the day-rollover handling is identical) — it doesn't change behavior, just makes it reusable for two different time strings later.
 
-- [ ] **Step 2: Add `log_attempt`, right after the `classify_response` section added in Task 2**
+- [x] **Step 2: Add `log_attempt`, right after the `classify_response` section added in Task 2**
 
 ```python
 # ---------------------------------------------------------------------------
@@ -204,19 +204,19 @@ def log_attempt(label, wall_send_time, rtt, status, data, classification):
 
 Add `import json` and `import os` to the top of the file alongside the existing `import asyncio` / `import aiohttp` / `import time` lines (current lines 10-13).
 
-- [ ] **Step 3: Verify the file still compiles**
+- [x] **Step 3: Verify the file still compiles**
 
 Run: `python3 -m py_compile 4-concurrent-test.py`
 
 Expected: exit 0, no output. (These are additive changes — nothing calls the new functions yet, so behavior is unchanged; this step only confirms no syntax errors.)
 
-- [ ] **Step 4: Run the Task 2 test suite again to confirm nothing broke**
+- [x] **Step 4: Run the Task 2 test suite again to confirm nothing broke**
 
 Run: `python3 -m unittest test_classify_response.py -v`
 
 Expected: PASS, 8 tests, 0 failures (unaffected by this task's additions).
 
-- [ ] **Step 5: Commit**
+- [x] **Step 5: Commit**
 
 ```bash
 git add 4-concurrent-test.py
@@ -238,7 +238,7 @@ This is one task, not split further, because `main()` currently depends on `chec
 - Consumes: `classify_response` (Task 2), `_epoch_today_at` and `log_attempt` (Task 3), and the existing unchanged `sleep_until`, `send_order`, `ORDERS_TO_PLACE`.
 - Produces: `run_open_window(session, target_epoch, orders) -> (sent_count: int, accepted_count: int)`, and a rewired `main()`. Nothing later in this plan consumes these further — this is the last functional task.
 
-- [ ] **Step 1: Update the module docstring**
+- [x] **Step 1: Update the module docstring**
 
 It's the first thing in the file (lines 1-8 originally — still accurate since nothing before it has changed yet). Replace:
 
@@ -276,7 +276,7 @@ Race-to-open order submission script.
 """
 ```
 
-- [ ] **Step 2: Replace the config globals**
+- [x] **Step 2: Replace the config globals**
 
 Locate it: `grep -n "TARGET_TIME_STR\|RUN_DURATION_SEC\|REQUESTS_PER_SECOND" 4-concurrent-test.py` (originally lines 36-38). Replace:
 
@@ -299,11 +299,11 @@ TAIL_MIN_SECONDS = 1.0               # floor for the post-open grace window befo
 
 Leave `ORDERS_TO_PLACE` (current lines 40-45) untouched.
 
-- [ ] **Step 3: Delete `check_clock`**
+- [x] **Step 3: Delete `check_clock`**
 
 Locate it: `grep -n "Clock check\|async def check_clock" 4-concurrent-test.py`. Delete the `# Clock check ...` header comment block immediately above it and the entire `check_clock` function body (originally lines 47-87 — see the note under "Files" above about why not to trust that number directly). Nothing else references `check_clock` after this task's `main()` rewrite in Step 5, so this is safe to remove outright.
 
-- [ ] **Step 4: Delete `paced_run`, add `run_open_window` in its place**
+- [x] **Step 4: Delete `paced_run`, add `run_open_window` in its place**
 
 Locate it: `grep -n "Rate-limited pacing loop\|async def paced_run" 4-concurrent-test.py`. Delete that header comment and the entire `paced_run` function (originally lines 141-166). Replace with:
 
@@ -365,7 +365,7 @@ async def run_open_window(session, target_epoch, orders):
     return sent_count, accepted_count
 ```
 
-- [ ] **Step 5: Rewire `main`**
+- [x] **Step 5: Rewire `main`**
 
 Locate it: `grep -n "^async def main" 4-concurrent-test.py` (originally lines 173-199). Replace the whole function with:
 
@@ -383,25 +383,25 @@ async def main():
         print(f"Done. Sent {sent_count}, accepted {accepted_count}/{ORDER_CAP} cap.")
 ```
 
-- [ ] **Step 6: Verify the file compiles**
+- [x] **Step 6: Verify the file compiles**
 
 Run: `python3 -m py_compile 4-concurrent-test.py`
 
 Expected: exit 0, no output.
 
-- [ ] **Step 7: Verify no dangling references to deleted names**
+- [x] **Step 7: Verify no dangling references to deleted names**
 
 Run: `grep -n "check_clock\|paced_run\|TARGET_TIME_STR\|RUN_DURATION_SEC\|REQUESTS_PER_SECOND" 4-concurrent-test.py`
 
 Expected: no matches.
 
-- [ ] **Step 8: Re-run the Task 2 test suite**
+- [x] **Step 8: Re-run the Task 2 test suite**
 
 Run: `python3 -m unittest test_classify_response.py -v`
 
 Expected: PASS, 8 tests, 0 failures — this task didn't touch `classify_response`.
 
-- [ ] **Step 9: Manual trace (no live broker available outside real market hours — this replaces an automated integration test)**
+- [x] **Step 9: Manual trace (no live broker available outside real market hours — this replaces an automated integration test)**
 
 Trace `run_open_window` by hand against each scenario and confirm the code produces the stated result:
 - All responses classify `not_yet_open`, then eventually `accepted` × 8 → loop stops at Step 1's "Order cap reached" branch, `accepted_count == 8`.
@@ -409,7 +409,7 @@ Trace `run_open_window` by hand against each scenario and confirm the code produ
 - Wall clock passes `target_epoch + tail` with zero accepted and failures below threshold → loop stops at the tail-window branch.
 - Zero RTT samples ever recorded (`latest_rtt` stays `None`) → confirm `tail` falls back to `TAIL_MIN_SECONDS` rather than raising (guards against `2 * None`).
 
-- [ ] **Step 10: Commit**
+- [x] **Step 10: Commit**
 
 ```bash
 git add 4-concurrent-test.py
@@ -424,31 +424,31 @@ git commit -m "feat: replace fixed-duration pacing with rate-capped retry loop t
 
 **Interfaces:** none.
 
-- [ ] **Step 1: Full syntax check**
+- [x] **Step 1: Full syntax check**
 
 Run: `python3 -m py_compile 4-concurrent-test.py`
 
 Expected: exit 0.
 
-- [ ] **Step 2: Full test suite**
+- [x] **Step 2: Full test suite**
 
 Run: `python3 -m unittest test_classify_response.py -v`
 
 Expected: PASS, 8 tests, 0 failures.
 
-- [ ] **Step 3: Confirm scope boundaries held**
+- [x] **Step 3: Confirm scope boundaries held**
 
 Run: `git diff --stat main -- clock_test.py` (or `git log --stat` if this is the first commit range) — expect no output / no changes to `clock_test.py`.
 
 Run: `grep -n "ORDERS_TO_PLACE\s*=" -A6 4-concurrent-test.py` — expect the same 4 order entries as before this plan started (unchanged content), confirming `ORDERS_TO_PLACE` wasn't touched.
 
-- [ ] **Step 4: Confirm `logs/` is ignored**
+- [x] **Step 4: Confirm `logs/` is ignored**
 
 Run: `git check-ignore -v logs/run-test.jsonl 2>/dev/null || (mkdir -p logs && touch logs/run-test.jsonl && git check-ignore -v logs/run-test.jsonl && rm logs/run-test.jsonl)`
 
 Expected: prints a match against the root `.gitignore`'s `logs/` line, confirming the log files this plan produces won't accidentally get committed.
 
-- [ ] **Step 5: Report completion**
+- [x] **Step 5: Report completion**
 
 No commit needed for this task (verification only). Summarize to the user:
 - All tasks done.
