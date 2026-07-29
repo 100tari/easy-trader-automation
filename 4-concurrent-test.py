@@ -1,10 +1,20 @@
 """
-Precision-timed order submission script.
-- Target: 08:44:59.000 local time
-- Runs for 2 seconds, respecting the configured rate limit
-- Uses a coarse-sleep + spin-wait hybrid for precision
-- Reports clock offset for reference only (not used as a correction, since
-  Date-header-based offset has ~1s quantization noise - see notes below)
+Race-to-open order submission script.
+- Sends continuously from RAMP_START_TIME through a tail window past
+  TARGET_OPEN_TIME, at a fixed rate (SAFE_RATE_PER_SEC) - no separate probe
+  phase, no single calibrated burst instant. Every attempt is a real order
+  submission; pre-open attempts are expected to come back "not yet open".
+- Uses a coarse-sleep + spin-wait hybrid (sleep_until) once, to land
+  precisely on RAMP_START_TIME. Pacing between attempts after that uses
+  plain asyncio.sleep - see docs/superpowers/specs/2026-07-29-race-to-open-design.md
+  for why loop.call_at/the event loop's own clock is deliberately not used
+  for the wall-clock target times here.
+- Stops on whichever comes first: ORDER_CAP confirmed-accepted orders,
+  MAX_CONSECUTIVE_REAL_FAILURES real (non "not-yet-open") failures in a
+  row, or the tail window past TARGET_OPEN_TIME elapsing.
+- Logs every attempt to logs/run-<date>.jsonl for manual cross-day tuning
+  against the queue position observed in the broker's own app (not
+  available programmatically).
 - Requires EASYTRADER_BEARER_TOKEN environment variable (see .env.example)
 """
 
@@ -13,7 +23,7 @@ import aiohttp
 import time
 import json
 import os
-from datetime import datetime, timedelta, timezone
+from datetime import datetime, timedelta
 
 # ---------------------------------------------------------------------------
 # TOKEN SETUP
@@ -48,9 +58,12 @@ HEADERS = {
     # "national-id": "...",
 }
 
-TARGET_TIME_STR = "08:44:57.500"   # local system time to begin sending
-RUN_DURATION_SEC = 1.0            # how long to keep sending after target time
-REQUESTS_PER_SECOND = 30          # <-- set to your broker's documented rate limit
+RAMP_START_TIME = "08:44:57.500"   # start of continuous retry attempts
+TARGET_OPEN_TIME = "08:45:00.000"  # true market open (server-side)
+SAFE_RATE_PER_SEC = 30              # confirmed safe pre-open by real-world testing; applies to ALL attempts
+ORDER_CAP = 8                        # stop once this many orders are CONFIRMED ACCEPTED
+MAX_CONSECUTIVE_REAL_FAILURES = 5   # circuit breaker - "not_yet_open" does NOT count toward this
+TAIL_MIN_SECONDS = 1.0               # floor for the post-open grace window before any RTT sample exists
 
 ORDERS_TO_PLACE = [
     {"symbolIsin": "IRO7BTSP0001", "symbolName": "بتیس", "price": 2413, "quantity": 100000, "side": 0},
@@ -58,49 +71,6 @@ ORDERS_TO_PLACE = [
     {"symbolIsin": "IRO7BTSP0001", "symbolName": "بتیس", "price": 2413, "quantity": 100000, "side": 0},
     {"symbolIsin": "IRO7BTSP0001", "symbolName": "بتیس", "price": 2413, "quantity": 100000, "side": 0},
 ]
-
-# ---------------------------------------------------------------------------
-# Clock check (reference only — see notes in previous discussion about
-# Date-header quantization). Not used to shift the sleep target automatically.
-# ---------------------------------------------------------------------------
-
-async def check_clock(session, url, samples=6):
-    measurements = []
-    for _ in range(samples):
-        t0 = time.perf_counter()
-        wall_t0 = time.time()
-        try:
-            async with session.head(url) as resp:
-                date_header = resp.headers.get("Date")
-        except Exception:
-            async with session.get(url) as resp:
-                date_header = resp.headers.get("Date")
-        t1 = time.perf_counter()
-        rtt = t1 - t0
-
-        if date_header:
-            server_time = datetime.strptime(date_header, "%a, %d %b %Y %H:%M:%S %Z") \
-                .replace(tzinfo=timezone.utc).timestamp()
-            estimated_server_at_t1 = server_time + rtt / 2
-            local_at_t1 = wall_t0 + rtt
-            offset = estimated_server_at_t1 - local_at_t1
-            measurements.append((offset, rtt))
-        await asyncio.sleep(0.15)
-
-    if not measurements:
-        print("Clock check: no usable samples (Date header missing / cached responses).")
-        return None
-
-    measurements.sort(key=lambda m: m[1])
-    best = measurements[:3]
-    avg_offset = sum(m[0] for m in best) / len(best)
-    avg_rtt = sum(m[1] for m in best) / len(best)
-    max_rtt = max(m[1] for m in measurements)
-
-    print(f"Clock check: offset ≈ {avg_offset*1000:.0f}ms (±1s uncertainty, reference only), "
-          f"best RTT ≈ {avg_rtt*1000:.0f}ms, worst RTT ≈ {max_rtt*1000:.0f}ms")
-    return avg_rtt, max_rtt
-
 
 # ---------------------------------------------------------------------------
 # High-precision sleep until a target time
@@ -206,31 +176,60 @@ def log_attempt(label, wall_send_time, rtt, status, data, classification):
 
 
 # ---------------------------------------------------------------------------
-# Rate-limited pacing loop
+# Continuous rate-capped retry loop through the open boundary
 # ---------------------------------------------------------------------------
 
-async def paced_run(session, duration_sec, requests_per_sec, orders):
-    interval = 1.0 / requests_per_sec
-    start = time.perf_counter()
-    end = start + duration_sec
-    next_send = start
-    tasks = []
+async def run_open_window(session, target_epoch, orders):
+    interval = 1.0 / SAFE_RATE_PER_SEC
+    next_send = time.perf_counter()
     order_idx = 0
     sent_count = 0
+    accepted_count = 0
+    consecutive_real_failures = 0
+    latest_rtt = None
 
-    while time.perf_counter() < end:
-        now = time.perf_counter()
-        if now >= next_send:
-            order_spec = orders[order_idx % len(orders)]
-            label = f"req#{sent_count+1}"
-            tasks.append(asyncio.create_task(send_order(session, order_spec, label)))
-            order_idx += 1
-            sent_count += 1
-            next_send += interval
+    while True:
+        now_wall = time.time()
+        tail = max(TAIL_MIN_SECONDS, 2 * latest_rtt) if latest_rtt else TAIL_MIN_SECONDS
+        if now_wall >= target_epoch + tail:
+            print(f"Tail window elapsed ({tail:.2f}s past target) — stopping.")
+            break
+        if accepted_count >= ORDER_CAP:
+            print(f"Order cap reached ({accepted_count}/{ORDER_CAP} accepted) — stopping.")
+            break
+        if consecutive_real_failures >= MAX_CONSECUTIVE_REAL_FAILURES:
+            print(f"{consecutive_real_failures} consecutive real failures — stopping.")
+            break
+
+        now_perf = time.perf_counter()
+        if now_perf < next_send:
+            await asyncio.sleep(next_send - now_perf)
+            continue
+
+        order_spec = orders[order_idx % len(orders)]
+        label = f"req#{sent_count + 1}"
+        wall_send_time = time.time()
+        t0 = time.perf_counter()
+        status, data = await send_order(session, order_spec, label)
+        rtt = time.perf_counter() - t0
+        latest_rtt = rtt
+
+        classification = classify_response(status, data)
+        if classification == "accepted":
+            accepted_count += 1
+            consecutive_real_failures = 0
+        elif classification == "not_yet_open":
+            pass  # expected pre-open, not a failure
         else:
-            await asyncio.sleep(max(0, next_send - now - 0.002))
+            consecutive_real_failures += 1
 
-    return await asyncio.gather(*tasks, return_exceptions=True)
+        log_attempt(label, wall_send_time, rtt, status, data, classification)
+
+        order_idx += 1
+        sent_count += 1
+        next_send += interval
+
+    return sent_count, accepted_count
 
 
 # ---------------------------------------------------------------------------
@@ -239,31 +238,15 @@ async def paced_run(session, duration_sec, requests_per_sec, orders):
 
 async def main():
     async with aiohttp.ClientSession() as session:
-        print("Checking clock / latency (reference only)...")
-        rtt_info = await check_clock(session, URL)
+        ramp_epoch = _epoch_today_at(RAMP_START_TIME)
+        target_epoch = _epoch_today_at(TARGET_OPEN_TIME)
 
-        # Compute target epoch time for today, local clock, no offset correction applied
-        now = datetime.now()
-        h, m, s_ms = TARGET_TIME_STR.split(":")[0], TARGET_TIME_STR.split(":")[1], TARGET_TIME_STR.split(":")[2]
-        s, ms = s_ms.split(".")
-        target_dt = now.replace(hour=int(h), minute=int(m), second=int(s), microsecond=int(ms) * 1000)
-        if target_dt < now:
-            target_dt += timedelta(days=1)
+        print(f"Waiting until ramp start {RAMP_START_TIME}...")
+        sleep_until(ramp_epoch)
 
-        target_epoch = target_dt.timestamp()
-        print(f"Target time: {target_dt.isoformat()} (local system clock, no offset correction applied)")
-
-        wait_seconds = target_epoch - time.time()
-        if wait_seconds < 0:
-            print("Warning: target time already passed for today — sending immediately.")
-        else:
-            print(f"Waiting {wait_seconds:.3f}s until target...")
-
-        sleep_until(target_epoch)
-
-        print(f"Target reached. Sending requests for {RUN_DURATION_SEC}s at {REQUESTS_PER_SECOND} req/s...")
-        results = await paced_run(session, RUN_DURATION_SEC, REQUESTS_PER_SECOND, ORDERS_TO_PLACE)
-        print(f"Done. Sent {len(results)} requests.")
+        print(f"Sending continuously at {SAFE_RATE_PER_SEC}/s until cap, failure breaker, or tail window ends...")
+        sent_count, accepted_count = await run_open_window(session, target_epoch, ORDERS_TO_PLACE)
+        print(f"Done. Sent {sent_count}, accepted {accepted_count}/{ORDER_CAP} cap.")
 
 
 if __name__ == "__main__":
