@@ -4,12 +4,15 @@ Run this any time to check how well your local clock is aligned to the
 broker's server clock, and how much round-trip latency to expect.
 """
 
+import os
 import asyncio
 import aiohttp
 import time
 from datetime import datetime, timezone
+from auth_helper import load_env
 
-URL = "https://api-mts.orbis.easytrader.ir/core/api/v2/order"
+load_env()
+URL = os.environ.get("URL", "https://api-mts.orbis.easytrader.ir/core/api/v2/order")
 SAMPLES = 10
 DELAY_BETWEEN_SAMPLES = 0.2  # seconds
 

@@ -1,20 +1,29 @@
 """
 Race-to-open order submission script.
 - Sends continuously from RAMP_START_TIME through a tail window past
-  TARGET_OPEN_TIME, at a fixed rate (SAFE_RATE_PER_SEC) - no separate probe
-  phase, no single calibrated burst instant. Every attempt is a real order
-  submission; pre-open attempts are expected to come back "not yet open".
+  TARGET_OPEN_TIME - no separate probe phase, no single calibrated burst
+  instant. Every attempt is a real order submission; pre-open attempts are
+  expected to come back "not yet open".
+- Send rate is shaped (BASE_RATE_PER_SEC -> PEAK_RATE_PER_SEC -> back down),
+  not flat, and sending does NOT wait for a request's response before the
+  next one is scheduled (see run_open_window docstring for why: with the
+  old wait-then-send pattern, the effective interval was
+  max(configured interval, RTT), which can make a single request "straddle"
+  a true acceptance window narrower than round-trip latency).
 - Uses a coarse-sleep + spin-wait hybrid (sleep_until) once, to land
-  precisely on RAMP_START_TIME. Pacing between attempts after that uses
+  precisely on RAMP_START_TIME. Pacing between send ticks after that uses
   plain asyncio.sleep - see docs/superpowers/specs/2026-07-29-race-to-open-design.md
   for why loop.call_at/the event loop's own clock is deliberately not used
   for the wall-clock target times here.
-- Stops on whichever comes first: ORDER_CAP confirmed-accepted orders,
-  MAX_CONSECUTIVE_REAL_FAILURES real (non "not-yet-open") failures in a
-  row, or the tail window past TARGET_OPEN_TIME elapsing.
-- Logs every attempt to logs/run-<date>.jsonl for manual cross-day tuning
-  against the queue position observed in the broker's own app (not
-  available programmatically).
+- Stops scheduling NEW sends on whichever comes first: ORDER_CAP confirmed-
+  accepted orders, MAX_CONSECUTIVE_REAL_FAILURES real (non "not-yet-open")
+  failures in a row, or the tail window past TARGET_OPEN_TIME elapsing --
+  then drains whatever's still in flight. Because sends don't wait for
+  responses, more than one in-flight request can land as "accepted" before
+  the cap is noticed; see handle_overfill().
+- Logs every attempt to logs/run-<date>.jsonl, plus one run_meta line per
+  invocation (ramp/target time, rates, cap) -- see analyze_logs.py for
+  turning several days of these into calibration numbers.
 - Requires EASYTRADER_BEARER_TOKEN environment variable (see .env.example)
 """
 
@@ -23,54 +32,125 @@ import aiohttp
 import time
 import json
 import os
+import argparse
+import pytse_client as tse
 from datetime import datetime, timedelta
 
 # ---------------------------------------------------------------------------
-# TOKEN SETUP
+# CONFIGURATION LOADING
 # ---------------------------------------------------------------------------
 
-BEARER_TOKEN = os.environ.get("EASYTRADER_BEARER_TOKEN")
-if not BEARER_TOKEN:
-    raise SystemExit(
-        "EASYTRADER_BEARER_TOKEN is not set. Copy .env.example to .env, "
-        "fill in the token, and export it (e.g. `export $(cat .env | xargs)`) "
-        "before running this script."
-    )
+from auth_helper import get_valid_token, load_env
 
-# ---------------------------------------------------------------------------
-# CONFIG
-# ---------------------------------------------------------------------------
+load_env()
 
-URL = "https://api-mts.orbis.easytrader.ir/core/api/v2/order"
+URL = os.environ.get("URL", "https://api-mts.orbis.easytrader.ir/core/api/v2/order")
+RAMP_START_TIME = os.environ.get("RAMP_START_TIME", "08:44:57.500")
+TARGET_OPEN_TIME = os.environ.get("TARGET_OPEN_TIME", "08:45:00.000")
+SAFE_RATE_PER_SEC = float(os.environ.get("SAFE_RATE_PER_SEC", "30"))
+ORDER_CAP = int(os.environ.get("ORDER_CAP", "8"))
+MAX_CONSECUTIVE_REAL_FAILURES = int(os.environ.get("MAX_CONSECUTIVE_REAL_FAILURES", "5"))
+TAIL_MIN_SECONDS = float(os.environ.get("TAIL_MIN_SECONDS", "1.0"))
 
-HEADERS = {
-    "authorization": f"Bearer {BEARER_TOKEN}" if not BEARER_TOKEN.lower().startswith("bearer ") else BEARER_TOKEN,
-    "content-type": "application/json",
-    "accept": "application/json, text/plain, */*",
-    "accept-language": "fa",
-    "referer": "https://d.easytrader.ir/",
-    "user-agent": "Mozilla/5.0 (X11; Linux x86_64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/149.0.0.0 Safari/537.36",
-    # Confirm these from DevTools request headers and add if required:
-    # "x-api-key": "...",
-    # "x-device-id": "...",
-    # "shard": "...",
-    # "customer-isin": "...",
-    # "national-id": "...",
-}
+# --- Rate shaping ---------------------------------------------------------
+# Instead of one flat rate across the whole ramp, the send rate is a
+# piecewise-linear curve: BASE_RATE_PER_SEC out at the edges, ramping up to
+# PEAK_RATE_PER_SEC approaching TARGET_OPEN_TIME, held for PEAK_HOLD_SECONDS,
+# then tapering back down to BASE_RATE_PER_SEC over RATE_TAPER_SECONDS. This
+# spends more of the request budget where the true open is actually likely
+# to be, instead of spreading it evenly across the whole ramp window.
+# Defaults make PEAK == BASE == SAFE_RATE_PER_SEC, i.e. flat, matching the
+# previous behavior -- there's no real calibration data yet (no logged run
+# has captured an actual open event) to justify concentrating the rate
+# anywhere specific. Once analyze_logs.py has a few real-open-day logs to
+# work with, raise PEAK_RATE_PER_SEC and narrow the hold/taper based on the
+# observed offset distribution.
+BASE_RATE_PER_SEC = float(os.environ.get("BASE_RATE_PER_SEC", str(SAFE_RATE_PER_SEC)))
+PEAK_RATE_PER_SEC = float(os.environ.get("PEAK_RATE_PER_SEC", str(SAFE_RATE_PER_SEC)))
+PEAK_HOLD_SECONDS = float(os.environ.get("PEAK_HOLD_SECONDS", "0.3"))
+RATE_TAPER_SECONDS = float(os.environ.get("RATE_TAPER_SECONDS", "1.0"))
 
-RAMP_START_TIME = "08:44:57.500"   # start of continuous retry attempts
-TARGET_OPEN_TIME = "08:45:00.000"  # true market open (server-side)
-SAFE_RATE_PER_SEC = 30              # confirmed safe pre-open by real-world testing; applies to ALL attempts
-ORDER_CAP = 8                        # stop once this many orders are CONFIRMED ACCEPTED
-MAX_CONSECUTIVE_REAL_FAILURES = 5   # circuit breaker - "not_yet_open" does NOT count toward this
-TAIL_MIN_SECONDS = 1.0               # floor for the post-open grace window before any RTT sample exists
+# How long before RAMP_START_TIME to warm up connections. aiohttp's default
+# keepalive_timeout is 15s, so warming up too early (e.g. right at script
+# start, which can be 5-10 minutes before ramp start per the README) means
+# the pooled connections go idle and get closed before they're ever used.
+# We instead sleep to (ramp_epoch - WARMUP_LEAD_SECONDS), warm up there,
+# then do the final precision sleep_until(ramp_epoch).
+WARMUP_LEAD_SECONDS = float(os.environ.get("WARMUP_LEAD_SECONDS", "5.0"))
+CONNECTOR_KEEPALIVE_SECONDS = float(os.environ.get("CONNECTOR_KEEPALIVE_SECONDS", "30.0"))
 
-ORDERS_TO_PLACE = [
-    {"symbolIsin": "IRO7BTSP0001", "symbolName": "بتیس", "price": 2413, "quantity": 100000, "side": 0},
-    {"symbolIsin": "IRO7BTSP0001", "symbolName": "بتیس", "price": 2413, "quantity": 100000, "side": 0},
-    {"symbolIsin": "IRO7BTSP0001", "symbolName": "بتیس", "price": 2413, "quantity": 100000, "side": 0},
-    {"symbolIsin": "IRO7BTSP0001", "symbolName": "بتیس", "price": 2413, "quantity": 100000, "side": 0},
-]
+NUM_ACCOUNTS = int(os.environ.get("NUM_ACCOUNTS", "1"))
+
+ORDERS_TO_PLACE_JSON = os.environ.get("ORDERS_TO_PLACE", "[]")
+try:
+    ORDERS_TO_PLACE = json.loads(ORDERS_TO_PLACE_JSON)
+except Exception as e:
+    raise SystemExit(f"Error parsing ORDERS_TO_PLACE JSON: {e}")
+
+
+def resolve_orders(orders_list):
+    """
+    Resolves symbolIsin, symbolName, and price limits for any order specs
+    that specify a "symbol" instead of direct details.
+    """
+    resolved_list = []
+    for order in orders_list:
+        resolved = dict(order)
+        if "symbol" in resolved:
+            symbol = resolved["symbol"]
+            print(f"[TSE] Resolving details for symbol: {symbol} using pytse-client...")
+            try:
+                ticker = tse.Ticker(symbol)
+                
+                # Resolve ISIN
+                if "symbolIsin" not in resolved:
+                    if hasattr(ticker, "instrument_id") and ticker.instrument_id:
+                        resolved["symbolIsin"] = ticker.instrument_id
+                    else:
+                        raise ValueError(f"Ticker {symbol} has no valid instrument_id.")
+                    
+                # Resolve NAME
+                if "symbolName" not in resolved:
+                    resolved["symbolName"] = ticker.title if ticker.title else symbol
+                    
+                # Normalize side
+                side = resolved.get("side", 0)
+                if isinstance(side, str):
+                    if side.lower() == "buy":
+                        side = 0
+                    elif side.lower() == "sell":
+                        side = 1
+                resolved["side"] = side
+
+                # Resolve price
+                if "price" not in resolved or resolved["price"] in ("max_limit", "min_limit"):
+                    if side == 0:
+                        resolved["price"] = int(ticker.sta_max)
+                    else:
+                        resolved["price"] = int(ticker.sta_min)
+                else:
+                    resolved["price"] = int(resolved["price"])
+                
+                print(f"[TSE] Resolved {symbol} -> {resolved['symbolName']} ({resolved['symbolIsin']}) | Price: {resolved['price']}")
+            except Exception as e:
+                raise SystemExit(f"Error: Failed to resolve symbol {symbol} details: {e}")
+        else:
+            required_fields = ("symbolIsin", "symbolName", "price", "quantity")
+            for field in required_fields:
+                if field not in resolved:
+                    raise SystemExit(f"Error: Order spec must contain either 'symbol' or '{field}' key.")
+            side = resolved.get("side", 0)
+            if isinstance(side, str):
+                if side.lower() == "buy":
+                    side = 0
+                elif side.lower() == "sell":
+                    side = 1
+            resolved["side"] = side
+            resolved["price"] = int(resolved["price"])
+            
+        resolved_list.append(resolved)
+    return resolved_list
+
 
 # ---------------------------------------------------------------------------
 # High-precision sleep until a target time
@@ -119,12 +199,19 @@ def make_order_payload(order_spec):
     }
 
 
-async def send_order(session, order_spec, label=""):
+async def send_order(session, order_spec, headers, label=""):
     payload = {"order": make_order_payload(order_spec)}
     t0 = time.perf_counter()
     try:
-        async with session.post(URL, json=payload, headers=HEADERS) as resp:
-            data = await resp.json()
+        async with session.post(URL, json=payload, headers=headers) as resp:
+            try:
+                data = await resp.json()
+            except (aiohttp.ContentTypeError, json.JSONDecodeError):
+                # Broker didn't send valid JSON (plain text, HTML error page,
+                # etc.) — fall back to raw text so classify_response can
+                # still see and match against the real body instead of an
+                # exception message.
+                data = await resp.text()
             elapsed = time.perf_counter() - t0
             print(f"[{label}] t+{elapsed*1000:.1f}ms HTTP {resp.status} -> {data}")
             return resp.status, data
@@ -133,27 +220,104 @@ async def send_order(session, order_spec, label=""):
         return None, str(e)
 
 
+async def warm_up_connections(session, headers_list):
+    """Pre-establish TCP+TLS connections to the broker before the real burst.
+
+    aiohttp connects lazily on first request, so without this the very
+    first requests at RAMP_START_TIME would pay full DNS+TCP+TLS handshake
+    cost — 50-300ms of unpredictable extra latency on exactly the requests
+    that matter most. A HEAD (or GET, if HEAD isn't supported) is enough to
+    populate the connection pool; aiohttp's pool is keyed by (host, port,
+    ssl), not by auth header, so it doesn't matter which account's headers
+    warm which pooled connection as long as enough connections are open
+    concurrently to cover NUM_ACCOUNTS simultaneous requests per tick.
+    """
+    async def _warm(headers, idx):
+        try:
+            async with session.head(URL, headers=headers) as resp:
+                await resp.read()
+        except Exception:
+            try:
+                async with session.get(URL, headers=headers) as resp:
+                    await resp.read()
+            except Exception as e:
+                print(f"[warmup acc#{idx+1}] failed (non-fatal): {e}")
+
+    await asyncio.gather(*(_warm(h, i) for i, h in enumerate(headers_list)))
+
+
 # ---------------------------------------------------------------------------
 # Response classification
 # ---------------------------------------------------------------------------
 
 ACCEPT_ID_FIELDS = ("id", "orderId", "order_id")
 
-# ASSUMPTION — not yet verified against real captured responses from this
-# broker. Both this and ACCEPT_ID_FIELDS above need correcting from the
-# first real run's logged raw response bodies (see log_attempt).
-NOT_YET_OPEN_MARKERS = ("market", "not open", "closed")
+# CONFIRMED 2026-08-03 (see logs/run-2026-08-03.jsonl): every attempt sent
+# outside the valid submission window returns HTTP 200 with a body shaped
+# like {"isSuccessful": false, "id": "", "message": "<this>", "omsError": null}.
+# That run spanned 21:11-21:56 local time (well outside trading hours) and
+# got this exact message on all 209/209 attempts, which is consistent with
+# it being the broker's generic "not a valid time to submit this order"
+# response rather than a hard/permanent rejection — so it's classified as
+# not_yet_open, not real_failure. Note the zero-width non-joiner (U+200C)
+# between "می" and "باشد" — an earlier version of this string was missing
+# it and never matched anything as a result.
+NOT_YET_OPEN_MARKERS = (
+    "محدوده زمانی سفارش معتبر نمی\u200cباشد",
+)
+
+# No confirmed hard-rejection (bad price tick, insufficient funds, invalid
+# symbol, etc.) message text yet. Deliberately left empty: an unmatched
+# failure falls into "unknown" (see classify_response), not real_failure,
+# so the circuit breaker can't be tripped by a message we haven't actually
+# seen and verified. Populate this once a genuine hard rejection is
+# captured during real market hours.
+REAL_FAILURE_MARKERS = ()
 
 
 def classify_response(status, data):
-    """Returns "accepted" | "not_yet_open" | "real_failure"."""
-    if status is not None and 200 <= status < 300 and isinstance(data, dict):
-        if any(field in data for field in ACCEPT_ID_FIELDS):
+    """Returns "accepted" | "not_yet_open" | "real_failure" | "unknown" | "network_error".
+
+    - "network_error": no HTTP response at all (exception in send_order,
+      e.g. connection refused/timeout). Categorically different from the
+      buckets below — the broker never got to render a verdict.
+    - "accepted": broker confirmed the order. Checked via isSuccessful is
+      True (the confirmed schema field) with a defensive fallback onto a
+      truthy id/orderId/order_id for endpoints/brokers that signal success
+      differently. Truthy, not just "key present" — an empty string id is
+      NOT an accept (this exact case caused the 209/209 false-accept bug
+      in the 2026-08-03 log).
+    - "not_yet_open" / "real_failure": matched against confirmed marker
+      text (see comments above). Anything else falls to "unknown" rather
+      than being guessed at, since guessing wrong here has previously
+      caused the breaker to fire on the wrong thing.
+    """
+    if status is None:
+        return "network_error"
+
+    if 200 <= status < 300 and isinstance(data, dict):
+        if data.get("isSuccessful") is True:
             return "accepted"
-    text = str(data).lower() if data is not None else ""
-    if any(marker in text for marker in NOT_YET_OPEN_MARKERS):
+        if any(data.get(field) for field in ACCEPT_ID_FIELDS):
+            return "accepted"
+
+    # IMPORTANT: don't build this via str(data) when data is a dict. str()
+    # on a dict/list calls repr() on each nested string, and Python's
+    # repr() escapes non-printable Unicode (e.g. the zero-width non-joiner,
+    # U+200C, which is common in ordinary Persian text) as the literal
+    # 6-character sequence \u200c instead of leaving the real character in
+    # place. That silently breaks substring matching against exactly the
+    # kind of text these markers need to match. Pull the actual string
+    # fields out directly instead.
+    if isinstance(data, dict):
+        text = " ".join(str(v) for v in data.values() if isinstance(v, str)).lower()
+    else:
+        text = str(data).lower() if data is not None else ""
+    if any(marker.lower() in text for marker in REAL_FAILURE_MARKERS):
+        return "real_failure"
+    if any(marker.lower() in text for marker in NOT_YET_OPEN_MARKERS):
         return "not_yet_open"
-    return "real_failure"
+    return "unknown"
 
 
 # ---------------------------------------------------------------------------
@@ -175,68 +339,198 @@ def log_attempt(label, wall_send_time, rtt, status, data, classification):
         f.write(json.dumps(entry, ensure_ascii=False) + "\n")
 
 
+def log_run_meta(ramp_epoch, target_epoch):
+    """Logs one metadata line per invocation of run_open_window, so an
+    offline pass (analyze_logs.py) can later compute each account's actual
+    acceptance offset relative to *this run's* TARGET_OPEN_TIME/ramp config
+    without having to hardcode it. Kept in the same JSONL file/format as
+    log_attempt (distinguished by "type": "run_meta") for simplicity."""
+    os.makedirs("logs", exist_ok=True)
+    entry = {
+        "type": "run_meta",
+        "ramp_time": datetime.fromtimestamp(ramp_epoch).isoformat(timespec="milliseconds"),
+        "target_time": datetime.fromtimestamp(target_epoch).isoformat(timespec="milliseconds"),
+        "safe_rate_per_sec": SAFE_RATE_PER_SEC,
+        "base_rate_per_sec": BASE_RATE_PER_SEC,
+        "peak_rate_per_sec": PEAK_RATE_PER_SEC,
+        "order_cap": ORDER_CAP,
+        "num_accounts": NUM_ACCOUNTS,
+    }
+    date_str = datetime.now().strftime("%Y-%m-%d")
+    with open(f"logs/run-{date_str}.jsonl", "a") as f:
+        f.write(json.dumps(entry, ensure_ascii=False) + "\n")
+
+
+# ---------------------------------------------------------------------------
+# Rate shaping
+# ---------------------------------------------------------------------------
+
+def compute_send_interval(now_wall, ramp_epoch, target_epoch):
+    """Returns seconds until the next send tick, given a piecewise-linear
+    rate curve (see BASE_RATE_PER_SEC / PEAK_RATE_PER_SEC comments above)."""
+    if now_wall <= ramp_epoch or target_epoch <= ramp_epoch:
+        rate = BASE_RATE_PER_SEC
+    elif now_wall < target_epoch:
+        frac = (now_wall - ramp_epoch) / (target_epoch - ramp_epoch)
+        rate = BASE_RATE_PER_SEC + frac * (PEAK_RATE_PER_SEC - BASE_RATE_PER_SEC)
+    elif now_wall < target_epoch + PEAK_HOLD_SECONDS:
+        rate = PEAK_RATE_PER_SEC
+    elif now_wall < target_epoch + PEAK_HOLD_SECONDS + RATE_TAPER_SECONDS:
+        frac = (now_wall - (target_epoch + PEAK_HOLD_SECONDS)) / RATE_TAPER_SECONDS
+        rate = PEAK_RATE_PER_SEC - frac * (PEAK_RATE_PER_SEC - BASE_RATE_PER_SEC)
+    else:
+        rate = BASE_RATE_PER_SEC
+    rate = max(rate, 0.1)  # guard against div-by-zero / negative from bad config
+    return 1.0 / rate
+
+
+# ---------------------------------------------------------------------------
+# Overfill handling
+# ---------------------------------------------------------------------------
+
+async def handle_overfill(idx, label, data):
+    """Fires when a completed response pushes an account's accepted count
+    past ORDER_CAP -- possible now that requests are in flight concurrently
+    rather than one-at-a-time (see run_open_window). This is NOT wired up
+    to actually cancel the excess order: there is no confirmed cancel-order
+    endpoint/payload for this broker in this codebase yet. Wire this up
+    once you've captured one (network tab during a manual cancel in the
+    broker's own app). Until then this only logs loudly so it isn't missed
+    -- check/cancel manually in the broker app if it fires."""
+    print(
+        f"[{label}] *** OVERFILL *** account #{idx+1} accepted an order past "
+        f"ORDER_CAP. No cancel endpoint is configured -- check the broker app "
+        f"and cancel the excess manually if needed. Response: {data}"
+    )
+
+
 # ---------------------------------------------------------------------------
 # Continuous rate-capped retry loop through the open boundary
 # ---------------------------------------------------------------------------
 
-async def run_open_window(session, target_epoch, orders):
-    interval = 1.0 / SAFE_RATE_PER_SEC
-    next_send = time.perf_counter()
+
+async def run_open_window(session, ramp_epoch, target_epoch, orders, headers_list):
+    """
+    Fires requests on a rate-shaped schedule WITHOUT waiting for each
+    request's response before sending the next one. Previously, a batch of
+    concurrent requests was `await asyncio.gather(...)`'d in the main loop
+    before the next batch could be scheduled -- meaning the real pacing
+    interval was effectively max(configured interval, RTT), not the
+    configured interval. If the broker's true acceptance window is narrower
+    than round-trip latency, a single request-then-wait stream can
+    "straddle" it: sent just before the window, response lands just after,
+    and nothing was ever in flight *at* the real instant.
+
+    Now: a pacing loop just fires new requests as asyncio Tasks (fire and
+    forget) according to the shaped rate, and a separate non-blocking reap
+    step drains whichever tasks have already completed on each iteration.
+    Multiple requests per account can be genuinely in flight at once. This
+    trades a small new risk -- accepting more than one order for the same
+    intended position if several concurrent in-flight requests all land
+    inside the real window -- for a better chance of having *something* land
+    inside a narrow window at all. See handle_overfill() for what happens
+    if that trade-off actually fires.
+    """
     order_idx = 0
     sent_count = 0
-    accepted_count = 0
-    consecutive_real_failures = 0
     latest_rtt = None
 
-    while True:
-        now_wall = time.time()
-        tail = max(TAIL_MIN_SECONDS, 2 * latest_rtt) if latest_rtt else TAIL_MIN_SECONDS
-        if now_wall >= target_epoch + tail:
-            print(f"Tail window elapsed ({tail:.2f}s past target) — stopping.")
-            break
-        if accepted_count >= ORDER_CAP:
-            print(f"Order cap reached ({accepted_count}/{ORDER_CAP} accepted) — stopping.")
-            break
-        if consecutive_real_failures >= MAX_CONSECUTIVE_REAL_FAILURES:
-            print(f"{consecutive_real_failures} consecutive real failures — stopping.")
-            break
+    num_accs = len(headers_list)
+    accepted_counts = [0] * num_accs
+    consecutive_failures = [0] * num_accs
+    active_accounts = set(range(num_accs))  # still eligible for NEW sends
+    pending = set()  # in-flight asyncio.Task objects not yet reaped
 
-        now_perf = time.perf_counter()
-        if now_perf < next_send:
-            await asyncio.sleep(next_send - now_perf)
-            continue
+    next_send = time.perf_counter()
 
-        order_spec = orders[order_idx % len(orders)]
-        label = f"req#{sent_count + 1}"
-        wall_send_time = time.time()
-        t0 = time.perf_counter()
-        status, data = await send_order(session, order_spec, label)
-        rtt = time.perf_counter() - t0
+    async def _tracked_send(idx, label, wall_send_time, t0_perf, order_spec, headers):
+        status, data = await send_order(session, order_spec, headers, label)
+        return idx, label, wall_send_time, t0_perf, status, data
+
+    async def _process(idx, label, wall_send_time, t0_perf, status, data):
+        nonlocal latest_rtt
+        rtt = time.perf_counter() - t0_perf
         latest_rtt = rtt
-
         classification = classify_response(status, data)
+
         if classification == "accepted":
-            accepted_count += 1
-            consecutive_real_failures = 0
-        elif classification == "not_yet_open":
-            pass  # expected pre-open, not a failure
-        else:
+            accepted_counts[idx] += 1
+            consecutive_failures[idx] = 0
+            if accepted_counts[idx] > ORDER_CAP:
+                await handle_overfill(idx, label, data)
+        elif classification in ("real_failure", "network_error"):
+            # Only these two count toward the breaker -- see classify_response
+            # comments for why "not_yet_open" and "unknown" don't.
             if wall_send_time >= target_epoch:
-                consecutive_real_failures += 1
-            # else: pre-open real_failure — still logged below for later marker
-            # calibration, but can't trip the breaker before the market has even
-            # opened; we can't yet tell a genuine API problem from a marker miss.
+                consecutive_failures[idx] += 1
+        elif classification == "unknown":
+            print(f"[{label}] UNCLASSIFIED response — not counted toward breaker: {data}")
 
         try:
             log_attempt(label, wall_send_time, rtt, status, data, classification)
         except Exception as e:
-            print(f"[{label}] log_attempt failed (order sending continues): {e}")
+            print(f"[{label}] log_attempt failed: {e}")
+
+        if idx in active_accounts:
+            if accepted_counts[idx] >= ORDER_CAP:
+                print(f"Account #{idx+1} order cap reached ({accepted_counts[idx]}/{ORDER_CAP}) — no longer scheduling new sends.")
+                active_accounts.discard(idx)
+            elif consecutive_failures[idx] >= MAX_CONSECUTIVE_REAL_FAILURES:
+                print(f"Account #{idx+1} reached max failures ({consecutive_failures[idx]}) — no longer scheduling new sends.")
+                active_accounts.discard(idx)
+
+    async def _reap(wait_for_all=False):
+        nonlocal pending
+        if not pending:
+            return
+        if wait_for_all:
+            done, pending_ = await asyncio.wait(pending)
+        else:
+            done, pending_ = await asyncio.wait(pending, timeout=0)
+        pending = pending_
+        for task in done:
+            idx, label, wall_send_time, t0_perf, status, data = await task
+            await _process(idx, label, wall_send_time, t0_perf, status, data)
+
+    while active_accounts or pending:
+        now_wall = time.time()
+        tail = max(TAIL_MIN_SECONDS, 2 * latest_rtt) if latest_rtt else TAIL_MIN_SECONDS
+        past_tail = now_wall >= target_epoch + tail
+
+        if past_tail or not active_accounts:
+            if past_tail and active_accounts:
+                print(f"Tail window elapsed ({tail:.2f}s past target) — no longer scheduling new sends.")
+                active_accounts.clear()
+            # Nothing left to schedule; just drain whatever's still in flight.
+            await _reap(wait_for_all=True)
+            break
+
+        now_perf = time.perf_counter()
+        if now_perf < next_send:
+            await _reap(wait_for_all=False)
+            sleep_for = next_send - time.perf_counter()
+            if sleep_for > 0:
+                await asyncio.sleep(min(sleep_for, 0.01))
+            continue
+
+        order_spec = orders[order_idx % len(orders)]
+        wall_send_time = time.time()
+        t0_perf = time.perf_counter()
+
+        for idx in list(active_accounts):
+            label = f"acc#{idx+1}-req#{sent_count + 1}"
+            task = asyncio.create_task(
+                _tracked_send(idx, label, wall_send_time, t0_perf, order_spec, headers_list[idx])
+            )
+            pending.add(task)
 
         order_idx += 1
         sent_count += 1
-        next_send += interval
+        next_send += compute_send_interval(wall_send_time, ramp_epoch, target_epoch)
 
-    return sent_count, accepted_count
+        await _reap(wait_for_all=False)
+
+    return sent_count, accepted_counts
 
 
 # ---------------------------------------------------------------------------
@@ -244,17 +538,68 @@ async def run_open_window(session, target_epoch, orders):
 # ---------------------------------------------------------------------------
 
 async def main():
-    async with aiohttp.ClientSession() as session:
-        ramp_epoch = _epoch_today_at(RAMP_START_TIME)
-        target_epoch = _epoch_today_at(TARGET_OPEN_TIME)
+    parser = argparse.ArgumentParser(description="EasyTrader High-Precision Trading Automation")
+    parser.add_argument("--now", action="store_true", help="Execute order burst immediately without waiting for start time.")
+    args = parser.parse_args()
 
-        print(f"Waiting until ramp start {RAMP_START_TIME}...")
-        sleep_until(ramp_epoch)
+    # Resolve target orders using pytse-client at startup
+    global ORDERS_TO_PLACE
+    ORDERS_TO_PLACE = resolve_orders(ORDERS_TO_PLACE)
 
-        print(f"Sending continuously at {SAFE_RATE_PER_SEC}/s until cap, failure breaker, or tail window ends...")
-        sent_count, accepted_count = await run_open_window(session, target_epoch, ORDERS_TO_PLACE)
-        print(f"Done. Sent {sent_count}, accepted {accepted_count}/{ORDER_CAP} cap.")
+    # Retrieve tokens and build headers for each account at runtime
+    headers_list = []
+    for i in range(1, NUM_ACCOUNTS + 1):
+        token = await get_valid_token(i)
+        if not token:
+            raise SystemExit(f"Error: Failed to obtain valid token for Account #{i}")
+        
+        headers = {
+            "authorization": token if token.lower().startswith("bearer ") else f"Bearer {token}",
+            "content-type": "application/json",
+            "accept": "application/json, text/plain, */*",
+            "accept-language": "fa",
+            "referer": "https://d.easytrader.ir/",
+            "user-agent": "Mozilla/5.0 (X11; Linux x86_64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/149.0.0.0 Safari/537.36",
+        }
+        headers_list.append(headers)
 
+    connector = aiohttp.TCPConnector(
+        limit_per_host=max(NUM_ACCOUNTS * 4, 10),
+        ttl_dns_cache=300,
+        keepalive_timeout=CONNECTOR_KEEPALIVE_SECONDS,
+    )
+    async with aiohttp.ClientSession(connector=connector) as session:
+        if args.now:
+            ramp_epoch = time.time()
+            target_epoch = time.time()
+            print("Bypassing sleep wait and executing order burst immediately (--now mode)...")
+            print("Warming up connections...")
+            await warm_up_connections(session, headers_list)
+        else:
+            ramp_epoch = _epoch_today_at(RAMP_START_TIME)
+            target_epoch = _epoch_today_at(TARGET_OPEN_TIME)
+            warmup_epoch = ramp_epoch - WARMUP_LEAD_SECONDS
+
+            if warmup_epoch > time.time():
+                print(f"Waiting until warm-up time (~{WARMUP_LEAD_SECONDS:.1f}s before ramp start)...")
+                sleep_until(warmup_epoch)
+
+            print("Warming up connections...")
+            await warm_up_connections(session, headers_list)
+
+            print(f"Waiting until ramp start {RAMP_START_TIME}...")
+            sleep_until(ramp_epoch)
+
+        print(f"Sending for {NUM_ACCOUNTS} accounts, rate-shaped {BASE_RATE_PER_SEC}->{PEAK_RATE_PER_SEC}/s, not waiting on responses between sends...")
+        try:
+            log_run_meta(ramp_epoch, target_epoch)
+        except Exception as e:
+            print(f"log_run_meta failed (non-fatal): {e}")
+        sent_count, accepted_counts = await run_open_window(session, ramp_epoch, target_epoch, ORDERS_TO_PLACE, headers_list)
+        
+        print("Done.")
+        for idx, count in enumerate(accepted_counts):
+            print(f"Account #{idx+1}: accepted {count}/{ORDER_CAP} cap.")
 
 if __name__ == "__main__":
     asyncio.run(main())

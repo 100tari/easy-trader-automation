@@ -1,0 +1,232 @@
+# EasyTrader High-Precision Trading Automation
+
+A high-precision, rate-capped, race-to-open automated order submission tool for Mofid Brokerage's **EasyTrader (ایزی‌تریدر)** platform. The system uses browser automation to automatically handle the multi-factor authentication (MFA/OTP) login gateway for multiple accounts, intercept OIDC bearer tokens, and execute orders concurrently for all users exactly at the market open with sub-millisecond pacing.
+
+---
+
+# Part 1: User Guide
+
+This section describes how to set up, configure, and run the trading script for daily operations.
+
+## System Workflow Overview
+
+When you run the script, the following automatic flow takes place:
+
+```mermaid
+sequenceDiagram
+    autonumber
+    actor User as Trader
+    participant Script as 4-concurrent-test.py
+    participant Helper as auth_helper.py
+    participant Browser as Playwright Chromium
+    participant Broker as EasyTrader API
+
+    User->>Script: Run script (python 4-concurrent-test.py)
+    Script->>Helper: load_env()
+    loop For each account i from 1 to NUM_ACCOUNTS
+        Script->>Helper: get_valid_token(i)
+        Helper->>Helper: Check environment & .env file for EASYTRADER_BEARER_TOKEN_i
+        alt Token exists and is valid (not expired JWT)
+            Helper-->>Script: Return token i
+        else Token missing, expired, or invalid
+            Helper->>Browser: Launch Chromium with profile ./.playwright_session_i
+            Browser->>Broker: Navigate to d.easytrader.ir
+            alt Session i is still active
+                Browser->>Broker: Auto-sends API request with Bearer token
+            else Session i is expired/logged out
+                User->>Browser: Enters credentials & OTP for Account i
+                Browser->>Broker: Submits login and loads dashboard
+            end
+            Browser-->>Helper: Intercepts request headers & extracts Bearer token i
+            Helper->>Helper: Saves token i to EASYTRADER_BEARER_TOKEN_i in .env
+            Helper->>Browser: Close browser
+            Helper-->>Script: Return token i
+        end
+    end
+    Script->>Script: Parse ORDERS_TO_PLACE from .env
+    Script->>Script: High-precision sleep until RAMP_START_TIME
+    loop Concurrent Burst per interval (SAFE_RATE_PER_SEC)
+        note over Script, Broker: Sends batch requests concurrently for ALL active accounts in parallel
+        Script->>Broker: POST orders (Account 1 token)
+        Script->>Broker: POST orders (Account 2 token)
+        Broker-->>Script: Batch Responses
+    end
+    Script->>Script: Log attempts to logs/run-<date>.jsonl
+```
+
+---
+
+## 1. Prerequisites & Setup
+
+The tool is written in Python and uses a virtual environment to manage dependencies securely.
+
+### Step 1: Create Virtual Environment & Install Dependencies
+Ensure you have `uv` installed (or use `python3 -m venv` as a fallback). Run the following commands from the project root:
+```bash
+# Create the virtual environment
+uv venv
+
+# Install the Python dependencies (Playwright, Aiohttp, and pytse-client with dependencies)
+uv pip install playwright aiohttp "lxml>=5.3.0"
+uv pip install pytse-client --no-deps
+uv pip install pandas requests beautifulsoup4 jdatetime tenacity
+```
+
+### Step 2: Install Playwright Browser Binaries
+Playwright requires its own local browser binaries to control Chromium. Run:
+```bash
+# Download and install Chromium browser locally
+.venv/bin/playwright install chromium
+```
+
+---
+
+## 2. Configuration
+
+All operational configurations are defined completely inside the `.env` file (no hardcoded settings remain in python).
+
+### Environment Secrets & Variables (`.env`)
+Create a `.env` file in the root directory by copying the template:
+```bash
+cp .env.example .env
+```
+Configure your parameters inside `.env`:
+
+| Parameter | Example Value | Description |
+|---|---|---|
+| `URL` | `https://api-mts.orbis.easytrader.ir/core/api/v2/order` | EasyTrader broker order endpoint. |
+| `RAMP_START_TIME` | `08:44:57.500` | The exact wall-clock time to begin retry order submissions. |
+| `TARGET_OPEN_TIME` | `08:45:00.000` | The server's true market opening time. |
+| `SAFE_RATE_PER_SEC` | `30` | Number of concurrent requests to fire per second. |
+| `ORDER_CAP` | `8` | Maximum number of orders that must be accepted before stopping. |
+| `MAX_CONSECUTIVE_REAL_FAILURES` | `5` | Circuit breaker to abort execution if the API returns repeated real errors. |
+| `TAIL_MIN_SECONDS` | `1.0` | Floor for the post-open grace window. |
+| `NUM_ACCOUNTS` | `2` | Number of trading accounts to login and submit orders for. |
+| `EASYTRADER_BEARER_TOKEN_1` | `Bearer ey...` | Auth token for Account 1 (automatically populated by helper). |
+| `EASYTRADER_BEARER_TOKEN_2` | `Bearer ey...` | Auth token for Account 2 (automatically populated by helper). |
+| `ORDERS_TO_PLACE` | `[{"symbol": "وبملت", "quantity": 100000, "side": 0}]` | JSON array of target order details (fully resolved at startup). |
+
+- **`symbol`**: The Persian ticker symbol name (e.g. `"وبملت"` or `"بتیس"`). If specified, the script automatically resolves its standard 12-character ISIN (`symbolIsin`) and full title (`symbolName`) at startup using `pytse-client`.
+- **`side`**: `0` or `"buy"` for Buy orders, `1` or `"sell"` for Sell orders.
+- **`price`**: Target price in Rials. If omitted, or set to `"max_limit"` / `"min_limit"`, the script automatically fetches and uses the stock's daily price ceiling (for buys) or floor (for sells) from the Tehran Stock Exchange.
+- **`quantity`**: Quantity of shares.
+
+*Note: You can still use the legacy explicit format containing `"symbolIsin"` and `"symbolName"` directly if you want to bypass the TSETMC network query at startup.*
+
+---
+
+## 3. Running the Scripts
+
+### Syncing Local Clock ([clock_test.py](file:///home/marifat/personal/stock-market/clock_test.py))
+Before running a live trading session, confirm that your local clock is highly synchronized with the broker's server.
+Run:
+```bash
+.venv/bin/python clock_test.py
+```
+This utility loads `URL` from `.env` and estimates your system's clock offset. Ideally, your clock offset should be within $\pm$50ms.
+
+### Live Trading Run ([4-concurrent-test.py](file:///home/marifat/personal/stock-market/4-concurrent-test.py))
+Run the main script 5–10 minutes before the market opens:
+```bash
+.venv/bin/python 4-concurrent-test.py
+```
+
+To run the script immediately without waiting for `RAMP_START_TIME` (useful for testing or out-of-hours dry runs), pass the `--now` flag:
+```bash
+.venv/bin/python 4-concurrent-test.py --now
+```
+
+#### What happens during execution:
+1. **Multi-User Token Check:** The script validates your existing Bearer tokens (`EASYTRADER_BEARER_TOKEN_1`, `EASYTRADER_BEARER_TOKEN_2`, etc.) based on `NUM_ACCOUNTS`.
+2. **Sequential Browser Login Prompts:** For any accounts with missing or expired tokens, a headed Chromium browser window pops up using a distinct local user profile (e.g. `./.playwright_session_1`, `./.playwright_session_2`). Log in and enter OTP.
+3. **Session Interception:** Once logged in, the script intercepts the token, saves it to `.env` under the correct index, closes the browser, and proceeds to check the next account.
+4. **Precision Sleep:** Once all accounts are authenticated, the terminal goes to sleep, waiting precisely for `RAMP_START_TIME`.
+5. **High-Speed Batch Burst:** The script schedules and fires requests for **all active accounts in parallel** using `asyncio.gather` on each rate-capped interval.
+6. **Per-Account Circuit Breakers:** `ORDER_CAP` and `MAX_CONSECUTIVE_REAL_FAILURES` are tracked independently per account. If Account 1 completes its cap or fails, it is disabled while Account 2 continues running.
+7. **Logging:** Detailed JSON logs are written to `logs/run-YYYY-MM-DD.jsonl`.
+
+---
+
+# Part 2: Developer Guide
+
+This section is dedicated to developers looking to maintain, debug, or extend the codebase.
+
+## Codebase Architecture
+
+The project consists of lightweight scripts interacting with local environment configurations and the external EasyTrader API:
+
+```mermaid
+graph TD
+    subgraph Local Environment
+        ENV[".env (Untracked Secrets)"]
+        S_1[".playwright_session_1 (Profile 1)"]
+        S_2[".playwright_session_2 (Profile 2)"]
+        LOGS["logs/run-YYYY-MM-DD.jsonl (Structured Logs)"]
+    end
+
+    subgraph Scripts
+        CONC["4-concurrent-test.py (Main Execution)"]
+        CLK["clock_test.py (Clock Sync Utility)"]
+        AUTH["auth_helper.py (Token Manager)"]
+        TEST["test_classify_response.py (Unit Tests)"]
+    end
+
+    subgraph External
+        E_LOGIN["https://login.emofid.com/ (Identity Provider)"]
+        E_API["api-mts.orbis.easytrader.ir/core/api/v2/order (Trading API)"]
+    end
+
+    AUTH -->|Load/Save Tokens| ENV
+    AUTH -->|Preserve Context 1| S_1
+    AUTH -->|Preserve Context 2| S_2
+    CONC -->|Call get_valid_token| AUTH
+    CONC -->|Concurrent Batches| E_API
+    CONC -->|Append Logs| LOGS
+    CLK -->|Unauthenticated Sync| E_API
+    TEST -->|Imports & Mocks| CONC
+```
+
+---
+
+## 1. Authentication Interception Details
+
+The token retrieval is implemented in [auth_helper.py](file:///home/marifat/personal/stock-market/auth_helper.py).
+
+### Persistent Profiles per User
+Playwright session profiles are isolated to `./.playwright_session_<account_idx>`. This allows maintaining separate active cookies and local storage tokens for multiple users.
+
+### TargetClosedError Guard
+To prevent Playwright crash traces when closing browser pages, request interception calls are wrapped in exception handlers:
+```python
+async def handle_request(request):
+    try:
+        # Interception logic...
+    except Exception:
+        pass # Ignore target context or browser closed errors
+```
+
+---
+
+## 2. Paced Parallel Batch Loops
+
+The `run_open_window()` scheduler runs concurrent tasks in batches using `asyncio.gather`. At each interval, it snapshots the list of active account indexes and maps order requests:
+
+```python
+tasks = []
+current_batch = list(active_accounts)
+for idx in current_batch:
+    label = f"acc#{idx+1}-req#{sent_count + 1}"
+    tasks.append(send_order(session, order_spec, headers_list[idx], label))
+
+results = await asyncio.gather(*tasks)
+```
+
+---
+
+## 3. Testing Suite
+
+### Running Unit Tests:
+```bash
+.venv/bin/python -m unittest test_classify_response.py
+```
+`auth_helper.py` parses `.env` without overriding values that are already defined in the process environment `os.environ`. This enables `test_classify_response.py` to inject mock/test tokens at runtime and successfully execute test cases without opening browser instances.
