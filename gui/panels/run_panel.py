@@ -1,0 +1,113 @@
+import re
+
+from PyQt6.QtCore import pyqtSignal
+from PyQt6.QtWidgets import (
+    QWidget, QVBoxLayout, QFormLayout, QLineEdit, QPushButton,
+    QLabel, QPlainTextEdit, QGridLayout,
+)
+
+LABEL_RE = re.compile(r"^acc#(\d+)-")
+
+DEFAULTS = {
+    "RAMP_START_TIME": "08:44:57.500",
+    "TARGET_OPEN_TIME": "08:45:00.000",
+    "SAFE_RATE_PER_SEC": "30",
+    "ORDER_CAP": "8",
+    "MAX_CONSECUTIVE_REAL_FAILURES": "5",
+}
+
+
+class RunPanel(QWidget):
+    run_requested = pyqtSignal()
+
+    def __init__(self, env: dict, parent=None):
+        super().__init__(parent)
+        self._counters: dict[int, dict] = {}  # account_idx -> {"sent": int, "accepted": int}
+        self._counter_labels: dict[int, QLabel] = {}
+        try:
+            self._order_cap = int(env.get("ORDER_CAP", DEFAULTS["ORDER_CAP"]))
+        except (ValueError, TypeError):
+            self._order_cap = int(DEFAULTS["ORDER_CAP"])
+
+        outer = QVBoxLayout(self)
+        outer.addWidget(QLabel("Run"))
+
+        form = QFormLayout()
+        self.ramp_field = QLineEdit(env.get("RAMP_START_TIME", DEFAULTS["RAMP_START_TIME"]))
+        self.target_field = QLineEdit(env.get("TARGET_OPEN_TIME", DEFAULTS["TARGET_OPEN_TIME"]))
+        self.rate_field = QLineEdit(env.get("SAFE_RATE_PER_SEC", DEFAULTS["SAFE_RATE_PER_SEC"]))
+        self.cap_field = QLineEdit(env.get("ORDER_CAP", DEFAULTS["ORDER_CAP"]))
+        self.breaker_field = QLineEdit(env.get("MAX_CONSECUTIVE_REAL_FAILURES", DEFAULTS["MAX_CONSECUTIVE_REAL_FAILURES"]))
+        form.addRow("Ramp start", self.ramp_field)
+        form.addRow("Target open", self.target_field)
+        form.addRow("Rate/sec", self.rate_field)
+        form.addRow("Order cap", self.cap_field)
+        form.addRow("Failure breaker", self.breaker_field)
+        outer.addLayout(form)
+
+        self.run_button = QPushButton("Run")
+        self.run_button.clicked.connect(self.run_requested.emit)
+        outer.addWidget(self.run_button)
+
+        self.counters_grid = QGridLayout()
+        outer.addLayout(self.counters_grid)
+
+        outer.addWidget(QLabel("Log"))
+        self.log_view = QPlainTextEdit()
+        self.log_view.setReadOnly(True)
+        outer.addWidget(self.log_view, stretch=1)
+
+    def get_timing_config(self) -> dict:
+        return {
+            "RAMP_START_TIME": self.ramp_field.text(),
+            "TARGET_OPEN_TIME": self.target_field.text(),
+            "SAFE_RATE_PER_SEC": self.rate_field.text(),
+            "ORDER_CAP": self.cap_field.text(),
+            "MAX_CONSECUTIVE_REAL_FAILURES": self.breaker_field.text(),
+        }
+
+    def attach_runner(self, runner) -> None:
+        runner.log_line.connect(self._on_log_line)
+        runner.attempt_logged.connect(self._on_attempt)
+        runner.run_meta_logged.connect(self._on_run_meta)
+        runner.finished.connect(self._on_finished)
+
+    def _on_log_line(self, line: str) -> None:
+        self.log_view.appendPlainText(line)
+
+    def _on_run_meta(self, meta: dict) -> None:
+        try:
+            self._order_cap = int(meta.get("order_cap", self._order_cap))
+        except (ValueError, TypeError):
+            pass
+        try:
+            num_accounts = int(meta.get("num_accounts", 0))
+        except (ValueError, TypeError):
+            num_accounts = 0
+        for idx in range(1, num_accounts + 1):
+            self._ensure_counter_row(idx)
+
+    def _on_attempt(self, entry: dict) -> None:
+        label = entry.get("label", "")
+        match = LABEL_RE.match(label)
+        if not match:
+            return
+        idx = int(match.group(1))
+        row = self._ensure_counter_row(idx)
+        counters = self._counters[idx]
+        counters["sent"] += 1
+        if entry.get("classification") == "accepted":
+            counters["accepted"] += 1
+        row.setText(f"#{idx}: {counters['sent']} sent / {counters['accepted']} accepted / {self._order_cap} cap")
+
+    def _ensure_counter_row(self, idx: int) -> QLabel:
+        if idx not in self._counters:
+            self._counters[idx] = {"sent": 0, "accepted": 0}
+            label = QLabel(f"#{idx}: 0 sent / 0 accepted / {self._order_cap} cap")
+            label.setProperty("role", "numeric")
+            self.counters_grid.addWidget(label, idx, 0)
+            self._counter_labels[idx] = label
+        return self._counter_labels[idx]
+
+    def _on_finished(self, exit_code: int) -> None:
+        self.log_view.appendPlainText(f"--- process exited with code {exit_code} ---")

@@ -70,6 +70,7 @@ uv venv
 uv pip install playwright aiohttp "lxml>=5.3.0"
 uv pip install pytse-client --no-deps
 uv pip install pandas requests beautifulsoup4 jdatetime tenacity
+uv pip install PyQt6
 ```
 
 ### Step 2: Install Playwright Browser Binaries
@@ -144,6 +145,18 @@ To run the script immediately without waiting for `RAMP_START_TIME` (useful for 
 5. **High-Speed Batch Burst:** The script schedules and fires requests for **all active accounts in parallel** using `asyncio.gather` on each rate-capped interval.
 6. **Per-Account Circuit Breakers:** `ORDER_CAP` and `MAX_CONSECUTIVE_REAL_FAILURES` are tracked independently per account. If Account 1 completes its cap or fails, it is disabled while Account 2 continues running.
 7. **Logging:** Detailed JSON logs are written to `logs/run-YYYY-MM-DD.jsonl`.
+ 
+---
+
+## Desktop UI
+
+Instead of editing `.env` and running the script from a terminal, you can use the PyQt6 desktop app:
+
+```bash
+.venv/bin/python -m gui.main
+```
+
+It reads/writes the same `.env` file the CLI script uses, manages per-account login, and launches/monitors runs.
 
 ---
 

@@ -1,0 +1,135 @@
+QMainWindow, QWidget {
+    background-color: #fafafa;
+    color: #2a2a2a;
+    font-family: -apple-system, "Segoe UI", sans-serif;
+    font-size: 13px;
+}
+
+QPushButton {
+    background-color: #ffffff;
+    border: 1px solid #c9cdc7;
+    border-radius: 3px;
+    padding: 5px 12px;
+}
+
+QPushButton:hover {
+    border-color: #4a6156;
+    background-color: #f4f6f4;
+}
+
+QPushButton:pressed {
+    background-color: #e8ece9;
+}
+
+QPushButton:disabled {
+    color: #a8aca8;
+    border-color: #e2e5e2;
+    background-color: #f8f9f8;
+}
+
+QPushButton[role="delete-btn"] {
+    color: #8c8c8c;
+    border: 1px solid transparent;
+    background-color: transparent;
+    padding: 2px 6px;
+    font-size: 13px;
+    font-weight: bold;
+}
+
+QPushButton[role="delete-btn"]:hover {
+    color: #b3382c;
+    border-color: #f0c4c0;
+    background-color: #fdeeed;
+    border-radius: 3px;
+}
+
+QPushButton[role="range-chip-min"], QPushButton[role="range-chip-max"] {
+    font-size: 10px;
+    font-family: "Menlo", "Consolas", monospace;
+    padding: 1px 4px;
+    border-radius: 2px;
+    min-height: 14px;
+}
+
+QPushButton[role="range-chip-min"] {
+    background-color: #fbf0ee;
+    color: #9c2e24;
+    border: 1px solid #ecc9c5;
+}
+
+QPushButton[role="range-chip-min"]:hover {
+    background-color: #f7deda;
+    border-color: #b3382c;
+}
+
+QPushButton[role="range-chip-max"] {
+    background-color: #eef6f1;
+    color: #256640;
+    border: 1px solid #c0dfcc;
+}
+
+QPushButton[role="range-chip-max"]:hover {
+    background-color: #ddf0e3;
+    border-color: #2f7a4f;
+}
+
+QTableWidget, QListWidget {
+    background-color: #ffffff;
+    border: 1px solid #dcdcdc;
+    gridline-color: #f0f0f0;
+    selection-background-color: #eef4f0;
+    selection-color: #1a1a1a;
+}
+
+QTableWidget::item {
+    padding: 4px;
+}
+
+QTableWidget::item:selected {
+    background-color: #eef4f0;
+    color: #1a1a1a;
+}
+
+QHeaderView::section {
+    background-color: #f2f4f2;
+    color: #444444;
+    border: none;
+    border-bottom: 1px solid #dcdcdc;
+    border-right: 1px solid #ebebeb;
+    padding: 6px;
+    font-weight: 600;
+}
+
+QLineEdit, QTimeEdit, QSpinBox, QDoubleSpinBox {
+    background-color: #ffffff;
+    border: 1px solid #c9cdc7;
+    border-radius: 3px;
+    padding: 3px 5px;
+}
+
+QLineEdit:focus, QTimeEdit:focus {
+    border-color: #4a6156;
+}
+
+QLineEdit[state="out-of-range"] {
+    border: 1px solid #d9534f;
+    background-color: #fff8f8;
+    color: #b3382c;
+}
+
+QLineEdit[state="in-range"] {
+    border: 1px solid #2f7a4f;
+}
+
+QLabel[role="numeric"] {
+    font-family: "Menlo", "Consolas", monospace;
+    qproperty-alignment: AlignRight;
+}
+
+QLabel[role="status-ok"] {
+    color: #2f7a4f;
+}
+
+QLabel[role="status-fail"] {
+    color: #b3382c;
+}
