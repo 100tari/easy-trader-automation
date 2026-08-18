@@ -1,12 +1,11 @@
-import re
-
 from PyQt6.QtCore import pyqtSignal
 from PyQt6.QtWidgets import (
     QWidget, QVBoxLayout, QFormLayout, QLineEdit, QPushButton,
     QLabel, QPlainTextEdit, QGridLayout,
 )
 
-LABEL_RE = re.compile(r"^acc#(\d+)-")
+from gui.log_parsing import LABEL_RE
+from gui.run_history import RunHistoryDialog
 
 DEFAULTS = {
     "RAMP_START_TIME": "08:44:57.500",
@@ -19,6 +18,7 @@ DEFAULTS = {
 
 class RunPanel(QWidget):
     run_requested = pyqtSignal()
+    run_now_requested = pyqtSignal()
 
     def __init__(self, env: dict, parent=None):
         super().__init__(parent)
@@ -30,7 +30,9 @@ class RunPanel(QWidget):
             self._order_cap = int(DEFAULTS["ORDER_CAP"])
 
         outer = QVBoxLayout(self)
-        outer.addWidget(QLabel("Run"))
+        header = QLabel("Run")
+        header.setProperty("role", "section-header")
+        outer.addWidget(header)
 
         form = QFormLayout()
         self.ramp_field = QLineEdit(env.get("RAMP_START_TIME", DEFAULTS["RAMP_START_TIME"]))
@@ -46,8 +48,18 @@ class RunPanel(QWidget):
         outer.addLayout(form)
 
         self.run_button = QPushButton("Run")
+        self.run_button.setProperty("role", "primary")
         self.run_button.clicked.connect(self.run_requested.emit)
         outer.addWidget(self.run_button)
+
+        self.run_now_button = QPushButton("Run Now")
+        self.run_now_button.setToolTip("Skip the ramp/target wait and submit orders immediately")
+        self.run_now_button.clicked.connect(self.run_now_requested.emit)
+        outer.addWidget(self.run_now_button)
+
+        self.history_button = QPushButton("History")
+        self.history_button.clicked.connect(self._on_history_clicked)
+        outer.addWidget(self.history_button)
 
         self.counters_grid = QGridLayout()
         outer.addLayout(self.counters_grid)
@@ -65,6 +77,17 @@ class RunPanel(QWidget):
             "ORDER_CAP": self.cap_field.text(),
             "MAX_CONSECUTIVE_REAL_FAILURES": self.breaker_field.text(),
         }
+
+    def set_timing_config(self, timing: dict) -> None:
+        self.ramp_field.setText(timing.get("RAMP_START_TIME", DEFAULTS["RAMP_START_TIME"]))
+        self.target_field.setText(timing.get("TARGET_OPEN_TIME", DEFAULTS["TARGET_OPEN_TIME"]))
+        self.rate_field.setText(timing.get("SAFE_RATE_PER_SEC", DEFAULTS["SAFE_RATE_PER_SEC"]))
+        self.cap_field.setText(timing.get("ORDER_CAP", DEFAULTS["ORDER_CAP"]))
+        self.breaker_field.setText(timing.get("MAX_CONSECUTIVE_REAL_FAILURES", DEFAULTS["MAX_CONSECUTIVE_REAL_FAILURES"]))
+        try:
+            self._order_cap = int(self.cap_field.text())
+        except (ValueError, TypeError):
+            pass
 
     def attach_runner(self, runner) -> None:
         runner.log_line.connect(self._on_log_line)
@@ -111,3 +134,8 @@ class RunPanel(QWidget):
 
     def _on_finished(self, exit_code: int) -> None:
         self.log_view.appendPlainText(f"--- process exited with code {exit_code} ---")
+
+    def _on_history_clicked(self) -> None:
+        dialog = RunHistoryDialog(parent=self)
+        dialog.exec()
+

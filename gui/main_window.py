@@ -2,12 +2,16 @@ import asyncio
 import os
 
 from PyQt6.QtCore import QThread, pyqtSignal
-from PyQt6.QtWidgets import QMainWindow, QWidget, QHBoxLayout, QVBoxLayout, QPushButton
+from PyQt6.QtWidgets import (
+    QMainWindow, QWidget, QHBoxLayout, QVBoxLayout, QPushButton,
+    QComboBox, QInputDialog, QMessageBox,
+)
 
 from gui.config_io import read_env, write_env, load_orders, dump_orders
 from gui.panels.accounts_panel import AccountsPanel
 from gui.panels.orders_panel import OrdersPanel
 from gui.panels.run_panel import RunPanel
+from gui.profiles import list_profiles, load_profile, save_profile, delete_profile
 from gui.runner import TradingRunner
 
 ENV_PATH = ".env"
@@ -60,6 +64,20 @@ class MainWindow(QMainWindow):
         panels_layout.addWidget(self.run_panel, stretch=1)
         outer.addWidget(panels, stretch=1)
 
+        profile_row = QWidget()
+        profile_layout = QHBoxLayout(profile_row)
+        profile_layout.setContentsMargins(0, 0, 0, 0)
+        self.profile_combo = QComboBox()
+        self.profile_combo.addItems(list_profiles())
+        self.profile_save_button = QPushButton("Save Profile")
+        self.profile_save_as_button = QPushButton("Save As...")
+        self.profile_delete_button = QPushButton("Delete Profile")
+        profile_layout.addWidget(self.profile_combo, stretch=1)
+        profile_layout.addWidget(self.profile_save_button)
+        profile_layout.addWidget(self.profile_save_as_button)
+        profile_layout.addWidget(self.profile_delete_button)
+        outer.addWidget(profile_row)
+
         self.save_button = QPushButton("Save")
         outer.addWidget(self.save_button)
 
@@ -70,6 +88,19 @@ class MainWindow(QMainWindow):
         self.save_button.clicked.connect(self._on_save)
         self.accounts_panel.login_requested.connect(self._on_login_requested)
         self.run_panel.run_requested.connect(self._on_run_clicked)
+        self.run_panel.run_now_requested.connect(self._on_run_now_clicked)
+
+        self.profile_combo.currentTextChanged.connect(self._on_profile_selected)
+        self.profile_save_button.clicked.connect(self._on_profile_save)
+        self.profile_save_as_button.clicked.connect(self._on_profile_save_as)
+        self.profile_delete_button.clicked.connect(self._on_profile_delete)
+
+        last_profile = env.get("LAST_PROFILE", "")
+        if last_profile and last_profile in list_profiles():
+            index = self.profile_combo.findText(last_profile)
+            if index >= 0:
+                self.profile_combo.setCurrentIndex(index)
+                self._on_profile_selected(last_profile)
 
     def _current_env_updates(self) -> dict:
         updates = self.run_panel.get_timing_config()
@@ -78,6 +109,49 @@ class MainWindow(QMainWindow):
 
     def _on_save(self) -> None:
         write_env(self._current_env_updates(), self.env_path)
+
+    def _on_profile_selected(self, name: str) -> None:
+        if not name:
+            return
+        try:
+            profile = load_profile(name)
+        except FileNotFoundError:
+            return
+        self.orders_panel.set_orders(profile.get("orders", []))
+        self.run_panel.set_timing_config(profile.get("timing", {}))
+        write_env({"LAST_PROFILE": name}, self.env_path)
+
+    def _on_profile_save(self) -> None:
+        name = self.profile_combo.currentText()
+        if not name:
+            self._on_profile_save_as()
+            return
+        save_profile(name, self.orders_panel.get_orders(), self.run_panel.get_timing_config())
+
+    def _on_profile_save_as(self) -> None:
+        name, ok = QInputDialog.getText(self, "Save Profile As", "Profile name:")
+        name = name.strip()
+        if not ok or not name:
+            return
+        save_profile(name, self.orders_panel.get_orders(), self.run_panel.get_timing_config())
+        if self.profile_combo.findText(name) < 0:
+            self.profile_combo.addItem(name)
+        self.profile_combo.setCurrentText(name)
+        write_env({"LAST_PROFILE": name}, self.env_path)
+
+    def _on_profile_delete(self) -> None:
+        name = self.profile_combo.currentText()
+        if not name:
+            return
+        confirm = QMessageBox.question(
+            self, "Delete Profile", f"Delete profile '{name}'?",
+        )
+        if confirm != QMessageBox.StandardButton.Yes:
+            return
+        delete_profile(name)
+        index = self.profile_combo.currentIndex()
+        if index >= 0:
+            self.profile_combo.removeItem(index)
 
     def _on_login_requested(self, account_idx: int) -> None:
         if account_idx in self._login_workers and self._login_workers[account_idx].isRunning():
@@ -95,9 +169,21 @@ class MainWindow(QMainWindow):
         self._login_workers.pop(account_idx, None)
 
     def _on_run_clicked(self) -> None:
-        self._on_save()  # implicit save before launch, no separate confirm screen
+        self._launch_runner()  # scheduled run, no separate confirm screen
+
+    def _on_run_now_clicked(self) -> None:
+        confirm = QMessageBox.question(
+            self, "Run Now",
+            "Run Now skips the ramp/target wait and submits orders immediately. Continue?",
+        )
+        if confirm != QMessageBox.StandardButton.Yes:
+            return
+        self._launch_runner(extra_args=["--now"])
+
+    def _launch_runner(self, extra_args: list | None = None) -> None:
+        self._on_save()  # implicit save before launch
         os.makedirs("logs", exist_ok=True)
-        self._runner = TradingRunner(parent=self)
+        self._runner = TradingRunner(extra_args=extra_args, parent=self)
         self.run_panel.attach_runner(self._runner)
         self._runner.start()
 
@@ -107,11 +193,6 @@ class MainWindow(QMainWindow):
                 worker.requestInterruption()
                 worker.quit()
                 worker.wait(150)
-        if hasattr(self, "orders_panel") and hasattr(self.orders_panel, "_active_resolvers"):
-            for worker in list(self.orders_panel._active_resolvers.values()):
-                if worker.isRunning():
-                    worker.requestInterruption()
-                    worker.quit()
-                    worker.wait(150)
+        if hasattr(self, "orders_panel"):
+            self.orders_panel.closeEvent(event)
         super().closeEvent(event)
-
