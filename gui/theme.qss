@@ -133,3 +133,29 @@ QLabel[role="status-ok"] {
 QLabel[role="status-fail"] {
     color: #b3382c;
 }
+
+QPushButton[role="primary"] {
+    background-color: #4a6156;
+    color: #ffffff;
+    border: 1px solid #3a4d44;
+    font-weight: 600;
+}
+
+QPushButton[role="primary"]:hover {
+    background-color: #3a4d44;
+}
+
+QPushButton[role="primary"]:pressed {
+    background-color: #2f3f38;
+}
+
+QLabel[role="section-header"] {
+    font-size: 11px;
+    font-weight: 600;
+    letter-spacing: 1px;
+    text-transform: uppercase;
+    color: #5a5f5a;
+    border-bottom: 1px solid #dcdcdc;
+    padding-bottom: 4px;
+}
+

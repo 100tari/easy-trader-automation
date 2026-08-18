@@ -19,7 +19,7 @@ class PriceWidget(QWidget):
         self._sta_max: float | None = None
 
         layout = QVBoxLayout(self)
-        layout.setContentsMargins(1, 1, 1, 1)
+        layout.setContentsMargins(2, 2, 2, 2)
         layout.setSpacing(2)
 
         self.price_input = QLineEdit()
@@ -32,7 +32,7 @@ class PriceWidget(QWidget):
 
         chips_layout = QHBoxLayout()
         chips_layout.setContentsMargins(0, 0, 0, 0)
-        chips_layout.setSpacing(3)
+        chips_layout.setSpacing(4)
 
         self.min_chip = QPushButton("Min: —")
         self.min_chip.setProperty("role", "range-chip-min")
