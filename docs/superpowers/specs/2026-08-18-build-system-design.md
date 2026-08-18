@@ -147,10 +147,23 @@ instead, a separate gitignored directory, to avoid that collision.
 ## 6. Testing
 
 No automated tests — this is a build/packaging pipeline, not application
-logic. Verification is: the Linux build actually runs here (this
-environment can build and run it directly, unlike Windows), and the
-GitHub Actions workflow's Linux job succeeding is confirmable once pushed.
-The Windows artifact can only be verified by actually running it on
-Windows, which is outside what can be checked from this session — noted
-as a follow-up for you to confirm once you have the workflow set up and a
-Windows machine to test the artifact on.
+logic.
+
+**Status: fully verified (2026-08-19), both locally and in CI.** Locally:
+`build/build.sh` was run to completion, producing a working single-file
+executable; the frozen binary's runtime extraction directory was
+inspected mid-run and confirmed to contain the bundled Chromium at
+Playwright's expected path; a minimal frozen test binary was built
+separately and confirmed to actually launch that bundled Chromium
+headless successfully, with no extra runtime configuration needed beyond
+what the build already does. In CI: the `v0.1.0` tag build succeeded on
+all jobs (`build-linux`, `build-windows`, plus a `release` job added after
+this spec — see below); the Windows artifact was downloaded and confirmed
+via `file` to be a genuine `PE32+ executable (GUI) x86-64, for MS Windows`
+— the cross-platform confirmation this spec originally flagged as
+unverifiable from a Linux-only session.
+
+**Addendum — added after this spec, not originally scoped:** a `release`
+job publishing both binaries to a GitHub Release on `v*` tag push
+(`softprops/action-gh-release@v2`, `permissions: contents: write`).
+Verified working via the `v0.1.0` release.

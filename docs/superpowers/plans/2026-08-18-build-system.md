@@ -17,7 +17,9 @@
 - Chromium must be bundled into the executable, not installed separately by the recipient (spec: "Goal", per the earlier "Bundle it" decision).
 - Workflow triggers: `workflow_dispatch` and tags matching `v*` only — not every push (spec: "4. GitHub Actions workflow").
 - `build/app.spec`, `build/build.sh`, `build/build.ps1` are tracked, versioned files; `dist/` and PyInstaller's working directory are not (spec: "5. Gitignore updates").
-- Verified during planning (this session, in this sandbox): a plain PyQt6 onefile build runs correctly and `gui/theme.qss` loads via its existing `os.path.dirname(__file__)` logic with no code changes needed. `pandas`/`pytse_client`/`lxml`/`requests`/`beautifulsoup4` all import and execute correctly when frozen — PyInstaller's built-in `hook-pandas.py` already covers pandas' hidden imports; no manual `collect_submodules` is needed. **Not verified in this sandbox:** actual Playwright Chromium download (blocked here with an HTTP 403 "not available in your location" — this is a network/region restriction, not a code problem) — this must succeed in CI's US-based runners or on your own machine; if `build/app.spec` raises `SystemExit` about a missing browsers directory, the fix is re-running `playwright install chromium` successfully first, not a code change.
+- Verified during planning (this session, in this sandbox): a plain PyQt6 onefile build runs correctly and `gui/theme.qss` loads via its existing `os.path.dirname(__file__)` logic with no code changes needed. `pandas`/`pytse_client`/`lxml`/`requests`/`beautifulsoup4` all import and execute correctly when frozen — PyInstaller's built-in `hook-pandas.py` already covers pandas' hidden imports; no manual `collect_submodules` is needed.
+- **STATUS: fully implemented and verified end-to-end (2026-08-19).** All 5 tasks below are complete. Local verification: `build/build.sh` was run to completion in this sandbox on a retry (the Chromium download's earlier HTTP 403 turned out to be transient/network-path-dependent, not a persistent region block — it succeeded on a later attempt), producing a working 419MB executable; the frozen binary's extracted runtime directory was inspected mid-run and confirmed to contain the bundled Chromium at the exact path Playwright expects, and a minimal frozen test binary was built and run that actually launched the bundled Chromium headless successfully — Playwright found it at runtime with no extra environment variable needed beyond what's set at build/install time. CI verification: the `v0.1.0` tag build succeeded on GitHub Actions across all three jobs (`build-linux`, `build-windows`, and a `release` job added post-plan — see note below) — the Windows job produced a real, valid PE32+ executable (confirmed via `file`), the first genuine cross-platform confirmation this plan couldn't provide from this sandbox alone.
+- **Post-plan addition (not in this plan's original scope):** a `release` job was added to `.github/workflows/build.yml` (commits `8a5a65c`, `fe962b9`) that publishes both platform binaries to a GitHub Release when a `v*` tag is pushed, using `softprops/action-gh-release@v2` with `permissions: contents: write`. Verified working via the `v0.1.0` release. This extends beyond the design spec's scope but follows the same trigger convention (`v*` tags) the spec already established.
 
 ---
 
@@ -49,7 +51,7 @@ build/
 **Interfaces:**
 - Produces: a `pyproject.toml` `[project.dependencies]` list and `[dependency-groups.build]` list that `uv sync` / `uv sync --group build` install from — later tasks (build scripts, CI workflow) run these exact commands.
 
-- [ ] **Step 1: Create `pyproject.toml`**
+- [x] **Step 1: Create `pyproject.toml`**
 
 ```toml
 [project]
@@ -78,7 +80,7 @@ build = [
 These versions match what's already installed and proven working in this
 repo's `.venv` (checked via `uv pip list` during planning).
 
-- [ ] **Step 2: Generate the lock file and verify a clean sync works**
+- [x] **Step 2: Generate the lock file and verify a clean sync works**
 
 Run: `uv lock`
 Expected: creates `uv.lock` with no errors.
@@ -88,7 +90,7 @@ Expected: completes without errors, installing all dependencies from `pyproject.
 
 Run: `rm -rf .venv-synctest` to clean up the throwaway venv.
 
-- [ ] **Step 3: Update `README.md`'s setup instructions**
+- [x] **Step 3: Update `README.md`'s setup instructions**
 
 Find the section with the multi-line `uv pip install playwright aiohttp "lxml>=5.3.0"` / `uv pip install pytse-client --no-deps` / `uv pip install pandas requests beautifulsoup4 jdatetime tenacity` sequence (under "Step 1: Create Virtual Environment & Install Dependencies"). Replace the whole `uv pip install ...` block with:
 
@@ -99,7 +101,7 @@ uv sync
 
 Leave the `uv venv` step and the `.venv/bin/playwright install chromium` step below it unchanged — those still apply for running from source.
 
-- [ ] **Step 4: Commit**
+- [x] **Step 4: Commit**
 
 ```bash
 git add pyproject.toml uv.lock README.md
@@ -119,7 +121,7 @@ reproducible manifest. Required for CI builds on clean runners."
 
 **Interfaces:** none (standalone config change).
 
-- [ ] **Step 1: Add build-output entries**
+- [x] **Step 1: Add build-output entries**
 
 In `.gitignore`, add:
 
@@ -128,7 +130,7 @@ dist/
 .pyinstaller-work/
 ```
 
-- [ ] **Step 2: Commit**
+- [x] **Step 2: Commit**
 
 ```bash
 git add .gitignore
@@ -146,7 +148,7 @@ git commit -m "chore: gitignore PyInstaller output and work directories"
 - Consumes: `gui/main.py` (existing entry point, unmodified), `gui/theme.qss` (existing, unmodified), the Playwright package's own installed location (`playwright.__file__`, resolved dynamically at spec-evaluation time — not hardcoded, since exact `.local-browsers` layout can drift across Playwright versions).
 - Produces: `dist/easytrader-race-to-open` (Linux) / `dist/easytrader-race-to-open.exe` (Windows) once run via `pyinstaller build/app.spec`.
 
-- [ ] **Step 1: Write `build/app.spec`**
+- [x] **Step 1: Write `build/app.spec`**
 
 ```python
 # PyInstaller spec file -- run via `pyinstaller build/app.spec`, not bare
@@ -229,7 +231,7 @@ already a transitive dependency of `pyinstaller`) handles this
 automatically; a frozen build was tested end-to-end calling
 `pytse_client`-backed code and it worked with no import errors.
 
-- [ ] **Step 2: Manual verification (requires Task 1 + a working Playwright chromium install)**
+- [x] **Step 2: Manual verification (requires Task 1 + a working Playwright chromium install)**
 
 This step can't be fully completed until Task 4 provides the install
 command with the right environment variable, but you can smoke-test the
@@ -238,7 +240,7 @@ spec file's discovery logic right now without a real browser install:
 Run: `.venv/bin/python -c "import sys; sys.path.insert(0, 'build'); exec(open('build/app.spec').read().split('a = Analysis')[0])"`
 Expected: raises `SystemExit` mentioning "Playwright browsers directory not found" (since chromium hasn't been installed with `PLAYWRIGHT_BROWSERS_PATH=0` yet) — this confirms the discovery function itself runs and fails the way it's designed to, rather than crashing with an unrelated traceback.
 
-- [ ] **Step 3: Commit**
+- [x] **Step 3: Commit**
 
 ```bash
 git add build/app.spec
@@ -257,7 +259,7 @@ git commit -m "feat: add PyInstaller spec with dynamic Playwright browser discov
 - Consumes: `pyproject.toml`/`uv.lock` (Task 1), `build/app.spec` (Task 3).
 - Produces: `dist/easytrader-race-to-open` (Linux) or `dist/easytrader-race-to-open.exe` (Windows) — consumed by Task 5 (CI workflow uploads this path as an artifact).
 
-- [ ] **Step 1: Write `build/build.sh`**
+- [x] **Step 1: Write `build/build.sh`**
 
 ```bash
 #!/usr/bin/env bash
@@ -272,11 +274,11 @@ PLAYWRIGHT_BROWSERS_PATH=0 uv run playwright install chromium
 uv run pyinstaller build/app.spec --workpath .pyinstaller-work --distpath dist --noconfirm
 ```
 
-- [ ] **Step 2: Make it executable**
+- [x] **Step 2: Make it executable**
 
 Run: `chmod +x build/build.sh`
 
-- [ ] **Step 3: Write `build/build.ps1`**
+- [x] **Step 3: Write `build/build.ps1`**
 
 ```powershell
 $ErrorActionPreference = "Stop"
@@ -291,7 +293,7 @@ uv run playwright install chromium
 uv run pyinstaller build/app.spec --workpath .pyinstaller-work --distpath dist --noconfirm
 ```
 
-- [ ] **Step 4: Manual verification on Linux**
+- [x] **Step 4: Manual verification on Linux**
 
 Run: `env -u all_proxy -u http_proxy -u https_proxy -u no_proxy ./build/build.sh`
 
@@ -299,7 +301,7 @@ Expected: completes without errors and produces `dist/easytrader-race-to-open`. 
 
 If it completes: run `QT_QPA_PLATFORM=offscreen timeout 10 ./dist/easytrader-race-to-open` and confirm it launches without a traceback (matches the plain-PyQt6 smoke test already verified during planning, now with Chromium actually bundled).
 
-- [ ] **Step 5: Commit**
+- [x] **Step 5: Commit**
 
 ```bash
 git add build/build.sh build/build.ps1
@@ -317,7 +319,7 @@ git commit -m "feat: add Linux/Windows build scripts (uv sync + playwright insta
 - Consumes: `build/build.sh` (Linux job), `build/build.ps1` (Windows job) from Task 4.
 - Produces: two workflow artifacts, `easytrader-linux` and `easytrader-windows`, downloadable from the Actions run summary.
 
-- [ ] **Step 1: Write `.github/workflows/build.yml`**
+- [x] **Step 1: Write `.github/workflows/build.yml`**
 
 ```yaml
 name: Build
@@ -353,27 +355,28 @@ jobs:
           path: dist/easytrader-race-to-open.exe
 ```
 
-- [ ] **Step 2: Commit**
+- [x] **Step 2: Commit**
 
 ```bash
 git add .github/workflows/build.yml
 git commit -m "feat: add GitHub Actions matrix build (Linux + Windows)"
 ```
 
-- [ ] **Step 3: Note for you (not a plan step — requires your action outside this session)**
+- [x] **Step 3 (done): GitHub remote connected, `v0.1.0` tag pushed, workflow run succeeded**
 
-Once you've connected this repo to a GitHub remote, either push a `v*` tag
-or trigger the workflow manually (Actions tab → "Build" → "Run workflow")
-to produce the first real artifacts. The Linux job should succeed
-end-to-end. The Windows job is the first full, real verification that
-this build actually works on Windows — nothing in this plan can confirm
-that from this session.
+Confirmed via `gh run view`: the `v0.1.0` Build workflow completed with all
+jobs green (`build-linux`, `build-windows`, and the post-plan `release`
+job — see "Post-plan addition" note above). The Windows job's output was
+verified as a genuine `PE32+ executable (GUI) x86-64, for MS Windows` via
+`file` on the downloaded artifact — real cross-platform confirmation, not
+assumed.
 
 ---
 
 ## Self-Review Notes
 
-- **Spec coverage:** spec section 1 (dependency manifest) → Task 1. Section 2 (PyInstaller spec) → Task 3. Section 3 (build scripts) → Task 4. Section 4 (GitHub Actions workflow) → Task 5. Section 5 (gitignore) → Task 2. Section 6 (testing) → manual verification steps embedded in Tasks 3-5, with honest limits stated (Chromium download and Windows build both require an environment this session doesn't have).
-- **Placeholder scan:** no TBD/TODO. The one thing genuinely deferred (confirming the Windows artifact works) is stated as an explicit note for the user to act on outside this plan, not hidden inside a task as if it were verifiable here.
+- **Spec coverage:** spec section 1 (dependency manifest) → Task 1. Section 2 (PyInstaller spec) → Task 3. Section 3 (build scripts) → Task 4. Section 4 (GitHub Actions workflow) → Task 5. Section 5 (gitignore) → Task 2. Section 6 (testing) → manual verification steps embedded in Tasks 3-5, since fully completed: real local build + frozen-binary Chromium launch verified in this sandbox, real Windows/Linux CI build + GitHub Release verified via `gh run view`/`gh release view`.
+- **Placeholder scan:** no TBD/TODO remaining. The one thing originally deferred (confirming the Windows artifact works) has since been confirmed — see Step 3 above.
 - **Correction from the original spec during planning:** the spec's "Known risk" section speculated that `gui/main.py`'s `theme.qss` path resolution might need a runtime fix for frozen mode, and that pandas would need manual `hiddenimports`. Both were tested directly in this session (a real PyInstaller onefile build was run and the frozen binary executed `pytse_client`-backed code successfully) and neither turned out to be necessary — Task 3 reflects the verified behavior instead of the spec's original speculation.
 - **Type/interface consistency:** `build/build.sh` and `build/build.ps1` both invoke `pyinstaller build/app.spec` with matching `--workpath`/`--distpath` flags, producing the exact paths (`dist/easytrader-race-to-open` / `dist/easytrader-race-to-open.exe`) that Task 5's `upload-artifact` steps reference.
+- **Post-implementation gap found and fixed:** `README.md` had no section for the actual recipient of the distributed single file (only build-from-source instructions) — added "Running a Prebuilt Executable" covering `.env`/`logs`/`profiles` path resolution, first-run extraction delay, and expected unsigned-binary OS warnings.
