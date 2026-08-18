@@ -1,11 +1,13 @@
+import threading
 import requests
 
-from PyQt6.QtCore import Qt, QThread, QTimer, pyqtSignal
+from PyQt6.QtCore import Qt, QTimer
 from PyQt6.QtWidgets import (
     QWidget, QVBoxLayout, QHBoxLayout, QLabel, QPushButton,
     QTableWidget, QHeaderView, QLineEdit,
 )
 
+from gui.tse_pool import POOL, SymbolResolveTask
 from gui.widgets.buy_sell_switch import BuySellSwitch
 from gui.widgets.price_widget import PriceWidget
 
@@ -19,10 +21,14 @@ def normalize_symbol(s: str) -> str:
     return s.replace("ي", "ی").replace("ك", "ک").replace("\u200c", "").strip()
 
 
-def resolve_tse_ticker(symbol: str) -> dict | None:
+def resolve_tse_ticker_cancellable(symbol: str, cancel_event: threading.Event | None = None) -> dict | None:
     """
     Robustly resolves ticker metadata (ISIN, title, daily min/max limits)
     using pytse_client with an online TSETMC search fallback for all stocks/funds (including بتیس).
+
+    If cancel_event is set (checked once, between the pytse_client attempt
+    and the HTTP fallback loop below), returns None early without starting
+    the second blocking network call.
     """
     sym = normalize_symbol(symbol)
     if not sym:
@@ -51,10 +57,13 @@ def resolve_tse_ticker(symbol: str) -> dict | None:
     except Exception:
         pass
 
+    if cancel_event is not None and cancel_event.is_set():
+        return None
+
     # 2. Try online TSETMC search fallback for funds, new listings, or alternate spellings
     for q in [sym, sym.replace("ی", "ي").replace("ک", "ك")]:
         try:
-            url = f"http://old.tsetmc.com/tsev2/data/search.aspx?skey={q}"
+            url = f"https://old.tsetmc.com/tsev2/data/search.aspx?skey={q}"
             resp = requests.get(url, headers={"User-Agent": "Mozilla/5.0"}, timeout=4)
             if resp.status_code == 200 and resp.text:
                 for item in resp.text.strip().split(";"):
@@ -99,39 +108,23 @@ def resolve_tse_ticker(symbol: str) -> dict | None:
     return None
 
 
-class SymbolResolverThread(QThread):
-    resolved = pyqtSignal(int, str, dict)
-    failed = pyqtSignal(int, str, str)
-
-    def __init__(self, row_id: int, symbol: str, parent=None):
-        super().__init__(parent)
-        self.row_id = row_id
-        self.symbol = symbol
-
-    def run(self) -> None:
-        try:
-            res = resolve_tse_ticker(self.symbol)
-            if res is not None and not self.isInterruptionRequested():
-                self.resolved.emit(self.row_id, self.symbol, res)
-            elif not self.isInterruptionRequested():
-                self.failed.emit(self.row_id, self.symbol, "Not in TSE index")
-        except Exception as e:
-            if not self.isInterruptionRequested():
-                self.failed.emit(self.row_id, self.symbol, str(e))
+def resolve_tse_ticker(symbol: str) -> dict | None:
+    """Backward-compatible non-cancellable wrapper, used by CLI-side callers if any."""
+    return resolve_tse_ticker_cancellable(symbol, cancel_event=None)
 
 
 class OrdersPanel(QWidget):
     def __init__(self, orders: list, parent=None):
         super().__init__(parent)
-        self._active_resolvers: dict[int, SymbolResolverThread] = {}
+        self._active_resolvers: dict[int, threading.Event] = {}
         self._next_row_id = 0
 
         outer = QVBoxLayout(self)
-        outer.setContentsMargins(4, 4, 4, 4)
+        outer.setContentsMargins(8, 8, 8, 8)
 
         header_layout = QHBoxLayout()
         header_title = QLabel("Target Orders")
-        header_title.setStyleSheet("font-weight: bold; font-size: 14px;")
+        header_title.setProperty("role", "section-header")
         header_layout.addWidget(header_title)
         header_layout.addStretch(1)
 
@@ -154,13 +147,18 @@ class OrdersPanel(QWidget):
         self.table.verticalHeader().setVisible(False)
 
         header = self.table.horizontalHeader()
-        header.setSectionResizeMode(0, QHeaderView.ResizeMode.Interactive)  # Symbol
-        header.setSectionResizeMode(1, QHeaderView.ResizeMode.Stretch)      # Name
+        header.setSectionResizeMode(0, QHeaderView.ResizeMode.Stretch)      # Symbol
         header.setSectionResizeMode(2, QHeaderView.ResizeMode.Interactive)  # ISIN (Optional)
         header.setSectionResizeMode(3, QHeaderView.ResizeMode.Interactive)  # Price
         header.setSectionResizeMode(4, QHeaderView.ResizeMode.Interactive)  # Qty
         header.setSectionResizeMode(5, QHeaderView.ResizeMode.Fixed)        # Side
         header.setSectionResizeMode(6, QHeaderView.ResizeMode.Fixed)        # Actions
+
+        # Name (column 1) stays populated internally -- make_order_payload()
+        # sends symbolName to the broker, so it can't be dropped from the
+        # data -- it's just hidden from the visible table; Symbol alone is
+        # enough for the user to work from.
+        self.table.setColumnHidden(1, True)
 
         self.table.setColumnWidth(0, 115)
         self.table.setColumnWidth(2, 135)
@@ -209,9 +207,6 @@ class OrdersPanel(QWidget):
         price_val = order.get("price", "")
         qty_val = str(order.get("quantity", "")) if order.get("quantity") is not None else ""
         side_val = 1 if order.get("side") in (1, "sell", "SELL") else 0
-
-        if not symbol_val and isin_val:
-            symbol_val = isin_val
 
         # 0: Symbol Input (QLineEdit with instant resolution on editing)
         sym_input = QLineEdit(symbol_val)
@@ -298,24 +293,24 @@ class OrdersPanel(QWidget):
 
         symbol = sym_input.text().strip()
         if not symbol:
+            self._cancel_resolver_for_row(row_id)
             return
 
         if row_id in self._active_resolvers:
-            existing = self._active_resolvers[row_id]
-            if existing.isRunning() and normalize_symbol(existing.symbol) == normalize_symbol(symbol):
-                return
-
-        self._cancel_resolver_for_row(row_id)
+            self._cancel_resolver_for_row(row_id)
 
         name_w = self.table.cellWidget(row, 1)
         if isinstance(name_w, QLineEdit) and not name_w.text().strip():
             name_w.setPlaceholderText("Resolving TSE...")
 
-        worker = SymbolResolverThread(row_id, symbol, self)
-        worker.resolved.connect(self._on_symbol_resolved)
-        worker.failed.connect(self._on_symbol_failed)
-        self._active_resolvers[row_id] = worker
-        worker.start()
+        cancel_event = threading.Event()
+        self._active_resolvers[row_id] = cancel_event
+        task = SymbolResolveTask(
+            row_id, symbol, cancel_event,
+            on_resolved=self._on_symbol_resolved,
+            on_failed=self._on_symbol_failed,
+        )
+        POOL.start(task)
 
     def _on_symbol_resolved(self, row_id: int, symbol: str, data: dict) -> None:
         self._active_resolvers.pop(row_id, None)
@@ -403,11 +398,7 @@ class OrdersPanel(QWidget):
 
     def _cancel_resolver_for_row(self, row_id: int) -> None:
         if row_id in self._active_resolvers:
-            worker = self._active_resolvers.pop(row_id)
-            if worker.isRunning():
-                worker.requestInterruption()
-                worker.quit()
-                worker.wait(150)
+            self._active_resolvers.pop(row_id).set()
 
     def _get_row_side(self, row: int) -> int:
         switch_container = self.table.cellWidget(row, 5)
@@ -424,6 +415,13 @@ class OrdersPanel(QWidget):
                 symbol = sym_w.text().strip()
                 if symbol:
                     self._trigger_symbol_resolution_for_input(sym_w)
+
+    def set_orders(self, orders: list) -> None:
+        for row_id in list(self._active_resolvers.keys()):
+            self._cancel_resolver_for_row(row_id)
+        self.table.setRowCount(0)
+        for order in orders:
+            self._add_row(order)
 
     def get_orders(self) -> list:
         orders = []
@@ -476,9 +474,8 @@ class OrdersPanel(QWidget):
         return orders
 
     def closeEvent(self, event) -> None:
-        for worker in list(self._active_resolvers.values()):
-            if worker.isRunning():
-                worker.requestInterruption()
-                worker.quit()
-                worker.wait(150)
+        for cancel_event in list(self._active_resolvers.values()):
+            cancel_event.set()
+        from gui.tse_pool import POOL
+        POOL.waitForDone(msecs=5000)
         super().closeEvent(event)
