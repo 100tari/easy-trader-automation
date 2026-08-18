@@ -87,6 +87,8 @@ class MainWindow(QMainWindow):
 
         self.save_button.clicked.connect(self._on_save)
         self.accounts_panel.login_requested.connect(self._on_login_requested)
+        self.accounts_panel.add_account_requested.connect(self._on_add_account_requested)
+        self.accounts_panel.remove_account_requested.connect(self._on_remove_account_requested)
         self.run_panel.run_requested.connect(self._on_run_clicked)
         self.run_panel.run_now_requested.connect(self._on_run_now_clicked)
 
@@ -152,6 +154,32 @@ class MainWindow(QMainWindow):
         index = self.profile_combo.currentIndex()
         if index >= 0:
             self.profile_combo.removeItem(index)
+
+    def _on_add_account_requested(self) -> None:
+        new_idx = self._num_accounts + 1
+        write_env({"NUM_ACCOUNTS": str(new_idx)}, self.env_path)
+        self._num_accounts = new_idx
+        self.accounts_panel.add_row(new_idx)
+        self._on_login_requested(new_idx)
+
+    def _on_remove_account_requested(self) -> None:
+        if self._num_accounts <= 1:
+            QMessageBox.information(self, "Remove Account", "At least one account is required.")
+            return
+        confirm = QMessageBox.question(
+            self, "Remove Account",
+            f"Remove account #{self._num_accounts} and its saved token?",
+        )
+        if confirm != QMessageBox.StandardButton.Yes:
+            return
+        removed_idx = self.accounts_panel.remove_last_row()
+        if removed_idx is None:
+            return
+        self._num_accounts = removed_idx - 1
+        write_env({
+            "NUM_ACCOUNTS": str(self._num_accounts),
+            f"EASYTRADER_BEARER_TOKEN_{removed_idx}": "",
+        }, self.env_path)
 
     def _on_login_requested(self, account_idx: int) -> None:
         if account_idx in self._login_workers and self._login_workers[account_idx].isRunning():

@@ -40,29 +40,59 @@ class AccountRow(QWidget):
 
 class AccountsPanel(QWidget):
     login_requested = pyqtSignal(int)
+    add_account_requested = pyqtSignal()
+    remove_account_requested = pyqtSignal()
 
     def __init__(self, num_accounts: int, env: dict, parent=None):
         super().__init__(parent)
         self.rows: dict[int, AccountRow] = {}
 
         outer = QVBoxLayout(self)
-        outer.addWidget(QLabel("Accounts"))
+        header = QLabel("Accounts")
+        header.setProperty("role", "section-header")
+        outer.addWidget(header)
 
         scroll = QScrollArea()
         scroll.setWidgetResizable(True)
         list_widget = QWidget()
-        list_layout = QVBoxLayout(list_widget)
+        self.list_layout = QVBoxLayout(list_widget)
 
         for i in range(1, num_accounts + 1):
             token = env.get(f"EASYTRADER_BEARER_TOKEN_{i}", "")
-            row = AccountRow(i, token)
-            row.login_button.clicked.connect(lambda _, idx=i: self.login_requested.emit(idx))
-            self.rows[i] = row
-            list_layout.addWidget(row)
+            self._insert_row(i, token)
 
-        list_layout.addStretch(1)
+        self.list_layout.addStretch(1)
         scroll.setWidget(list_widget)
         outer.addWidget(scroll)
+
+        button_row = QHBoxLayout()
+        self.add_account_button = QPushButton("+ Add Account")
+        self.remove_account_button = QPushButton("- Remove Account")
+        self.add_account_button.clicked.connect(self.add_account_requested.emit)
+        self.remove_account_button.clicked.connect(self.remove_account_requested.emit)
+        button_row.addWidget(self.add_account_button)
+        button_row.addWidget(self.remove_account_button)
+        outer.addLayout(button_row)
+
+    def _insert_row(self, account_idx: int, token: str = "") -> None:
+        row = AccountRow(account_idx, token)
+        row.login_button.clicked.connect(lambda _, idx=account_idx: self.login_requested.emit(idx))
+        self.rows[account_idx] = row
+        # Insert before the trailing stretch (last item once it's been added).
+        insert_at = max(self.list_layout.count() - 1, 0)
+        self.list_layout.insertWidget(insert_at, row)
+
+    def add_row(self, account_idx: int, token: str = "") -> None:
+        self._insert_row(account_idx, token)
+
+    def remove_last_row(self) -> int | None:
+        if len(self.rows) <= 1:
+            return None
+        last_idx = max(self.rows.keys())
+        row = self.rows.pop(last_idx)
+        self.list_layout.removeWidget(row)
+        row.deleteLater()
+        return last_idx
 
     def set_account_status(self, account_idx: int, valid: bool, detail: str) -> None:
         row = self.rows.get(account_idx)
