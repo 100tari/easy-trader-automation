@@ -171,10 +171,27 @@ def sleep_until(target_epoch_time, spin_wait_window=0.015):
 
 
 def _epoch_today_at(time_str):
+    """Parses HH:MM[:SS[.fraction]] -- seconds and the fractional part are
+    both optional so hand-typed times (e.g. from the GUI) don't need to
+    match the .env.example format exactly."""
     now = datetime.now()
-    h, m, s_ms = time_str.split(":")[0], time_str.split(":")[1], time_str.split(":")[2]
-    s, ms = s_ms.split(".")
-    target_dt = now.replace(hour=int(h), minute=int(m), second=int(s), microsecond=int(ms) * 1000)
+    parts = time_str.strip().split(":")
+    if len(parts) < 2:
+        raise ValueError(f"Invalid time {time_str!r}: expected HH:MM[:SS[.fraction]]")
+
+    h, m = int(parts[0]), int(parts[1])
+    second = 0
+    microsecond = 0
+    if len(parts) >= 3:
+        sec_part = parts[2]
+        if "." in sec_part:
+            s_str, frac_str = sec_part.split(".", 1)
+            second = int(s_str) if s_str else 0
+            microsecond = int((frac_str + "000000")[:6])
+        else:
+            second = int(sec_part)
+
+    target_dt = now.replace(hour=h, minute=m, second=second, microsecond=microsecond)
     if target_dt < now:
         target_dt += timedelta(days=1)
     return target_dt.timestamp()
