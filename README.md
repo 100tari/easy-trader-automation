@@ -66,11 +66,8 @@ Ensure you have `uv` installed (or use `python3 -m venv` as a fallback). Run the
 # Create the virtual environment
 uv venv
 
-# Install the Python dependencies (Playwright, Aiohttp, and pytse-client with dependencies)
-uv pip install playwright aiohttp "lxml>=5.3.0"
-uv pip install pytse-client --no-deps
-uv pip install pandas requests beautifulsoup4 jdatetime tenacity
-uv pip install PyQt6
+# Install pinned dependencies
+uv sync
 ```
 
 ### Step 2: Install Playwright Browser Binaries

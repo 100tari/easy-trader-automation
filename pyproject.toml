@@ -1,0 +1,33 @@
+[project]
+name = "easytrader-race-to-open"
+version = "0.1.0"
+requires-python = ">=3.13"
+dependencies = [
+    "pyqt6==6.11.0",
+    "playwright==1.62.0",
+    "aiohttp==3.14.3",
+    "pytse-client==0.19.1",
+    "lxml==6.1.1",
+    "pandas==3.0.5",
+    "requests==2.34.2",
+    "beautifulsoup4==4.15.0",
+    "jdatetime==6.0.2",
+    "tenacity==9.1.4",
+]
+
+[dependency-groups]
+build = [
+    "pyinstaller>=6.22",
+]
+
+[tool.uv]
+# pytse-client 0.19.1's declared metadata caps lxml<5, jdatetime<4, tenacity<8
+# (and pulls black<23 as a stray dependency), but those caps are stale: the
+# app runs fine with the newer versions below (verified at runtime in .venv
+# and in a frozen PyInstaller onefile build). Overrides force uv to resolve
+# past the stale caps while the lockfile still pins everything exactly.
+override-dependencies = [
+    "lxml==6.1.1",
+    "jdatetime==6.0.2",
+    "tenacity==9.1.4",
+]
