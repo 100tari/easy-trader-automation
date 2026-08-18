@@ -155,6 +155,30 @@ Instead of editing `.env` and running the script from a terminal, you can use th
 
 It reads/writes the same `.env` file the CLI script uses, manages per-account login, and launches/monitors runs.
 
+## Running a Prebuilt Executable
+
+If you received a single-file build (`easytrader-race-to-open` on Linux,
+`easytrader-race-to-open.exe` on Windows — produced by
+`.github/workflows/build.yml`, see `build/` for how it's built) instead of
+a source checkout, no Python, `uv`, or `playwright install` step is
+needed — everything is bundled, including the Chromium browser used for
+login.
+
+A few things to expect:
+
+- **Place `.env` next to the executable** before running it (copy
+  `.env.example`, fill it in — see "Configuration" above). The app reads
+  and writes `.env`, `logs/`, and `profiles/` relative to wherever you run
+  the executable from, the same way it does when run from source.
+- **First launch is slower than normal.** Onefile PyInstaller builds
+  re-extract themselves to a temporary directory on every run (this one is
+  ~400MB, mostly the bundled Chromium) — a few seconds of delay before the
+  window appears is expected, not a hang.
+- **Windows will likely warn about an unrecognized publisher** (SmartScreen)
+  and Linux may need `chmod +x easytrader-race-to-open` first — the binary
+  isn't code-signed. Both are because it's an internal build, not a
+  malfunction.
+
 ---
 
 # Part 2: Developer Guide
