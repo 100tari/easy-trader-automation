@@ -4,3 +4,5 @@ __pycache__/
 logs/
 .playwright_session*/
 profiles/
+dist/
+.pyinstaller-work/
