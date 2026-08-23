@@ -98,29 +98,55 @@ def resolve_orders(orders_list):
         resolved = dict(order)
         if "symbol" in resolved:
             symbol = resolved["symbol"]
+
+            # Normalize side up front -- needed whether or not a live TSE
+            # lookup happens below.
+            side = resolved.get("side", 0)
+            if isinstance(side, str):
+                if side.lower() == "buy":
+                    side = 0
+                elif side.lower() == "sell":
+                    side = 1
+            resolved["side"] = side
+
+            # A "symbol" key doesn't necessarily mean resolution is still
+            # needed: the GUI's orders panel already resolves symbolIsin/
+            # symbolName/price (via its own richer resolver, which has a
+            # TSETMC HTTP fallback this pytse_client-only lookup below does
+            # not) and saves all of it to ORDERS_TO_PLACE alongside "symbol"
+            # for display purposes. Re-resolving here via bare tse.Ticker()
+            # in that case is not just redundant -- it's *weaker* than the
+            # GUI's resolution, so it can fail (SystemExit, aborting the
+            # entire order batch) on a symbol the GUI already successfully
+            # resolved via its fallback path. Only hit tse.Ticker() when
+            # something is actually still missing.
+            needs_lookup = (
+                "symbolIsin" not in resolved
+                or "symbolName" not in resolved
+                or "price" not in resolved
+                or resolved.get("price") in ("max_limit", "min_limit")
+            )
+
+            if not needs_lookup:
+                resolved["price"] = int(resolved["price"])
+                print(f"[TSE] Using already-resolved details for {symbol} -> {resolved['symbolName']} ({resolved['symbolIsin']}) | Price: {resolved['price']}")
+                resolved_list.append(resolved)
+                continue
+
             print(f"[TSE] Resolving details for symbol: {symbol} using pytse-client...")
             try:
                 ticker = tse.Ticker(symbol)
-                
+
                 # Resolve ISIN
                 if "symbolIsin" not in resolved:
                     if hasattr(ticker, "instrument_id") and ticker.instrument_id:
                         resolved["symbolIsin"] = ticker.instrument_id
                     else:
                         raise ValueError(f"Ticker {symbol} has no valid instrument_id.")
-                    
+
                 # Resolve NAME
                 if "symbolName" not in resolved:
                     resolved["symbolName"] = ticker.title if ticker.title else symbol
-                    
-                # Normalize side
-                side = resolved.get("side", 0)
-                if isinstance(side, str):
-                    if side.lower() == "buy":
-                        side = 0
-                    elif side.lower() == "sell":
-                        side = 1
-                resolved["side"] = side
 
                 # Resolve price
                 if "price" not in resolved or resolved["price"] in ("max_limit", "min_limit"):
@@ -130,7 +156,7 @@ def resolve_orders(orders_list):
                         resolved["price"] = int(ticker.sta_min)
                 else:
                     resolved["price"] = int(resolved["price"])
-                
+
                 print(f"[TSE] Resolved {symbol} -> {resolved['symbolName']} ({resolved['symbolIsin']}) | Price: {resolved['price']}")
             except Exception as e:
                 raise SystemExit(f"Error: Failed to resolve symbol {symbol} details: {e}")

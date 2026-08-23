@@ -211,6 +211,7 @@ class MainWindow(QMainWindow):
     def _launch_runner(self, extra_args: list | None = None) -> None:
         self._on_save()  # implicit save before launch
         os.makedirs("logs", exist_ok=True)
+        self.run_panel.clear_log()  # avoid stale output from a prior run looking current
         self._runner = TradingRunner(extra_args=extra_args, parent=self)
         self.run_panel.attach_runner(self._runner)
         self._runner.start()

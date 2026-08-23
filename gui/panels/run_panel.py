@@ -89,6 +89,9 @@ class RunPanel(QWidget):
         except (ValueError, TypeError):
             pass
 
+    def clear_log(self) -> None:
+        self.log_view.clear()
+
     def attach_runner(self, runner) -> None:
         runner.log_line.connect(self._on_log_line)
         runner.attempt_logged.connect(self._on_attempt)
