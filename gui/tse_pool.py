@@ -31,8 +31,10 @@ class SymbolResolveTask(QRunnable):
 
     def __init__(self, row_id: int, symbol: str, cancel_event: threading.Event,
                  on_resolved: Callable[[int, str, dict], None],
-                 on_failed: Callable[[int, str, str], None]):
+                 on_failed: Callable[[int, str, str], None],
+                 force: bool = False):
         super().__init__()
+        self.force = force
         self.row_id = row_id
         self.symbol = symbol
         self.cancel_event = cancel_event
@@ -46,7 +48,7 @@ class SymbolResolveTask(QRunnable):
         if self.cancel_event.is_set():
             return
         try:
-            res = resolve_tse_ticker_cancellable(self.symbol, self.cancel_event)
+            res = resolve_tse_ticker_cancellable(self.symbol, self.cancel_event, force=self.force)
         except Exception as e:
             if not self.cancel_event.is_set():
                 try:

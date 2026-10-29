@@ -111,6 +111,15 @@ QLineEdit:focus, QTimeEdit:focus {
     border-color: #4a6156;
 }
 
+QLineEdit[role="symbol-input"] {
+    font-weight: bold;
+}
+
+QLineEdit[role="price-input"] {
+    font-family: "Menlo", "Consolas", monospace;
+    font-weight: bold;
+}
+
 QLineEdit[state="out-of-range"] {
     border: 1px solid #d9534f;
     background-color: #fff8f8;

@@ -6,3 +6,4 @@ logs/
 profiles/
 dist/
 .pyinstaller-work/
+tickers_data/

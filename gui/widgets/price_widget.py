@@ -26,7 +26,7 @@ class PriceWidget(QWidget):
         self.price_input.setAlignment(Qt.AlignmentFlag.AlignRight)
         self.price_input.setPlaceholderText("Price")
         self.price_input.setSizePolicy(QSizePolicy.Policy.Expanding, QSizePolicy.Policy.Preferred)
-        self.price_input.setStyleSheet("font-family: 'Menlo', 'Consolas', monospace; font-weight: bold;")
+        self.price_input.setProperty("role", "price-input")
         self.price_input.textChanged.connect(self._on_text_changed)
         layout.addWidget(self.price_input)
 

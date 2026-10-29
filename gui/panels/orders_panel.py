@@ -1,4 +1,5 @@
 import threading
+import time
 import requests
 
 from PyQt6.QtCore import Qt, QTimer
@@ -21,7 +22,44 @@ def normalize_symbol(s: str) -> str:
     return s.replace("ي", "ی").replace("ك", "ک").replace("\u200c", "").strip()
 
 
-def resolve_tse_ticker_cancellable(symbol: str, cancel_event: threading.Event | None = None) -> dict | None:
+# Successful lookups are cached briefly: every symbol edit, blur and row
+# reload used to hit pytse_client (and TSETMC) again for the same data.
+# Daily limits don't change intraday, so a minute is plenty fresh; the
+# Refresh button passes force=True to bypass it.
+RESOLVE_CACHE_TTL_SECONDS = 60.0
+_resolve_cache: dict[str, tuple[float, dict]] = {}
+_resolve_cache_lock = threading.Lock()
+
+
+def clear_resolve_cache() -> None:
+    with _resolve_cache_lock:
+        _resolve_cache.clear()
+
+
+def resolve_tse_ticker_cancellable(symbol: str, cancel_event: threading.Event | None = None,
+                                   force: bool = False) -> dict | None:
+    """
+    Cached wrapper around _fetch_tse_ticker. Only successes are cached, and
+    callers get a copy so mutating a result can't poison the cache.
+    """
+    sym = normalize_symbol(symbol)
+    if not sym:
+        return None
+
+    if not force:
+        with _resolve_cache_lock:
+            hit = _resolve_cache.get(sym)
+        if hit is not None and time.monotonic() - hit[0] < RESOLVE_CACHE_TTL_SECONDS:
+            return dict(hit[1])
+
+    result = _fetch_tse_ticker(sym, cancel_event)
+    if result is not None:
+        with _resolve_cache_lock:
+            _resolve_cache[sym] = (time.monotonic(), dict(result))
+    return result
+
+
+def _fetch_tse_ticker(sym: str, cancel_event: threading.Event | None = None) -> dict | None:
     """
     Robustly resolves ticker metadata (ISIN, title, daily min/max limits)
     using pytse_client with an online TSETMC search fallback for all stocks/funds (including بتیس).
@@ -30,10 +68,6 @@ def resolve_tse_ticker_cancellable(symbol: str, cancel_event: threading.Event | 
     and the HTTP fallback loop below), returns None early without starting
     the second blocking network call.
     """
-    sym = normalize_symbol(symbol)
-    if not sym:
-        return None
-
     # 1. Try pytse_client Ticker directly
     try:
         import pytse_client as tse
@@ -117,6 +151,10 @@ class OrdersPanel(QWidget):
     def __init__(self, orders: list, parent=None):
         super().__init__(parent)
         self._active_resolvers: dict[int, threading.Event] = {}
+        # row_id -> normalized symbol last sent for lookup. Lets the debounce
+        # timer and editingFinished (which both fire for one edit) share a
+        # single request instead of cancelling and re-issuing it.
+        self._last_requested: dict[int, str] = {}
         self._next_row_id = 0
 
         outer = QVBoxLayout(self)
@@ -212,7 +250,7 @@ class OrdersPanel(QWidget):
         sym_input = QLineEdit(symbol_val)
         sym_input.setProperty("row_id", row_id)
         sym_input.setPlaceholderText("Symbol")
-        sym_input.setStyleSheet("font-weight: bold;")
+        sym_input.setProperty("role", "symbol-input")
         sym_input.setToolTip("Enter stock ticker symbol (e.g. وبملت, بتیس, شستا)")
         self.table.setCellWidget(row, 0, sym_input)
 
@@ -282,7 +320,7 @@ class OrdersPanel(QWidget):
                     return r
         return -1
 
-    def _trigger_symbol_resolution_for_input(self, sym_input: QLineEdit) -> None:
+    def _trigger_symbol_resolution_for_input(self, sym_input: QLineEdit, force: bool = False) -> None:
         row_id = sym_input.property("row_id")
         if not row_id:
             return
@@ -294,10 +332,16 @@ class OrdersPanel(QWidget):
         symbol = sym_input.text().strip()
         if not symbol:
             self._cancel_resolver_for_row(row_id)
+            self._last_requested.pop(row_id, None)
             return
+
+        normalized = normalize_symbol(symbol)
+        if not force and self._last_requested.get(row_id) == normalized:
+            return  # already requested (or resolved) for this exact symbol
 
         if row_id in self._active_resolvers:
             self._cancel_resolver_for_row(row_id)
+        self._last_requested[row_id] = normalized  # after the cancel, which forgets it
 
         name_w = self.table.cellWidget(row, 1)
         if isinstance(name_w, QLineEdit) and not name_w.text().strip():
@@ -309,6 +353,7 @@ class OrdersPanel(QWidget):
             row_id, symbol, cancel_event,
             on_resolved=self._on_symbol_resolved,
             on_failed=self._on_symbol_failed,
+            force=force,
         )
         POOL.start(task)
 
@@ -352,6 +397,7 @@ class OrdersPanel(QWidget):
 
     def _on_symbol_failed(self, row_id: int, symbol: str, error_msg: str) -> None:
         self._active_resolvers.pop(row_id, None)
+        self._last_requested.pop(row_id, None)  # allow a retry on next blur/edit
         target_row = self._find_row_by_row_id(row_id)
         if target_row < 0:
             return
@@ -399,6 +445,9 @@ class OrdersPanel(QWidget):
     def _cancel_resolver_for_row(self, row_id: int) -> None:
         if row_id in self._active_resolvers:
             self._active_resolvers.pop(row_id).set()
+            # The cancelled lookup never reports back, so forget it or a
+            # later identical request would be skipped as "already requested".
+            self._last_requested.pop(row_id, None)
 
     def _get_row_side(self, row: int) -> int:
         switch_container = self.table.cellWidget(row, 5)
@@ -414,7 +463,7 @@ class OrdersPanel(QWidget):
             if isinstance(sym_w, QLineEdit):
                 symbol = sym_w.text().strip()
                 if symbol:
-                    self._trigger_symbol_resolution_for_input(sym_w)
+                    self._trigger_symbol_resolution_for_input(sym_w, force=True)
 
     def set_orders(self, orders: list) -> None:
         for row_id in list(self._active_resolvers.keys()):
