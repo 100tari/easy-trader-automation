@@ -13,6 +13,7 @@ from gui.panels.orders_panel import OrdersPanel
 from gui.panels.run_panel import RunPanel
 from gui.profiles import list_profiles, load_profile, save_profile, delete_profile
 from gui.runner import TradingRunner
+from gui.validation import validate_orders, validate_timing
 
 ENV_PATH = ".env"
 
@@ -91,6 +92,7 @@ class MainWindow(QMainWindow):
         self.accounts_panel.remove_account_requested.connect(self._on_remove_account_requested)
         self.run_panel.run_requested.connect(self._on_run_clicked)
         self.run_panel.run_now_requested.connect(self._on_run_now_clicked)
+        self.run_panel.stop_requested.connect(self._on_stop_clicked)
 
         self.profile_combo.currentTextChanged.connect(self._on_profile_selected)
         self.profile_save_button.clicked.connect(self._on_profile_save)
@@ -208,12 +210,24 @@ class MainWindow(QMainWindow):
             return
         self._launch_runner(extra_args=["--now"])
 
+    def _on_stop_clicked(self) -> None:
+        if self._runner is not None:
+            self._runner.stop()
+
     def _launch_runner(self, extra_args: list | None = None) -> None:
+        if self._runner is not None and self._runner.is_running():
+            return  # a second process would double-submit real orders
+        errors = validate_timing(self.run_panel.get_timing_config())
+        errors += validate_orders(self.orders_panel.get_orders())
+        if errors:
+            QMessageBox.warning(self, "Cannot run", "\n".join(errors))
+            return
         self._on_save()  # implicit save before launch
         os.makedirs("logs", exist_ok=True)
         self.run_panel.clear_log()  # avoid stale output from a prior run looking current
         self._runner = TradingRunner(extra_args=extra_args, parent=self)
         self.run_panel.attach_runner(self._runner)
+        self.run_panel.set_running(True)
         self._runner.start()
 
     def closeEvent(self, event) -> None:

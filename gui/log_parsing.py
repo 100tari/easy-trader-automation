@@ -5,6 +5,24 @@ import re
 LABEL_RE = re.compile(r"^acc#(\d+)-")
 
 
+def read_complete_lines(path: str, offset: int) -> tuple[list[str], int]:
+    """Reads newline-terminated lines appended to `path` after byte `offset`.
+    Returns (lines, new_offset). A trailing partial line (writer mid-write) is
+    left unconsumed so it is read whole on the next call; text-mode tell()
+    would have skipped past it and lost the entry."""
+    if not os.path.exists(path):
+        return [], offset
+    with open(path, "rb") as f:
+        f.seek(offset)
+        data = f.read()
+    end = data.rfind(b"\n")
+    if end < 0:
+        return [], offset
+    chunk = data[: end + 1]
+    lines = [ln for ln in chunk.decode("utf-8", errors="replace").splitlines() if ln.strip()]
+    return lines, offset + len(chunk)
+
+
 def classify_line(entry: dict):
     if entry.get("type") == "run_meta":
         return ("run_meta", None)

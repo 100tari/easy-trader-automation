@@ -19,6 +19,7 @@ DEFAULTS = {
 class RunPanel(QWidget):
     run_requested = pyqtSignal()
     run_now_requested = pyqtSignal()
+    stop_requested = pyqtSignal()
 
     def __init__(self, env: dict, parent=None):
         super().__init__(parent)
@@ -57,6 +58,12 @@ class RunPanel(QWidget):
         self.run_now_button.clicked.connect(self.run_now_requested.emit)
         outer.addWidget(self.run_now_button)
 
+        self.stop_button = QPushButton("Stop")
+        self.stop_button.setToolTip("Terminate the running script")
+        self.stop_button.setEnabled(False)
+        self.stop_button.clicked.connect(self.stop_requested.emit)
+        outer.addWidget(self.stop_button)
+
         self.history_button = QPushButton("History")
         self.history_button.clicked.connect(self._on_history_clicked)
         outer.addWidget(self.history_button)
@@ -89,8 +96,19 @@ class RunPanel(QWidget):
         except (ValueError, TypeError):
             pass
 
+    def set_running(self, running: bool) -> None:
+        self.run_button.setEnabled(not running)
+        self.run_now_button.setEnabled(not running)
+        self.stop_button.setEnabled(running)
+
     def clear_log(self) -> None:
+        """Start of a new run: drop the previous run's log and counters."""
         self.log_view.clear()
+        for label in self._counter_labels.values():
+            self.counters_grid.removeWidget(label)
+            label.deleteLater()
+        self._counter_labels.clear()
+        self._counters.clear()
 
     def attach_runner(self, runner) -> None:
         runner.log_line.connect(self._on_log_line)
@@ -136,6 +154,7 @@ class RunPanel(QWidget):
         return self._counter_labels[idx]
 
     def _on_finished(self, exit_code: int) -> None:
+        self.set_running(False)
         self.log_view.appendPlainText(f"--- process exited with code {exit_code} ---")
 
     def _on_history_clicked(self) -> None:

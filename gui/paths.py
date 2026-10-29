@@ -1,0 +1,38 @@
+"""Where bundled files live and how the GUI launches the trading script.
+
+Source checkout: run the script with the interpreter that runs the GUI.
+Frozen (PyInstaller) build: there is no separate interpreter or script on
+disk to run, so the executable re-invokes itself with RUN_SCRIPT_FLAG and
+gui.main executes the bundled script in-process.
+"""
+
+import os
+import sys
+
+RUN_SCRIPT_FLAG = "--run-trading-script"
+SCRIPT_NAME = "4-concurrent-test.py"
+
+
+def is_frozen() -> bool:
+    return getattr(sys, "frozen", False)
+
+
+def resource_path(relative: str) -> str:
+    base = getattr(sys, "_MEIPASS", None) if is_frozen() else None
+    if base is None:
+        base = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
+    return os.path.join(base, relative)
+
+
+def build_command(frozen: bool, executable: str, script_path: str,
+                  extra_args: list[str]) -> tuple[str, list[str]]:
+    if frozen:
+        return executable, [RUN_SCRIPT_FLAG, *extra_args]
+    return executable, [script_path, *extra_args]
+
+
+def trading_script_args(argv: list[str]) -> list[str] | None:
+    """Args to pass to the trading script if argv asks for it, else None."""
+    if RUN_SCRIPT_FLAG not in argv:
+        return None
+    return argv[argv.index(RUN_SCRIPT_FLAG) + 1:]

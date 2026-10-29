@@ -33,6 +33,9 @@ browsers_dir = _find_playwright_browsers_dir()
 
 datas = [
     (os.path.join(repo_root, "gui", "theme.qss"), "gui"),
+    # Executed in-process via `<exe> --run-trading-script` (see gui/paths.py):
+    # a onefile build has no separate Python interpreter to run it with.
+    (os.path.join(repo_root, "4-concurrent-test.py"), "."),
     (browsers_dir, os.path.join("playwright", "driver", "package", ".local-browsers")),
 ]
 
@@ -41,7 +44,9 @@ a = Analysis(
     pathex=[repo_root],
     binaries=[],
     datas=datas,
-    hiddenimports=[],
+    # Imported only by 4-concurrent-test.py, which is loaded at runtime via
+    # runpy, so PyInstaller's static analysis can't see these.
+    hiddenimports=["aiohttp", "pytse_client"],
     hookspath=[],
     hooksconfig={},
     runtime_hooks=[],

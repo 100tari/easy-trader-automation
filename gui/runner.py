@@ -1,8 +1,12 @@
 import json
 import os
+import sys
 from datetime import datetime
 
-from PyQt6.QtCore import QObject, QProcess, QTimer, pyqtSignal
+from PyQt6.QtCore import QObject, QProcess, QProcessEnvironment, QTimer, pyqtSignal
+
+from gui.log_parsing import read_complete_lines
+from gui.paths import SCRIPT_NAME, build_command, is_frozen, resource_path
 
 
 class TradingRunner(QObject):
@@ -11,17 +15,20 @@ class TradingRunner(QObject):
     run_meta_logged = pyqtSignal(dict)
     finished = pyqtSignal(int)
 
-    def __init__(self, python_bin: str = ".venv/bin/python",
-                 script_path: str = "4-concurrent-test.py",
+    def __init__(self, python_bin: str | None = None,
+                 script_path: str | None = None,
                  extra_args: list | None = None, parent=None):
         super().__init__(parent)
-        self.python_bin = python_bin
-        self.script_path = script_path
+        # sys.executable is the interpreter running the GUI (the venv's, in a
+        # source checkout) or the frozen exe itself; see gui.paths.
+        self.python_bin = python_bin or sys.executable
+        self.script_path = script_path or resource_path(SCRIPT_NAME)
         self.extra_args = extra_args or []
         self._process = QProcess(self)
         self._process.readyReadStandardOutput.connect(self._on_stdout)
         self._process.readyReadStandardError.connect(self._on_stderr)
         self._process.finished.connect(self._on_finished)
+        self._process.errorOccurred.connect(self._on_error)
 
         self._log_path = None
         self._log_offset = 0
@@ -34,12 +41,27 @@ class TradingRunner(QObject):
         self._log_path = f"logs/run-{datetime.now().strftime('%Y-%m-%d')}.jsonl"
         self._log_offset = os.path.getsize(self._log_path) if os.path.exists(self._log_path) else 0
         self._run_meta_seen = False
-        self._process.start(self.python_bin, [self.script_path] + self.extra_args)
+        program, args = build_command(is_frozen(), self.python_bin, self.script_path, self.extra_args)
+        env = QProcessEnvironment.systemEnvironment()
+        env.insert("PYTHONUNBUFFERED", "1")  # live log lines instead of block-buffered output
+        self._process.setProcessEnvironment(env)
+        self._process.start(program, args)
         self._tail_timer.start()
 
+    def is_running(self) -> bool:
+        return self._process.state() != QProcess.ProcessState.NotRunning
+
     def stop(self) -> None:
-        if self._process.state() != QProcess.ProcessState.NotRunning:
+        if self.is_running():
             self._process.terminate()
+
+    def _on_error(self, error) -> None:
+        # finished() is never emitted when the process fails to start, which
+        # would leave the panel stuck in its running state.
+        if error == QProcess.ProcessError.FailedToStart:
+            self._tail_timer.stop()
+            self.log_line.emit(f"[runner] failed to start {self.python_bin}")
+            self.finished.emit(-1)
 
     def _on_stdout(self) -> None:
         data = bytes(self._process.readAllStandardOutput()).decode("utf-8", errors="replace")
@@ -59,17 +81,12 @@ class TradingRunner(QObject):
         self.finished.emit(exit_code)
 
     def _tail_log(self) -> None:
-        if not self._log_path or not os.path.exists(self._log_path):
+        if not self._log_path:
             return
-        with open(self._log_path, "r", encoding="utf-8") as f:
-            f.seek(self._log_offset)
-            new_data = f.read()
-            self._log_offset = f.tell()
+        lines, self._log_offset = read_complete_lines(self._log_path, self._log_offset)
 
-        for line in new_data.splitlines():
+        for line in lines:
             line = line.strip()
-            if not line:
-                continue
             try:
                 entry = json.loads(line)
             except json.JSONDecodeError:

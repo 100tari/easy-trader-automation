@@ -1,0 +1,75 @@
+"""Pre-run checks for the GUI. Pure functions, no Qt, so they are unit-testable."""
+
+
+def _valid_time(text: str) -> bool:
+    """HH:MM[:SS[.fraction]] with in-range fields (same grammar as
+    _dt_today_at in 4-concurrent-test.py)."""
+    parts = text.strip().split(":")
+    if len(parts) < 2 or len(parts) > 3:
+        return False
+    try:
+        h, m = int(parts[0]), int(parts[1])
+        if len(parts) == 3:
+            sec_part = parts[2]
+            if "." in sec_part:
+                s_str, frac = sec_part.split(".", 1)
+                s = int(s_str) if s_str else 0
+                if frac and not frac.isdigit():
+                    return False
+            else:
+                s = int(sec_part)
+        else:
+            s = 0
+    except ValueError:
+        return False
+    return 0 <= h < 24 and 0 <= m < 60 and 0 <= s < 60
+
+
+def _positive_int(text: str) -> bool:
+    try:
+        return int(text.strip()) > 0
+    except ValueError:
+        return False
+
+
+def _positive_float(text: str) -> bool:
+    try:
+        return float(text.strip()) > 0
+    except ValueError:
+        return False
+
+
+def validate_timing(timing: dict) -> list[str]:
+    errors = []
+    if not _valid_time(timing.get("RAMP_START_TIME", "")):
+        errors.append("Ramp start must look like HH:MM:SS or HH:MM:SS.mmm")
+    if not _valid_time(timing.get("TARGET_OPEN_TIME", "")):
+        errors.append("Target open must look like HH:MM:SS or HH:MM:SS.mmm")
+    if not _positive_float(timing.get("SAFE_RATE_PER_SEC", "")):
+        errors.append("Rate/sec must be a number greater than 0")
+    if not _positive_int(timing.get("ORDER_CAP", "")):
+        errors.append("Order cap must be a whole number greater than 0")
+    if not _positive_int(timing.get("MAX_CONSECUTIVE_REAL_FAILURES", "")):
+        errors.append("Failure breaker must be a whole number greater than 0")
+    return errors
+
+
+def validate_orders(orders: list) -> list[str]:
+    if not orders:
+        return ["Add at least one order"]
+    errors = []
+    for n, order in enumerate(orders, 1):
+        label = f"Order {n}"
+        if not order.get("symbol") and not order.get("symbolIsin"):
+            errors.append(f"{label}: symbol or ISIN is required")
+        try:
+            if float(order.get("price", 0)) <= 0:
+                errors.append(f"{label}: price must be greater than 0")
+        except (TypeError, ValueError):
+            errors.append(f"{label}: price is not a number")
+        try:
+            if int(order.get("quantity", 0)) <= 0:
+                errors.append(f"{label}: quantity must be greater than 0")
+        except (TypeError, ValueError):
+            errors.append(f"{label}: quantity is not a number")
+    return errors
