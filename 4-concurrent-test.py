@@ -18,9 +18,10 @@ Race-to-open order submission script.
 - Stops scheduling NEW sends on whichever comes first: ORDER_CAP confirmed-
   accepted orders, MAX_CONSECUTIVE_REAL_FAILURES real (non "not-yet-open")
   failures in a row, or the tail window past TARGET_OPEN_TIME elapsing --
-  then drains whatever's still in flight. Because sends don't wait for
-  responses, more than one in-flight request can land as "accepted" before
-  the cap is noticed; see handle_overfill().
+  then drains whatever's still in flight. Sends don't wait for responses,
+  but a new send is only allowed while accepted + in-flight < ORDER_CAP
+  (see accounts_to_send), so the cap cannot be overshot; handle_overfill()
+  remains as a safety net.
 - Logs every attempt to logs/run-<date>.jsonl, plus one run_meta line per
   invocation (ramp/target time, rates, cap) -- see analyze_logs.py for
   turning several days of these into calibration numbers.
@@ -40,7 +41,7 @@ from datetime import datetime, timedelta
 # CONFIGURATION LOADING
 # ---------------------------------------------------------------------------
 
-from auth_helper import get_valid_token, load_env
+from auth_helper import get_valid_token, is_token_valid, load_env
 
 load_env()
 
@@ -78,6 +79,13 @@ RATE_TAPER_SECONDS = float(os.environ.get("RATE_TAPER_SECONDS", "1.0"))
 # then do the final precision sleep_until(ramp_epoch).
 WARMUP_LEAD_SECONDS = float(os.environ.get("WARMUP_LEAD_SECONDS", "5.0"))
 CONNECTOR_KEEPALIVE_SECONDS = float(os.environ.get("CONNECTOR_KEEPALIVE_SECONDS", "30.0"))
+
+# Tokens must stay valid through target + tail + this margin. A cached
+# token that would expire sooner is replaced before the run, and every token
+# is re-checked TOKEN_REFRESH_LEAD_SECONDS before warm-up (long enough for an
+# interactive re-login) in case the script was started hours early.
+TOKEN_MARGIN_SECONDS = float(os.environ.get("TOKEN_MARGIN_SECONDS", "120"))
+TOKEN_REFRESH_LEAD_SECONDS = float(os.environ.get("TOKEN_REFRESH_LEAD_SECONDS", "300"))
 
 NUM_ACCOUNTS = int(os.environ.get("NUM_ACCOUNTS", "1"))
 
@@ -196,11 +204,11 @@ def sleep_until(target_epoch_time, spin_wait_window=0.015):
             return
 
 
-def _epoch_today_at(time_str):
+def _dt_today_at(time_str, now):
     """Parses HH:MM[:SS[.fraction]] -- seconds and the fractional part are
     both optional so hand-typed times (e.g. from the GUI) don't need to
-    match the .env.example format exactly."""
-    now = datetime.now()
+    match the .env.example format exactly. Returns today's datetime at that
+    time without rolling to tomorrow."""
     parts = time_str.strip().split(":")
     if len(parts) < 2:
         raise ValueError(f"Invalid time {time_str!r}: expected HH:MM[:SS[.fraction]]")
@@ -217,18 +225,49 @@ def _epoch_today_at(time_str):
         else:
             second = int(sec_part)
 
-    target_dt = now.replace(hour=h, minute=m, second=second, microsecond=microsecond)
+    return now.replace(hour=h, minute=m, second=second, microsecond=microsecond)
+
+
+def _epoch_today_at(time_str, now=None):
+    now = now or datetime.now()
+    target_dt = _dt_today_at(time_str, now)
     if target_dt < now:
         target_dt += timedelta(days=1)
     return target_dt.timestamp()
+
+
+def resolve_run_epochs(ramp_str, target_str, now=None):
+    """Returns (ramp_epoch, target_epoch). The day roll is decided by the
+    target alone: if the target time has already passed today, both move to
+    tomorrow; otherwise both stay today even if the ramp start is already a
+    few ms in the past (then sending just starts immediately). Rolling each
+    independently split them across days when run in the gap between ramp
+    and target, and the script then silently waited ~24h."""
+    now = now or datetime.now()
+    ramp_dt = _dt_today_at(ramp_str, now)
+    target_dt = _dt_today_at(target_str, now)
+    if target_dt < now:
+        ramp_dt += timedelta(days=1)
+        target_dt += timedelta(days=1)
+    return ramp_dt.timestamp(), target_dt.timestamp()
 
 
 # ---------------------------------------------------------------------------
 # Order construction + sending
 # ---------------------------------------------------------------------------
 
+def format_create_datetime(epoch):
+    """Same output as strftime("%-m/%-d/%Y, %-I:%M:%S %p") but portable: the
+    "%-" no-padding flag is glibc-only (raises on Windows) and %p follows the
+    locale."""
+    dt = datetime.fromtimestamp(epoch)
+    hour12 = dt.hour % 12 or 12
+    meridiem = "PM" if dt.hour >= 12 else "AM"
+    return f"{dt.month}/{dt.day}/{dt.year}, {hour12}:{dt.minute:02d}:{dt.second:02d} {meridiem}"
+
+
 def make_order_payload(order_spec):
-    now_str = time.strftime("%-m/%-d/%Y, %-I:%M:%S %p")
+    now_str = format_create_datetime(time.time())
     return {
         "price": order_spec["price"],
         "quantity": order_spec["quantity"],
@@ -243,9 +282,9 @@ def make_order_payload(order_spec):
 
 
 async def send_order(session, order_spec, headers, label=""):
-    payload = {"order": make_order_payload(order_spec)}
     t0 = time.perf_counter()
     try:
+        payload = {"order": make_order_payload(order_spec)}
         async with session.post(URL, json=payload, headers=headers) as resp:
             try:
                 data = await resp.json()
@@ -451,6 +490,18 @@ async def handle_overfill(idx, label, data):
 # Continuous rate-capped retry loop through the open boundary
 # ---------------------------------------------------------------------------
 
+def accounts_to_send(active_accounts, accepted_counts, in_flight, cap):
+    """Accounts allowed a NEW send this tick. An account's worst-case
+    exposure is accepted + still-in-flight (any in-flight request may yet be
+    accepted), so a send is only allowed while that sum is below the cap.
+    This is what makes ORDER_CAP a real bound: the old post-hoc check ran on
+    response arrival, by which time RTT x rate requests were already out
+    (logs of 2026-08-19/26: 21/27/30 orders accepted against a cap of 8)."""
+    return [
+        idx for idx in sorted(active_accounts)
+        if accepted_counts[idx] + in_flight[idx] < cap
+    ]
+
 
 async def run_open_window(session, ramp_epoch, target_epoch, orders, headers_list):
     """
@@ -481,6 +532,7 @@ async def run_open_window(session, ramp_epoch, target_epoch, orders, headers_lis
     num_accs = len(headers_list)
     accepted_counts = [0] * num_accs
     consecutive_failures = [0] * num_accs
+    in_flight = [0] * num_accs  # sent, response not yet processed
     active_accounts = set(range(num_accs))  # still eligible for NEW sends
     pending = set()  # in-flight asyncio.Task objects not yet reaped
 
@@ -494,6 +546,7 @@ async def run_open_window(session, ramp_epoch, target_epoch, orders, headers_lis
         nonlocal latest_rtt
         rtt = time.perf_counter() - t0_perf
         latest_rtt = rtt
+        in_flight[idx] -= 1
         classification = classify_response(status, data)
 
         if classification == "accepted":
@@ -556,11 +609,21 @@ async def run_open_window(session, ramp_epoch, target_epoch, orders, headers_lis
                 await asyncio.sleep(min(sleep_for, 0.01))
             continue
 
+        eligible = accounts_to_send(active_accounts, accepted_counts, in_flight, ORDER_CAP)
+        if not eligible:
+            # Every active account is at its accepted+in-flight budget; wait
+            # for responses to free slots (or to confirm the cap) instead of
+            # spending this tick.
+            await _reap(wait_for_all=False)
+            await asyncio.sleep(0.002)
+            continue
+
         order_spec = orders[order_idx % len(orders)]
         wall_send_time = time.time()
         t0_perf = time.perf_counter()
 
-        for idx in list(active_accounts):
+        for idx in eligible:
+            in_flight[idx] += 1
             label = f"acc#{idx+1}-req#{sent_count + 1}"
             task = asyncio.create_task(
                 _tracked_send(idx, label, wall_send_time, t0_perf, order_spec, headers_list[idx])
@@ -580,6 +643,42 @@ async def run_open_window(session, ramp_epoch, target_epoch, orders, headers_lis
 # Main
 # ---------------------------------------------------------------------------
 
+def token_required_seconds(target_epoch, now=None):
+    """How long a token must remain valid, counted from `now`, to be safe for
+    this run: until the target plus the minimum tail plus a margin."""
+    now = time.time() if now is None else now
+    return max(0.0, target_epoch - now) + TAIL_MIN_SECONDS + TOKEN_MARGIN_SECONDS
+
+
+def token_covers_run(token, target_epoch, now=None):
+    """Hard check: token is still valid when the minimum tail window past the
+    target ends (the margin is only for deciding when to refresh)."""
+    now = time.time() if now is None else now
+    needed = max(0.0, target_epoch - now) + TAIL_MIN_SECONDS
+    return bool(token) and is_token_valid(token, buffer_seconds=needed)
+
+
+async def acquire_tokens(horizon_epoch):
+    tokens = []
+    for i in range(1, NUM_ACCOUNTS + 1):
+        token = await get_valid_token(i, min_valid_seconds=token_required_seconds(horizon_epoch))
+        if not token:
+            raise SystemExit(f"Error: Failed to obtain valid token for Account #{i}")
+        tokens.append(token)
+    return tokens
+
+
+def build_headers(token):
+    return {
+        "authorization": token if token.lower().startswith("bearer ") else f"Bearer {token}",
+        "content-type": "application/json",
+        "accept": "application/json, text/plain, */*",
+        "accept-language": "fa",
+        "referer": "https://d.easytrader.ir/",
+        "user-agent": "Mozilla/5.0 (X11; Linux x86_64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/149.0.0.0 Safari/537.36",
+    }
+
+
 async def main():
     parser = argparse.ArgumentParser(description="EasyTrader High-Precision Trading Automation")
     parser.add_argument("--now", action="store_true", help="Execute order burst immediately without waiting for start time.")
@@ -589,25 +688,32 @@ async def main():
     global ORDERS_TO_PLACE
     ORDERS_TO_PLACE = resolve_orders(ORDERS_TO_PLACE)
 
-    # Retrieve tokens and build headers for each account at runtime
-    headers_list = []
-    for i in range(1, NUM_ACCOUNTS + 1):
-        token = await get_valid_token(i)
-        if not token:
-            raise SystemExit(f"Error: Failed to obtain valid token for Account #{i}")
-        
-        headers = {
-            "authorization": token if token.lower().startswith("bearer ") else f"Bearer {token}",
-            "content-type": "application/json",
-            "accept": "application/json, text/plain, */*",
-            "accept-language": "fa",
-            "referer": "https://d.easytrader.ir/",
-            "user-agent": "Mozilla/5.0 (X11; Linux x86_64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/149.0.0.0 Safari/537.36",
-        }
-        headers_list.append(headers)
+    if args.now:
+        horizon_epoch = time.time()
+    else:
+        ramp_epoch, target_epoch = resolve_run_epochs(RAMP_START_TIME, TARGET_OPEN_TIME)
+        horizon_epoch = target_epoch
+
+    # Tokens: fetched now against the run's end time, then re-checked shortly
+    # before warm-up so a long wait can't leave them expiring mid-run.
+    tokens = await acquire_tokens(horizon_epoch)
+    if not args.now:
+        refresh_epoch = ramp_epoch - WARMUP_LEAD_SECONDS - TOKEN_REFRESH_LEAD_SECONDS
+        if refresh_epoch > time.time():
+            print(f"Waiting until token re-check (~{TOKEN_REFRESH_LEAD_SECONDS:.0f}s before warm-up)...")
+            sleep_until(refresh_epoch)
+        tokens = await acquire_tokens(horizon_epoch)
+    for i, token in enumerate(tokens, 1):
+        if not token_covers_run(token, horizon_epoch):
+            raise SystemExit(f"Error: token for Account #{i} expires before the run ends. Log in again and retry.")
+    headers_list = [build_headers(t) for t in tokens]
 
     connector = aiohttp.TCPConnector(
-        limit_per_host=max(NUM_ACCOUNTS * 4, 10),
+        # In-flight requests are bounded by ORDER_CAP per account (see
+        # accounts_to_send), so a pool this size never queues a request
+        # client-side. The old limit (10) silently queued sends once
+        # rate x RTT exceeded it, inflating logged RTT and delaying sends.
+        limit_per_host=max(NUM_ACCOUNTS * ORDER_CAP, 10),
         ttl_dns_cache=300,
         keepalive_timeout=CONNECTOR_KEEPALIVE_SECONDS,
     )
@@ -619,8 +725,6 @@ async def main():
             print("Warming up connections...")
             await warm_up_connections(session, headers_list)
         else:
-            ramp_epoch = _epoch_today_at(RAMP_START_TIME)
-            target_epoch = _epoch_today_at(TARGET_OPEN_TIME)
             warmup_epoch = ramp_epoch - WARMUP_LEAD_SECONDS
 
             if warmup_epoch > time.time():
@@ -639,7 +743,7 @@ async def main():
         except Exception as e:
             print(f"log_run_meta failed (non-fatal): {e}")
         sent_count, accepted_counts = await run_open_window(session, ramp_epoch, target_epoch, ORDERS_TO_PLACE, headers_list)
-        
+
         print("Done.")
         for idx, count in enumerate(accepted_counts):
             print(f"Account #{idx+1}: accepted {count}/{ORDER_CAP} cap.")

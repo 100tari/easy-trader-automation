@@ -148,10 +148,15 @@ async def get_token_via_browser(account_idx=1):
             print(f"[{account_idx}] Error: Could not retrieve a valid token within the timeout.")
             return None
 
-async def get_valid_token(account_idx=1):
+async def get_valid_token(account_idx=1, min_valid_seconds=300):
     """
-    Checks the existing token. If valid, returns it.
-    Otherwise, launches the browser to authenticate and returns the new token.
+    Checks the existing token. If it is still valid for at least
+    `min_valid_seconds` more seconds, returns it. Otherwise, launches the
+    browser to authenticate and returns the new token.
+
+    Callers that will use the token later (the trading run) pass the time
+    until the run ends here, so a token that would expire mid-run is
+    replaced up front instead of failing with 401s at the open.
     """
     load_env()
     key_name = f"EASYTRADER_BEARER_TOKEN_{account_idx}"
@@ -161,11 +166,11 @@ async def get_valid_token(account_idx=1):
     if not token and account_idx == 1:
         token = os.environ.get("EASYTRADER_BEARER_TOKEN")
         
-    if token and is_token_valid(token):
+    if token and is_token_valid(token, buffer_seconds=min_valid_seconds):
         print(f"[{account_idx}] Found active and valid Bearer token in environment/.env. Skipping login.")
         return token
-        
-    print(f"[{account_idx}] Token is missing, expired, or invalid. Initializing browser login...")
+
+    print(f"[{account_idx}] Token is missing, or expires within {min_valid_seconds:.0f}s. Initializing browser login...")
     return await get_token_via_browser(account_idx)
 
 if __name__ == "__main__":

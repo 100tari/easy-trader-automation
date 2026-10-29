@@ -99,6 +99,8 @@ Configure your parameters inside `.env`:
 | `ORDER_CAP` | `8` | Maximum number of orders that must be accepted before stopping. |
 | `MAX_CONSECUTIVE_REAL_FAILURES` | `5` | Circuit breaker to abort execution if the API returns repeated real errors. |
 | `TAIL_MIN_SECONDS` | `1.0` | Floor for the post-open grace window. |
+| `TOKEN_MARGIN_SECONDS` | `120` | A saved token must stay valid until `TARGET_OPEN_TIME` + tail + this margin, otherwise it is replaced via browser login before the run. |
+| `TOKEN_REFRESH_LEAD_SECONDS` | `300` | Tokens are re-checked this long before warm-up (time for an interactive re-login if one expired while waiting). The run aborts before sending if a token still can't cover it. |
 | `NUM_ACCOUNTS` | `2` | Number of trading accounts to login and submit orders for. |
 | `EASYTRADER_BEARER_TOKEN_1` | `Bearer ey...` | Auth token for Account 1 (automatically populated by helper). |
 | `EASYTRADER_BEARER_TOKEN_2` | `Bearer ey...` | Auth token for Account 2 (automatically populated by helper). |
