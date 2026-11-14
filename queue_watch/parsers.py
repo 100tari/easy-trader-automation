@@ -1,5 +1,6 @@
 """Payload parsers: TSETMC REST payloads and broker Lightstreamer fields."""
 import datetime as _dt
+import math
 
 from queue_watch.models import Book, Level, Limits
 
@@ -15,7 +16,10 @@ def _num(v):
     """Tolerant number conversion (Lightstreamer sends strings)."""
     if v is None or v == "":
         raise ValueError("missing number")
-    return float(v)
+    n = float(v)
+    if not math.isfinite(n):
+        raise ValueError("non-finite number")
+    return n
 
 
 def _levels(rows, price_key, qty_key, orders_key):
@@ -69,7 +73,12 @@ def parse_tsetmc_limits(payload: dict) -> Limits:
 def group_history(payload: dict, day: _dt.date) -> list[Book]:
     groups: dict[int, list[dict]] = {}
     for row in payload.get("bestLimitsHistory") or []:
-        groups.setdefault(int(row["hEven"]), []).append(row)
+        try:
+            h = int(row["hEven"])
+            _dt.time(h // 10000, h // 100 % 100, h % 100)  # validates HHMMSS
+        except (KeyError, ValueError, TypeError):
+            continue  # skip malformed rows; valid rows still produce Books
+        groups.setdefault(h, []).append(row)
     books = []
     for h, rows in groups.items():
         t = _dt.datetime(day.year, day.month, day.day, h // 10000, h // 100 % 100, h % 100)
@@ -98,7 +107,7 @@ def _parse_source_ts(value, ts):
             n = float(s)
         else:
             return None
-        if n != n or n <= 0:
+        if not math.isfinite(n) or n <= 0:
             return None
         return n / 1000.0 if n > 1e11 else n
     except (ValueError, TypeError, OverflowError, OSError):
@@ -106,10 +115,12 @@ def _parse_source_ts(value, ts):
 
 
 def parse_stream_book(fields: dict, ts: float) -> Book:
-    """Build a Book from broker `bestlimit` fields. Raises ValueError when any
-    level-1 field is missing. Levels 2..5 may be absent; levels with price or
-    qty of 0 are dropped."""
-    missing = [k for k in _LEVEL1_KEYS if fields.get(k) in (None, "")]
+    """Build a Book from broker `bestlimit` fields. Raises ValueError when a
+    level-1 KEY is absent (field not yet received in a partial snapshot). A
+    present key with ""/0/None/non-positive/non-finite value is an empty
+    level and is dropped (a legitimately empty side). Levels 2..5 may be
+    absent."""
+    missing = [k for k in _LEVEL1_KEYS if k not in fields]
     if missing:
         raise ValueError(f"level-1 fields missing: {', '.join(missing)}")
     rows = []

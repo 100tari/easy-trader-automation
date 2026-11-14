@@ -104,6 +104,19 @@ class HistoryTests(unittest.TestCase):
         self.assertLess(books[0].ts, books[1].ts)
 
 
+    def test_group_history_skips_malformed_rows(self):
+        day = date(2026, 10, 28)
+        good = dict(_level(1, bid_p=1400, bid_q=10, bid_n=1), hEven=60125)
+        bad_missing = _level(1, bid_p=1, bid_q=1, bid_n=1)
+        bad_range = dict(_level(1, bid_p=2, bid_q=1, bid_n=1), hEven=235960)
+        bad_none = dict(_level(1, bid_p=3, bid_q=1, bid_n=1), hEven=None)
+        bad_text = dict(_level(1, bid_p=4, bid_q=1, bid_n=1), hEven="abc")
+        good2 = dict(_level(1, bid_p=1401, bid_q=10, bid_n=1), hEven=60130)
+        books = group_history(
+            {"bestLimitsHistory": [bad_missing, good, bad_range, bad_none, bad_text, good2]}, day)
+        self.assertEqual([b.bids[0].price for b in books], [1400.0, 1401.0])
+
+
 class StateTests(unittest.TestCase):
     def test_classify_state(self):
         self.assertEqual(classify_state("A"), "trading")
@@ -163,6 +176,35 @@ class StreamBookTests(unittest.TestCase):
         with self.assertRaises(ValueError):
             parse_stream_book(f, 1.0)
 
+    def test_empty_level1_values_mean_empty_sides(self):
+        f = {k: "" for k in (
+            "buy-price-1", "buy-volume-1", "buy-order-count-1",
+            "sell-price-1", "sell-volume-1", "sell-order-count-1")}
+        book = parse_stream_book(f, 1.0)
+        self.assertEqual((book.bids, book.asks), ((), ()))
+        f = {k: (0 if i % 2 else None) for i, k in enumerate(f)}
+        book = parse_stream_book(f, 1.0)
+        self.assertEqual((book.bids, book.asks), ((), ()))
+
+    def test_empty_bid_side_with_populated_asks(self):
+        f = _stream(**{"buy-price-1": "", "buy-volume-1": "", "buy-order-count-1": ""})
+        for i in range(2, 6):
+            for w in ("price", "volume", "order-count"):
+                f[f"buy-{w}-{i}"] = ""
+        book = parse_stream_book(f, 1.0)
+        self.assertEqual(book.bids, ())
+        self.assertEqual(len(book.asks), 5)
+
+    def test_inf_nan_levels_are_dropped_not_raised(self):
+        f = _stream(**{"buy-volume-1": "inf", "sell-price-1": "nan"})
+        book = parse_stream_book(f, 1.0)
+        self.assertEqual(len(book.bids), 4)
+        self.assertEqual(len(book.asks), 4)
+
+    def test_source_ts_inf_is_none(self):
+        for v in ("inf", float("inf"), "nan", float("nan")):
+            self.assertIsNone(parse_stream_book(_stream(timestamp=v), 5.0).source_ts, v)
+
     def test_source_ts_epoch_seconds_and_millis(self):
         self.assertEqual(parse_stream_book(_stream(timestamp="1790000000"), 5.0).source_ts, 1790000000.0)
         self.assertEqual(parse_stream_book(_stream(timestamp="1790000000123"), 5.0).source_ts, 1790000000.123)
@@ -206,6 +248,11 @@ class StreamLimitsTests(unittest.TestCase):
         f = self._sym()
         del f["max-daily-price"]
         self.assertIsNone(parse_stream_limits(f))
+
+    def test_parse_stream_limits_inf_volume_is_none(self):
+        lim = parse_stream_limits(self._sym(**{"max-valid-buy-volume": "inf"}))
+        self.assertIsNone(lim.max_buy_volume)
+        self.assertIsNone(parse_stream_limits(self._sym(**{"max-daily-price": "inf"})))
 
     def test_parse_stream_limits_missing_volumes_are_none(self):
         f = self._sym()
