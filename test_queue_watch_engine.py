@@ -241,6 +241,114 @@ class EngineTests(unittest.TestCase):
             _engine(session_start="12:00:00", session_end="09:00:00")
 
 
+class FixRoundTests(unittest.TestCase):
+    def _armed(self, **kw):
+        eng = _engine(**kw)
+        _run(eng, collapse_series(LIMITS, DAY, [1_000_000]))
+        self.assertIs(eng.state, WatchState.ARMED_ON_QUEUE)
+        return eng
+
+    def test_empty_book_while_armed_does_not_fire(self):
+        eng = self._armed()
+        self.assertEqual(eng.step(DAY + 1, make_book(DAY + 1), LIMITS), [])
+        self.assertIs(eng.state, WatchState.ARMED_ON_QUEUE)
+
+    def test_lasting_empty_book_goes_stale_never_fires(self):
+        eng = self._armed(max_poll_age_s=3.0)
+        out = [eng.step(DAY + i, make_book(DAY + i), LIMITS)
+               for i in range(1, 8)]
+        flat = [e.kind for evs in out for e in evs]
+        self.assertEqual(flat, ["stale"])
+        self.assertIs(eng.state, WatchState.ARMED_ON_QUEUE)
+        good = make_book(DAY + 8, bid=(1444.0, 900_000, 50))
+        self.assertEqual(_kinds(eng.step(DAY + 8, good, LIMITS)),
+                         ["recovered"])
+
+    def test_empty_book_resets_confirmation(self):
+        eng = self._armed()
+        b1 = make_book(DAY + 1, bid=(1444.0, 400_000, 50))
+        self.assertEqual(eng.step(DAY + 1, b1, LIMITS), [])  # breach 1
+        eng.step(DAY + 2, make_book(DAY + 2), LIMITS)
+        b3 = make_book(DAY + 3, bid=(1444.0, 350_000, 50))
+        self.assertEqual(eng.step(DAY + 3, b3, LIMITS), [])  # breach 1 again
+
+    def test_ask_at_limit_with_no_bids_is_positive_evidence(self):
+        eng = self._armed()
+        b = make_book(DAY + 1, ask=(1444.0, 1000, 1))
+        events = eng.step(DAY + 1, b, LIMITS)
+        self.assertEqual(_kinds(events), ["fired"])
+        self.assertEqual(events[0].data["reasons"], ["queue_broken"])
+
+    def test_bid_below_limit_is_positive_evidence(self):
+        eng = self._armed()
+        b = make_book(DAY + 1, bid=(1443.0, 1000, 1))
+        self.assertEqual(_kinds(eng.step(DAY + 1, b, LIMITS)), ["fired"])
+
+    def test_sell_queue_broken_evidence_mirror(self):
+        eng = WatchEngine("w", Side.SELL, _cfg())
+        _run(eng, collapse_series(LIMITS, DAY, [1_000_000], side=Side.SELL))
+        self.assertEqual(eng.step(DAY + 1, make_book(DAY + 1), LIMITS), [])
+        b = make_book(DAY + 2, ask=(1390.0, 1000, 1))
+        self.assertEqual(_kinds(eng.step(DAY + 2, b, LIMITS)), ["fired"])
+
+    def test_degenerate_limits_while_armed_do_not_fire(self):
+        for lim in (Limits(1444.0, 1444.0, "A"), Limits(0.0, 1444.0, "A"),
+                    Limits(1389.0, 0.0, "A")):
+            eng = self._armed()
+            b = make_book(DAY + 1, bid=(1443.0, 1000, 1))
+            self.assertEqual(eng.step(DAY + 1, b, lim), [], lim)
+            self.assertIs(eng.state, WatchState.ARMED_ON_QUEUE)
+
+    def test_same_observation_does_not_confirm_twice(self):
+        eng = _engine()
+        b0 = make_book(DAY, bid=(1444.0, 1_000_000, 50))
+        b1 = make_book(DAY + 1, bid=(1444.0, 400_000, 50))
+        b2 = make_book(DAY + 3, bid=(1444.0, 350_000, 50))
+        self.assertEqual(eng.step(DAY, b0, LIMITS), [])
+        self.assertEqual(eng.step(DAY + 1, b1, LIMITS), [])
+        self.assertEqual(eng.step(DAY + 2, b1, LIMITS), [])  # same Book
+        self.assertIs(eng.state, WatchState.ARMED_ON_QUEUE)
+        self.assertEqual(_kinds(eng.step(DAY + 3, b2, LIMITS)), ["fired"])
+
+    def test_repeated_book_does_not_reset_counter(self):
+        eng = _engine()
+        b0 = make_book(DAY, bid=(1444.0, 1_000_000, 50))
+        b1 = make_book(DAY + 1, bid=(1444.0, 400_000, 50))
+        b2 = make_book(DAY + 3, bid=(1444.0, 350_000, 50))
+        eng.step(DAY, b0, LIMITS)
+        eng.step(DAY + 1, b1, LIMITS)
+        eng.step(DAY + 2, b0, LIMITS)  # older, healthy-looking: ignored
+        self.assertEqual(_kinds(eng.step(DAY + 3, b2, LIMITS)), ["fired"])
+
+    def test_leaving_session_while_armed_returns_to_waiting(self):
+        eng = self._armed()
+        late = datetime(2026, 11, 15, 13, 0, 0).timestamp()
+        self.assertEqual(
+            eng.step(late, make_book(late, bid=(1444.0, 900_000, 50)),
+                     LIMITS), [])
+        self.assertIs(eng.state, WatchState.WAITING)
+        nxt = datetime(2026, 11, 16, 9, 0, 0).timestamp()
+        off = make_book(nxt, bid=(1443.0, 1000, 1))
+        self.assertEqual(eng.step(nxt, off, LIMITS), [])
+        self.assertIs(eng.state, WatchState.WAITING)
+
+    def test_non_trading_state_keeps_armed(self):
+        eng = self._armed()
+        ag = Limits(1389.0, 1444.0, "AG")
+        b = make_book(DAY + 1, bid=(1443.0, 1000, 1))
+        self.assertEqual(eng.step(DAY + 1, b, ag), [])
+        self.assertIs(eng.state, WatchState.ARMED_ON_QUEUE)
+
+    def test_arming_step_never_fires(self):
+        cfg = _cfg(confirm_polls=1, floor_shares=2_000_000)
+        eng = _engine(cfg)
+        b0 = make_book(DAY, bid=(1444.0, 1_000_000, 50))
+        self.assertEqual(eng.step(DAY, b0, LIMITS), [])
+        self.assertIs(eng.state, WatchState.ARMED_ON_QUEUE)
+        b1 = make_book(DAY + 1, bid=(1444.0, 1_000_000, 50))
+        self.assertEqual(_kinds(eng.step(DAY + 1, b1, LIMITS)), ["fired"])
+
+
 class SyntheticTests(unittest.TestCase):
     def test_make_book_drops_missing_sides(self):
         b = make_book(5.0, bid=(1444.0, 10, 2))

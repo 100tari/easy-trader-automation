@@ -60,6 +60,7 @@ class WatchEngine:
         self._seen_unknown: set[str] = set()
         self._fail_since: float | None = None
         self._stale_emitted = False
+        self._last_book_ts: float | None = None
 
     @property
     def state(self) -> WatchState:
@@ -67,17 +68,58 @@ class WatchEngine:
 
     def rearm(self) -> None:
         """Back to WAITING with a fresh tracker, counter and feed health."""
-        self._tracker.reset()
-        self._breaches = 0
-        self._last_metrics = {}
+        self._to_waiting()
         self._fail_since = None
         self._stale_emitted = False
-        self._state = WatchState.WAITING
 
     def _in_session(self, now: float) -> bool:
         t = datetime.fromtimestamp(now)
         secs = t.hour * 3600 + t.minute * 60 + t.second + t.microsecond / 1e6
         return self._start <= secs <= self._end
+
+    def _to_waiting(self) -> None:
+        """Drop the armed queue: fresh tracker, counter and observation clock."""
+        self._tracker.reset()
+        self._breaches = 0
+        self._last_metrics = {}
+        self._last_book_ts = None
+        self._state = WatchState.WAITING
+
+    def _unhealthy(self, now: float, events: list[Event]) -> list[Event]:
+        """Nothing evaluable this step: reset confirmation, run stale timer."""
+        self._breaches = 0
+        if self._fail_since is None:
+            self._fail_since = now
+        if (not self._stale_emitted
+                and now - self._fail_since > self.max_poll_age_s):
+            self._stale_emitted = True
+            events.append(Event("stale", now, {
+                "since": self._fail_since,
+                "age_s": now - self._fail_since}))
+        return events
+
+    def _healthy(self, now: float, events: list[Event]) -> None:
+        self._fail_since = None
+        if self._stale_emitted:
+            self._stale_emitted = False
+            events.insert(0, Event("recovered", now, {}))
+
+    def _broken_evidence(self, book: Book, limits: Limits) -> bool:
+        """True only when the book positively shows the watched queue broke.
+
+        Buy: a bid below price_max, or an ask at or below price_max. Sell is
+        the mirror. An empty book or degenerate limits prove nothing.
+        """
+        lo, hi = limits.price_min, limits.price_max
+        if lo <= 0 or hi <= 0 or hi <= lo:
+            return False
+        bids = [lv for lv in book.bids if lv.qty > 0 and lv.price > 0]
+        asks = [lv for lv in book.asks if lv.qty > 0 and lv.price > 0]
+        if self.queue_side is Side.BUY:
+            return ((bool(bids) and bids[0].price < hi)
+                    or any(a.price <= hi for a in asks))
+        return ((bool(asks) and asks[0].price > lo)
+                or any(b.price >= lo for b in bids))
 
     def step(self, now: float, book: Book | None,
              limits: Limits | None) -> list[Event]:
@@ -87,27 +129,18 @@ class WatchEngine:
 
         # Feed health: no book or no limits means nothing can be evaluated.
         if book is None or limits is None:
-            self._breaches = 0
-            if self._fail_since is None:
-                self._fail_since = now
-            if (not self._stale_emitted
-                    and now - self._fail_since > self.max_poll_age_s):
-                self._stale_emitted = True
-                events.append(Event("stale", now, {
-                    "since": self._fail_since,
-                    "age_s": now - self._fail_since}))
-            return events
-        self._fail_since = None
-        if self._stale_emitted:
-            self._stale_emitted = False
-            events.append(Event("recovered", now, {}))
+            return self._unhealthy(now, events)
 
         if not self._in_session(now):
+            self._healthy(now, events)
+            if self._state is WatchState.ARMED_ON_QUEUE:
+                self._to_waiting()  # a queue does not carry across sessions
             self._breaches = 0
             return events
 
         code = classify_state(limits.state)
         if code == "non_trading":
+            self._healthy(now, events)
             self._breaches = 0
             return events
         block_reason: str | None = None
@@ -124,17 +157,30 @@ class WatchEngine:
         if queue is not None and queue.side != self.queue_side:
             queue = None
 
+        if (self._state is WatchState.ARMED_ON_QUEUE and queue is None
+                and not self._broken_evidence(book, limits)):
+            # Blank or degenerate data: ambiguous, never a trade trigger.
+            return self._unhealthy(now, events)
+        self._healthy(now, events)
+
+        # Count distinct observations only: a repeated/older book is a no-op.
+        if self._last_book_ts is not None and book.ts <= self._last_book_ts:
+            return events
+        self._last_book_ts = book.ts
+
         if self._state is WatchState.WAITING:
             if queue is None or queue.qty < self.signals.min_queue_shares:
                 return events
             self._tracker.reset()
-            self._breaches = 0
             self._state = WatchState.ARMED_ON_QUEUE
             if self.notify_on_form:
                 events.append(Event("queue_formed", now, {
                     "side": queue.side.value, "qty": queue.qty,
                     "orders": queue.orders, "price": queue.price}))
-            # fall through: this step also seeds the tracker
+            # The arming step only seeds the tracker; it never fires.
+            self._last_metrics = self._tracker.update(queue, now).metrics
+            self._breaches = 0
+            return events
 
         if queue is None:
             events.append(self._fire(now, ["queue_broken"],
