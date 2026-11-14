@@ -288,3 +288,14 @@ to API values small.
   a helper that scans past days for stocks with a clear queue collapse. If it
   finds none, the synthetic fixtures are the acceptance test and the first
   live session is the real one.
+
+## Update 2026-11-14: broker stream (supersedes parts of "Data source" and "Open dependency")
+
+The user confirmed that using the EasyTrader session's data is acceptable, because ordering needs that login anyway. The app already logs in at start (Playwright persistent session, bearer token in `.env`). A read-only look at the logged-in site and its public JavaScript changed these decisions:
+
+- **Primary feed is EasyTrader's own Lightstreamer push stream** (`https://ls.easytrader.ir/`, adapter set `lsadapter-conf`, user = the JWT claim `customer_isin`). Item `bestlimit:<ISIN>` carries the 5-level book plus a publisher `timestamp`; item `symbol:<ISIN>` carries price limits, `state-code` and the per-order volume limits. Public TSETMC polling stays as the fallback and as the source of the exchange price limits. Field names were read from the site's code; a probe task confirms them live (including whether the session cookie is needed).
+- **Per-order maximum** comes from the stream (`max-valid-sell-volume` / `max-valid-buy-volume`); the Max-order field becomes "auto from broker" when left at 0, and a manual value is clamped to the broker's. Holdings source is found by the probe; the manual holding field stays as the fallback.
+- **Two price bands exist.** The broker order form accepts the static ±10% band (ETF عیار: 601,699 to 735,409); TSETMC's closing-price info gave a tighter band (672,222 to 677,950). Queue detection uses the exchange limits; the order price is the tighter of the two bands. Frozen instruments (`priceMax == priceMin`) are never queues.
+- **Reaction speed:** with the stream the lag is measurable live (`timestamp` vs local time), which resolves the earlier "lag unknown until after the session" limitation; TSETMC polling measured about 12 ms round trip and was not throttled at 5 requests per second.
+- **Login at start:** arming a watch first ensures a valid token (the existing login flow, in the GUI), then starts the watcher. The watcher itself still never opens a browser.
+- Operational notes: TSETMC requests must ignore the environment proxy (the machine's proxy variable points to a dead port); TSETMC stores names with Arabic letters (`عيار`), so search keys need ی→ي and ک→ك.
