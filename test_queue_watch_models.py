@@ -43,21 +43,47 @@ class TsetmcBookTests(unittest.TestCase):
 
 
 class TsetmcLimitsTests(unittest.TestCase):
-    def _payload(self, pmin=1389, pmax=1444, state=" A "):
+    def _info_payload(self, pmin=1389, pmax=1444):
+        return {"instrumentInfo": {
+            "staticThreshold": {
+                "psGelStaMin": pmin,
+                "psGelStaMax": pmax,
+            }
+        }}
+
+    def _closing_payload(self, pmin=1400, pmax=1444, state=" A "):
         return {"closingPriceInfo": {
             "priceMin": pmin, "priceMax": pmax,
             "instrumentState": {"cEtaval": state}}}
 
-    def test_parse_limits(self):
-        lim = parse_tsetmc_limits(self._payload())
-        self.assertEqual((lim.price_min, lim.price_max, lim.state), (1389.0, 1444.0, "A"))
+    def test_limits_use_static_threshold_not_traded_range(self):
+        info = self._info_payload(pmin=1931, pmax=2049)
+        closing = self._closing_payload(pmin=2011, pmax=2049, state=" A ")
+        lim = parse_tsetmc_limits(info, closing)
+        self.assertEqual((lim.price_min, lim.price_max, lim.state), (1931.0, 2049.0, "A"))
         self.assertIsNone(lim.order_min)
 
-    def test_parse_limits_invalid(self):
-        for p in (self._payload(pmin=0), self._payload(pmax=-1),
-                  self._payload(pmin=None), {"closingPriceInfo": {}}, {}):
+    def test_limits_state_empty_without_closing_payload(self):
+        info = self._info_payload(pmin=1931, pmax=2049)
+        lim1 = parse_tsetmc_limits(info)
+        self.assertEqual(lim1.state, "")
+        lim2 = parse_tsetmc_limits(info, {})
+        self.assertEqual(lim2.state, "")
+        lim3 = parse_tsetmc_limits(info, {"closingPriceInfo": {}})
+        self.assertEqual(lim3.state, "")
+
+    def test_limits_missing_threshold_raises(self):
+        for bad_info in (
+            {},
+            {"instrumentInfo": {}},
+            {"instrumentInfo": {"staticThreshold": {}}},
+            self._info_payload(pmin=0, pmax=2049),
+            self._info_payload(pmin=1931, pmax=-1),
+            self._info_payload(pmin="not-a-num", pmax=2049),
+            {"instrumentInfo": {"staticThreshold": {"psGelStaMin": None, "psGelStaMax": 2049}}},
+        ):
             with self.assertRaises(ValueError):
-                parse_tsetmc_limits(p)
+                parse_tsetmc_limits(bad_info)
 
 
 class DetectQueueTests(unittest.TestCase):
@@ -72,6 +98,14 @@ class DetectQueueTests(unittest.TestCase):
         book = Book(1.0, (), (Level(1389.0, 2_000, 7),))
         self.assertEqual(detect_queue(book, self.LIM),
                          Queue(Side.SELL, 2_000, 7, 1389.0))
+
+    def test_sell_queue_at_allowed_floor_detected(self):
+        lim = Limits(1931.0, 2049.0, "A")
+        at_allowed_floor = Book(1.0, (), (Level(1931.0, 500_000, 25),))
+        self.assertEqual(detect_queue(at_allowed_floor, lim),
+                         Queue(Side.SELL, 500_000, 25, 1931.0))
+        at_traded_low = Book(1.0, (), (Level(2011.0, 500_000, 25),))
+        self.assertIsNone(detect_queue(at_traded_low, lim))
 
     def test_no_queue_when_ask_present_at_limit_price(self):
         book = Book(1.0, (Level(1444.0, 1000, 5),), (Level(1444.0, 10, 1),))
@@ -92,28 +126,74 @@ class DetectQueueTests(unittest.TestCase):
 
 
 class HistoryTests(unittest.TestCase):
-    def test_group_history_sorts_and_converts_time(self):
+    def test_history_carries_levels_forward(self):
         day = date(2026, 10, 28)
-        rows = [dict(_level(n, bid_p=1400 + n, bid_q=10 * n, bid_n=n), hEven=60125)
-                for n in (2, 4, 3, 1)]
-        rows.append(dict(_level(1, bid_p=1500, bid_q=5, bid_n=1), hEven=60130))
+        # Event 1 (refID 1): full 5 levels
+        rows = [
+            dict(_level(n, bid_p=1400 - n, bid_q=100 * n, bid_n=n,
+                        ask_p=1400 + n, ask_q=50 * n, ask_n=n),
+                 refID=1, hEven=90000)
+            for n in range(1, 6)
+        ]
+        # Event 2 (refID 2): only level 1 updated
+        rows.append(dict(_level(1, bid_p=1399.5, bid_q=999, bid_n=8,
+                                ask_p=1400.5, ask_q=888, ask_n=7),
+                         refID=2, hEven=90001))
         books = group_history({"bestLimitsHistory": rows}, day)
         self.assertEqual(len(books), 2)
-        self.assertEqual(books[0].ts, datetime(2026, 10, 28, 6, 1, 25).timestamp())
-        self.assertEqual([l.price for l in books[0].bids], [1401.0, 1402.0, 1403.0, 1404.0])
-        self.assertLess(books[0].ts, books[1].ts)
+        # Book 1 has 5 bids, 5 asks
+        self.assertEqual(len(books[0].bids), 5)
+        self.assertEqual(len(books[0].asks), 5)
+        self.assertEqual(books[0].bids[0], Level(1399.0, 100, 1))
+        # Book 2 still has 5 bids and 5 asks, with level 1 updated and levels 2..5 carried
+        self.assertEqual(len(books[1].bids), 5)
+        self.assertEqual(len(books[1].asks), 5)
+        self.assertEqual(books[1].bids[0], Level(1399.5, 999, 8))
+        self.assertEqual(books[1].asks[0], Level(1400.5, 888, 7))
+        self.assertEqual(books[1].bids[1], books[0].bids[1])
+        self.assertEqual(books[1].asks[1], books[0].asks[1])
 
-
-    def test_group_history_skips_malformed_rows(self):
+    def test_history_orders_events_by_ref_id_within_one_second(self):
         day = date(2026, 10, 28)
-        good = dict(_level(1, bid_p=1400, bid_q=10, bid_n=1), hEven=60125)
-        bad_missing = _level(1, bid_p=1, bid_q=1, bid_n=1)
-        bad_range = dict(_level(1, bid_p=2, bid_q=1, bid_n=1), hEven=235960)
-        bad_none = dict(_level(1, bid_p=3, bid_q=1, bid_n=1), hEven=None)
-        bad_text = dict(_level(1, bid_p=4, bid_q=1, bid_n=1), hEven="abc")
-        good2 = dict(_level(1, bid_p=1401, bid_q=10, bid_n=1), hEven=60130)
+        rows = [
+            dict(_level(1, bid_p=1400, bid_q=10, bid_n=1), refID=2, hEven=90000),
+            dict(_level(1, bid_p=1399, bid_q=20, bid_n=2), refID=1, hEven=90000),
+        ]
+        books = group_history({"bestLimitsHistory": rows}, day)
+        self.assertEqual(len(books), 2)
+        self.assertEqual(books[0].bids[0].price, 1399.0)
+        self.assertEqual(books[1].bids[0].price, 1400.0)
+        self.assertLess(books[0].ts, books[1].ts)
+        self.assertAlmostEqual(books[1].ts - books[0].ts, 0.001, places=6)
+
+    def test_history_zero_volume_clears_level(self):
+        day = date(2026, 10, 28)
+        rows = [
+            dict(_level(1, bid_p=1400, bid_q=100, bid_n=1, ask_p=1405, ask_q=50, ask_n=1),
+                 refID=1, hEven=90000),
+            dict(_level(1, bid_p=0, bid_q=0, bid_n=0, ask_p=1405, ask_q=50, ask_n=1),
+                 refID=2, hEven=90001),
+        ]
+        books = group_history({"bestLimitsHistory": rows}, day)
+        self.assertEqual(len(books), 2)
+        self.assertEqual(len(books[0].bids), 1)
+        self.assertEqual(len(books[1].bids), 0)
+        self.assertEqual(len(books[1].asks), 1)
+
+    def test_history_skips_malformed_rows(self):
+        day = date(2026, 10, 28)
+        good = dict(_level(1, bid_p=1400, bid_q=10, bid_n=1), refID=1, hEven=90000)
+        bad_no_ref = dict(_level(1, bid_p=1, bid_q=1, bid_n=1), hEven=90000)
+        bad_ref_str = dict(_level(1, bid_p=2, bid_q=1, bid_n=1), refID="xyz", hEven=90000)
+        bad_range = dict(_level(1, bid_p=3, bid_q=1, bid_n=1), refID=2, hEven=235960)
+        bad_none = dict(_level(1, bid_p=4, bid_q=1, bid_n=1), refID=3, hEven=None)
+        bad_num = dict(_level(0, bid_p=5, bid_q=1, bid_n=1), refID=4, hEven=90000)
+        bad_num_high = dict(_level(6, bid_p=6, bid_q=1, bid_n=1), refID=5, hEven=90000)
+        good2 = dict(_level(1, bid_p=1401, bid_q=10, bid_n=1), refID=6, hEven=90001)
         books = group_history(
-            {"bestLimitsHistory": [bad_missing, good, bad_range, bad_none, bad_text, good2]}, day)
+            {"bestLimitsHistory": [bad_no_ref, good, bad_ref_str, bad_range, bad_none, bad_num, bad_num_high, good2]},
+            day)
+        self.assertEqual(len(books), 2)
         self.assertEqual([b.bids[0].price for b in books], [1400.0, 1401.0])
 
 

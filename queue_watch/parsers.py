@@ -61,29 +61,53 @@ def _positive(v):
     return n if n > 0 else None
 
 
-def parse_tsetmc_limits(payload: dict) -> Limits:
-    info = payload.get("closingPriceInfo") or {}
-    pmin, pmax = _positive(info.get("priceMin")), _positive(info.get("priceMax"))
+def parse_tsetmc_limits(info_payload: dict, closing_payload: dict | None = None) -> Limits:
+    if not isinstance(info_payload, dict):
+        raise ValueError("info_payload must be a dict")
+    info = info_payload.get("instrumentInfo") or {}
+    thresh = info.get("staticThreshold") or {}
+    pmin = _positive(thresh.get("psGelStaMin"))
+    pmax = _positive(thresh.get("psGelStaMax"))
     if pmin is None or pmax is None:
-        raise ValueError("priceMin/priceMax missing or not positive")
-    state = ((info.get("instrumentState") or {}).get("cEtaval") or "").strip()
+        raise ValueError("staticThreshold psGelStaMin/psGelStaMax missing or not positive")
+    state = ""
+    if isinstance(closing_payload, dict):
+        closing = closing_payload.get("closingPriceInfo") or {}
+        state = str((closing.get("instrumentState") or {}).get("cEtaval") or "").strip()
     return Limits(pmin, pmax, state)
 
 
 def group_history(payload: dict, day: _dt.date) -> list[Book]:
-    groups: dict[int, list[dict]] = {}
-    for row in payload.get("bestLimitsHistory") or []:
+    groups: dict[int, tuple[int, list[dict]]] = {}
+    for row in (payload.get("bestLimitsHistory") or []):
         try:
+            if not isinstance(row, dict):
+                continue
+            ref_id = int(row["refID"])
             h = int(row["hEven"])
             _dt.time(h // 10000, h // 100 % 100, h % 100)  # validates HHMMSS
-        except (KeyError, ValueError, TypeError):
-            continue  # skip malformed rows; valid rows still produce Books
-        groups.setdefault(h, []).append(row)
+            num = int(row["number"])
+            if not (1 <= num <= 5):
+                continue
+        except (KeyError, ValueError, TypeError, OverflowError):
+            continue
+        if ref_id not in groups:
+            groups[ref_id] = (h, [])
+        groups[ref_id][1].append(row)
+
+    state: dict[int, dict] = {}
+    second_counts: dict[int, int] = {}
     books = []
-    for h, rows in groups.items():
+    for ref_id in sorted(groups.keys()):
+        h, rows = groups[ref_id]
+        for r in rows:
+            num = int(r["number"])
+            state[num] = r
+        idx = second_counts.get(h, 0)
+        second_counts[h] = idx + 1
         t = _dt.datetime(day.year, day.month, day.day, h // 10000, h // 100 % 100, h % 100)
-        books.append(_book_from_rows(rows, t.timestamp()))
-    books.sort(key=lambda b: b.ts)
+        ts = t.timestamp() + 0.001 * idx
+        books.append(_book_from_rows(list(state.values()), ts))
     return books
 
 
