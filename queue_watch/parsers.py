@@ -178,3 +178,25 @@ def parse_stream_limits(fields: dict) -> Limits | None:
         max_buy_volume=_volume(fields.get("max-valid-buy-volume")),
         max_sell_volume=_volume(fields.get("max-valid-sell-volume")),
     )
+
+
+def parse_rest_book(payload: dict, ts: float) -> Book:
+    """Parse full-depth broker REST book into 5-level Book."""
+    if not isinstance(payload, dict):
+        raise ValueError("payload must be a dict")
+    bids_raw = payload.get("buySheets")
+    asks_raw = payload.get("sellSheets")
+    bids = _levels(bids_raw if isinstance(bids_raw, list) else [], "price", "volume", "amount")
+    asks = _levels(asks_raw if isinstance(asks_raw, list) else [], "price", "volume", "amount")
+    return Book(ts, bids[:5], asks[:5])
+
+
+def parse_rest_limits(payload: dict) -> Limits:
+    """Parse broker REST allowed band."""
+    if not isinstance(payload, dict):
+        raise ValueError("payload must be a dict")
+    low = _positive(payload.get("lowAllowedPrice"))
+    high = _positive(payload.get("highAllowedPrice"))
+    if low is None or high is None:
+        raise ValueError("lowAllowedPrice/highAllowedPrice missing or not positive")
+    return Limits(price_min=low, price_max=high, state="", order_min=low, order_max=high)
