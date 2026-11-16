@@ -101,6 +101,12 @@ Configure your parameters inside `.env`:
 | `TAIL_MIN_SECONDS` | `1.0` | Floor for the post-open grace window. |
 | `TOKEN_MARGIN_SECONDS` | `120` | A saved token must stay valid until `TARGET_OPEN_TIME` + tail + this margin, otherwise it is replaced via browser login before the run. |
 | `TOKEN_REFRESH_LEAD_SECONDS` | `300` | Tokens are re-checked this long before warm-up (time for an interactive re-login if one expired while waiting). The run aborts before sending if a token still can't cover it. |
+| `SKIP_MISSED_SLOTS` | `1` | `1`: a send slot the loop missed (event-loop stall) is dropped instead of being made up in a burst above the rate cap. `0` restores the old catch-up behavior. |
+| `SEND_END_TIME` | _(empty)_ | Optional hard stop for new sends (`HH:MM:SS[.fff]`, same day as `TARGET_OPEN_TIME`, must be after it). Empty = only the tail window ends the run. |
+| `MAX_SENDS` | `0` | Stop scheduling after this many send ticks. `0` = off. |
+| `ACCOUNT_STAGGER_MS` | `0` | Delay between accounts inside one tick (account *k* waits *k* × this). `0` = all at the same instant. |
+| `VOLUME_STEP` | `0` | Lower the quantity by this much each tick (floor 1, never above the order quantity) so repeated orders differ. **Untested against the broker.** `0` = off. |
+| `VOLUME_STEP_RESET` | `0` | Return to full quantity every N ticks. `0` = never. |
 | `NUM_ACCOUNTS` | `2` | Number of trading accounts to login and submit orders for. |
 | `EASYTRADER_BEARER_TOKEN_1` | `Bearer ey...` | Auth token for Account 1 (automatically populated by helper). |
 | `EASYTRADER_BEARER_TOKEN_2` | `Bearer ey...` | Auth token for Account 2 (automatically populated by helper). |
@@ -180,6 +186,51 @@ A few things to expect:
   and Linux may need `chmod +x easytrader-race-to-open` first — the binary
   isn't code-signed. Both are because it's an internal build, not a
   malfunction.
+
+---
+
+## Queue Watch
+
+Queue Watch monitors Tehran Stock Exchange (TSE) buy and sell queues through the authenticated EasyTrader session and TSETMC public data. When a queue collapses (falls sharply from its peak, drops rapidly, or breaks), it fires an audio alarm or executes an automated sell or buy order.
+
+### Features & Safety Controls
+- **Dry-run by default:** `dry_run` is always ON by default. Real orders can only be submitted when explicitly disabled and each watch is confirmed.
+- **Alarm vs Trade actions:** Watches can be configured as pure `alarm` (sound and desktop notification) or automated `sell` / `buy`.
+- **Three-tier market data feed:**
+  1. EasyTrader Lightstreamer push stream (`https://ls.easytrader.ir/`)
+  2. EasyTrader REST market sheet (`/ms/api/MarketSheet/all/{isin}`)
+  3. Public TSETMC polling fallback (`https://cdn.tsetmc.com/api/BestLimits/{insCode}`)
+- **Price limits & Sizing:** Exchange price limits from TSETMC (`psGelStaMin`/`psGelStaMax`) define the queue. Order price takes the tighter of exchange and broker limits. Chunk sizes are clamped to the broker's per-order maximum.
+- **Safe arming:** Arming a trade watch requires explicit confirmation dialog showing the resolved share count and limits snapshot. Closing the GUI with armed trade watches prompts before stopping.
+
+### Usage & Offline Modes
+
+#### 1. In Desktop GUI
+Open the GUI (`.venv/bin/python -m gui.main`) and navigate to the **Queue Watch** tab. Add watches, set thresholds, and start/stop the watcher daemon.
+
+#### 2. Synthetic Simulation (Offline Learning)
+Simulate queue collapses against built-in synthetic fixtures without network calls or login:
+```bash
+.venv/bin/python -m queue_watch.watcher --synthetic --replay-speed 0
+```
+
+#### 3. Historical Replay (Back-testing)
+Replay a specific day's 1-second order book deltas:
+```bash
+.venv/bin/python -m queue_watch.watcher --replay-day 20261115 --replay-speed 1.0
+```
+
+#### 4. Lag Analysis & Collapse Finder
+Analyze stream vs local receipt latency and find past queue collapses:
+```bash
+.venv/bin/python -m queue_watch.lag --recording logs/queue-2026-11-16-SYMBOL.jsonl
+.venv/bin/python -m queue_watch.finder --ins-code 2589887561569709 --day 20261115 --side buy
+```
+
+### State & Log Files
+- **State file:** `logs/queue-watch-state.json` (atomic writes, stores global settings and watch configurations).
+- **Event logs:** `logs/queue-events-YYYY-MM-DD.jsonl` (JSONL stream of state changes, fires, status, and order results).
+- **Recordings:** `logs/queue-YYYY-MM-DD-SYMBOL.jsonl` (raw order book snapshots with metrics).
 
 ---
 
