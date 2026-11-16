@@ -74,6 +74,7 @@ def _fetch_tse_ticker(sym: str, cancel_event: threading.Event | None = None) -> 
         t = tse.Ticker(sym)
         isin = getattr(t, "instrument_id", "") or ""
         title = getattr(t, "title", "") or sym
+        inscode = getattr(t, "index", "") or ""
         sta_min = getattr(t, "sta_min", None)
         sta_max = getattr(t, "sta_max", None)
         yesterday = getattr(t, "yesterday_price", None)
@@ -83,6 +84,7 @@ def _fetch_tse_ticker(sym: str, cancel_event: threading.Event | None = None) -> 
                 "symbol": sym,
                 "symbolIsin": isin,
                 "symbolName": title,
+                "insCode": str(inscode) if inscode else "",
                 "sta_min": float(sta_min) if sta_min is not None and sta_min > 0 else None,
                 "sta_max": float(sta_max) if sta_max is not None and sta_max > 0 else None,
                 "yesterday_price": float(yesterday) if yesterday is not None else None,
@@ -131,6 +133,7 @@ def _fetch_tse_ticker(sym: str, cancel_event: threading.Event | None = None) -> 
                             "symbol": matched_sym or sym,
                             "symbolIsin": isin,
                             "symbolName": title,
+                            "insCode": str(inscode),
                             "sta_min": float(sta_min) if sta_min is not None and sta_min > 0 else None,
                             "sta_max": float(sta_max) if sta_max is not None and sta_max > 0 else None,
                             "yesterday_price": float(yesterday) if yesterday is not None else None,

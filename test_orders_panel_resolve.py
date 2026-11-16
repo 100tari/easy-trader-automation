@@ -119,6 +119,35 @@ class TestFetchCache(unittest.TestCase):
             orders_panel.resolve_tse_ticker_cancellable("کیا")
         self.assertEqual(f.call_count, 1)
 
+
+class TestFetchInsCode(unittest.TestCase):
+    def test_fetch_includes_ins_code(self):
+        class FakeTicker:
+            index = "778253364357513"
+            instrument_id = "IRO1BMLT0001"
+            title = "بانک ملت"
+            sta_min = 100.0
+            sta_max = 120.0
+            yesterday_price = 110.0
+            last_price = 115.0
+
+        with mock.patch("pytse_client.Ticker", return_value=FakeTicker()):
+            res = orders_panel._fetch_tse_ticker("وبملت")
+            self.assertIsNotNone(res)
+            self.assertEqual(res.get("insCode"), "778253364357513")
+
+    def test_fallback_includes_ins_code(self):
+        class FakeResponse:
+            status_code = 200
+            text = "وبملت,بانک ملت,778253364357513,IRO1BMLT0001;"
+
+        with mock.patch("pytse_client.Ticker", side_effect=RuntimeError("no pytse")):
+            with mock.patch("requests.get", return_value=FakeResponse()):
+                res = orders_panel._fetch_tse_ticker("وبملت")
+                self.assertIsNotNone(res)
+                self.assertEqual(res.get("insCode"), "778253364357513")
+
+
     def test_cached_result_is_a_copy(self):
         with mock.patch.object(orders_panel, "_fetch_tse_ticker", return_value={"symbol": "a"}):
             first = orders_panel.resolve_tse_ticker_cancellable("وبملت")
