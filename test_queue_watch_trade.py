@@ -1,0 +1,478 @@
+import asyncio
+import contextlib
+import io
+import json
+import unittest
+
+from queue_watch.config import GlobalSettings, WatchSettings
+from queue_watch.feed import BrokerRestFeed
+from queue_watch.models import Book, Level, Limits, WatchKey
+from queue_watch.signals import SignalConfig
+from queue_watch.watcher import Event, Watcher
+
+
+def make_test_jwt(exp: float) -> str:
+    import base64
+    h = base64.urlsafe_b64encode(json.dumps({"alg": "HS256"}).encode()).decode().rstrip("=")
+    p = base64.urlsafe_b64encode(json.dumps({"exp": exp, "customer_isin": "CUST1"}).encode()).decode().rstrip("=")
+    return f"{h}.{p}.sig"
+
+
+class _FakeSession:
+    def __init__(self, response_body=None, response_status=200):
+        self.response_body = response_body or {"isSuccessful": True, "id": "test-order-id"}
+        self.response_status = response_status
+        self.sent = 0
+        self.heads = []
+        self.posts = []
+
+    def post(self, url, json=None, headers=None):
+        class _Post:
+            def __init__(self, s):
+                self.s = s
+
+            async def __aenter__(self):
+                self.s.sent += 1
+                self.s.posts.append({"url": url, "json": json, "headers": headers})
+                body = self.s.response_body
+                if callable(body):
+                    body = body(self.s.sent)
+
+                class _Resp:
+                    status = 200
+
+                    async def json(self):
+                        return body
+
+                    async def text(self):
+                        return str(body)
+
+                return _Resp()
+
+            async def __aexit__(self, *exc):
+                return False
+
+        return _Post(self)
+
+    async def head(self, url):
+        self.heads.append(url)
+
+
+class _FakeFeed:
+    def __init__(self, book, limits):
+        self.b = book
+        self.lim = limits
+        self.last_source = "stream"
+        self.stream_active = True
+        self.rest_active = False
+
+    def healthy(self):
+        return True
+
+    async def book(self, key):
+        return self.b
+
+    async def limits(self, key):
+        return self.lim
+
+
+class _FakeRestFeed:
+    def __init__(self, orders=None):
+        self._orders = orders or []
+        self.healthy_val = True
+
+    def healthy(self):
+        return self.healthy_val
+
+    async def orders(self):
+        return self._orders
+
+
+class TestWatcherTrade(unittest.IsolatedAsyncioTestCase):
+    def setUp(self):
+        self.now = 1770000000.0
+        self.lim = Limits(1931.0, 2049.0, "A")
+        # Sell watch: queue at 1931.0
+        self.book_queue = Book(self.now, (), (Level(1931.0, 1_000_000, 100),))
+        # Collapse: ask drops to 200,000 -> 80% drop fires
+        self.book_collapsed = Book(self.now + 1, (), (Level(1931.0, 200_000, 20),))
+
+    def _make_sell_watch(self, **kw):
+        defaults = dict(
+            id="w1", symbol="خزامیا", isin="IRO1ZMYD0001", ins_code="2589887561569709",
+            name="زامیاد", queue_side="sell", action="sell",
+            signals=SignalConfig(drop_from_peak_pct=50.0, confirm_polls=1),
+            qty_mode="shares", qty_value=100_000, holding=100_000, max_order=50_000, account=1,
+            armed=True,
+        )
+        defaults.update(kw)
+        return WatchSettings(**defaults)
+
+    async def test_fired_sell_watch_builds_plan_and_executes(self):
+        w = self._make_sell_watch()
+        session = _FakeSession(response_body=lambda cnt: {"isSuccessful": True, "id": f"ord-{cnt}"})
+        feed = _FakeFeed(self.book_queue, self.lim)
+        valid_jwt = make_test_jwt(self.now + 3600)
+
+        events = []
+        current_time = [self.now]
+        settings = GlobalSettings(dry_run=False, session_start="00:00:00", session_end="23:59:59")
+        watcher = Watcher(
+            settings, [w], feed, on_event=events.append,
+            session=session, token_reader=lambda acc: valid_jwt,
+            clock=lambda: current_time[0],
+        )
+
+        # Cycle 1: armed on queue
+        with contextlib.redirect_stdout(io.StringIO()):
+            await watcher.cycle()
+        self.assertEqual(len([e for e in events if e.event == "order_plan"]), 0)
+
+        # Cycle 2: queue collapses -> fires sell!
+        current_time[0] += 1.0
+        feed.b = self.book_collapsed
+        with contextlib.redirect_stdout(io.StringIO()):
+            await watcher.cycle()
+
+        plans = [e for e in events if e.event == "order_plan"]
+        self.assertEqual(len(plans), 1)
+        self.assertEqual(plans[0].payload["plan"]["chunks"], [50_000, 50_000])
+        self.assertFalse(plans[0].payload["dry_run"])
+
+        results = [e for e in events if e.event == "order_result"]
+        self.assertEqual(len(results), 2)
+        self.assertEqual([r.payload["classification"] for r in results], ["accepted", "accepted"])
+        self.assertEqual(session.sent, 2)
+
+    async def test_fired_trade_skipped_when_engine_disallows_trade(self):
+        # Instrument in unknown state (blocks trade)
+        lim_unknown = Limits(1931.0, 2049.0, "X")  # "X" = unknown state
+        w = self._make_sell_watch()
+        session = _FakeSession()
+        feed = _FakeFeed(self.book_queue, lim_unknown)
+        valid_jwt = make_test_jwt(self.now + 3600)
+
+        events = []
+        current_time = [self.now]
+        settings = GlobalSettings(dry_run=False, session_start="00:00:00", session_end="23:59:59")
+        watcher = Watcher(
+            settings, [w], feed, on_event=events.append,
+            session=session, token_reader=lambda acc: valid_jwt,
+            clock=lambda: current_time[0],
+        )
+
+        await watcher.cycle()
+        current_time[0] += 1.0
+        # Positive break evidence: ask above 1931
+        feed.b = Book(current_time[0], (), (Level(1950.0, 100_000, 10),))
+        await watcher.cycle()
+
+        fired = [e for e in events if e.event == "fired"]
+        self.assertEqual(len(fired), 1)
+        self.assertFalse(fired[0].payload["trade_allowed"])
+
+        alarms = [e for e in events if e.event == "alarm"]
+        self.assertEqual(len(alarms), 1)
+
+        # No order_plan or order_result emitted
+        self.assertEqual(len([e for e in events if e.event == "order_plan"]), 0)
+        self.assertEqual(session.sent, 0)
+
+    async def test_fired_trade_aborts_when_token_short_lived(self):
+        w = self._make_sell_watch()
+        session = _FakeSession()
+        feed = _FakeFeed(self.book_queue, self.lim)
+        # Token expires in 30s < 60s
+        short_lived_jwt = make_test_jwt(self.now + 30.0)
+
+        events = []
+        current_time = [self.now]
+        settings = GlobalSettings(dry_run=False, session_start="00:00:00", session_end="23:59:59")
+        watcher = Watcher(
+            settings, [w], feed, on_event=events.append,
+            session=session, token_reader=lambda acc: short_lived_jwt,
+            clock=lambda: current_time[0],
+        )
+
+        await watcher.cycle()
+        current_time[0] += 1.0
+        feed.b = self.book_collapsed
+        await watcher.cycle()
+
+        warns = [e for e in events if e.event == "token_warning"]
+        self.assertEqual(len(warns), 1)
+        self.assertEqual(len([e for e in events if e.event == "order_plan"]), 0)
+        self.assertEqual(session.sent, 0)
+
+    async def test_dry_run_executes_plan_with_dry_run_results(self):
+        w = self._make_sell_watch()
+        session = _FakeSession()
+        feed = _FakeFeed(self.book_queue, self.lim)
+        valid_jwt = make_test_jwt(self.now + 3600)
+
+        events = []
+        current_time = [self.now]
+        # dry_run = True
+        settings = GlobalSettings(dry_run=True, session_start="00:00:00", session_end="23:59:59")
+        watcher = Watcher(
+            settings, [w], feed, on_event=events.append,
+            session=session, token_reader=lambda acc: valid_jwt,
+            clock=lambda: current_time[0],
+        )
+
+        await watcher.cycle()
+        current_time[0] += 1.0
+        feed.b = self.book_collapsed
+        await watcher.cycle()
+
+        plans = [e for e in events if e.event == "order_plan"]
+        self.assertEqual(len(plans), 1)
+        self.assertTrue(plans[0].payload["dry_run"])
+
+        results = [e for e in events if e.event == "order_result"]
+        self.assertEqual(len(results), 2)
+        self.assertEqual([r.payload["classification"] for r in results], ["dry_run", "dry_run"])
+        self.assertEqual(session.sent, 0)
+
+    async def test_fill_report_reads_rest_orders_after_live_fire(self):
+        w = self._make_sell_watch()
+        session = _FakeSession(response_body={"isSuccessful": True, "id": "ord-123"})
+        feed = _FakeFeed(self.book_queue, self.lim)
+        valid_jwt = make_test_jwt(self.now + 3600)
+        rest_feed = _FakeRestFeed(orders=[{
+            "id": "ord-123",
+            "executedQuantity": 50_000,
+            "orderState": 20,
+            "orderStateStr": "OrderExecuted",
+        }])
+
+        events = []
+        current_time = [self.now]
+        settings = GlobalSettings(dry_run=False, session_start="00:00:00", session_end="23:59:59")
+        watcher = Watcher(
+            settings, [w], feed, on_event=events.append,
+            session=session, token_reader=lambda acc: valid_jwt,
+            rest_feed=rest_feed, clock=lambda: current_time[0],
+            sleep=lambda d: asyncio.sleep(0),
+        )
+
+        with contextlib.redirect_stdout(io.StringIO()):
+            await watcher.cycle()
+            current_time[0] += 1.0
+            feed.b = self.book_collapsed
+            await watcher.cycle()
+
+        statuses = [e for e in events if e.event == "order_status"]
+        self.assertEqual(len(statuses), 1)
+        self.assertEqual(statuses[0].payload["executed_qty"], 50_000)
+        self.assertEqual(statuses[0].payload["order_state"], 20)
+
+    async def test_fill_report_skipped_on_dry_run(self):
+        w = self._make_sell_watch()
+        session = _FakeSession()
+        feed = _FakeFeed(self.book_queue, self.lim)
+        valid_jwt = make_test_jwt(self.now + 3600)
+        rest_feed = _FakeRestFeed(orders=[{"id": "ord-123", "executedQuantity": 50_000}])
+
+        events = []
+        current_time = [self.now]
+        settings = GlobalSettings(dry_run=True, session_start="00:00:00", session_end="23:59:59")
+        watcher = Watcher(
+            settings, [w], feed, on_event=events.append,
+            session=session, token_reader=lambda acc: valid_jwt,
+            rest_feed=rest_feed, clock=lambda: current_time[0],
+        )
+
+        await watcher.cycle()
+        current_time[0] += 1.0
+        feed.b = self.book_collapsed
+        await watcher.cycle()
+
+        statuses = [e for e in events if e.event == "order_status"]
+        self.assertEqual(len(statuses), 0)
+
+    async def test_keep_warm_head_issued_every_20_seconds(self):
+        w = self._make_sell_watch()
+        session = _FakeSession()
+        feed = _FakeFeed(self.book_queue, self.lim)
+
+        current_time = [self.now]
+        settings = GlobalSettings(dry_run=False, session_start="00:00:00", session_end="23:59:59")
+        watcher = Watcher(
+            settings, [w], feed, on_event=lambda e: None,
+            session=session, clock=lambda: current_time[0],
+        )
+
+        # Cycle 1: t=0 -> first HEAD issued
+        await watcher.cycle()
+        self.assertEqual(len(session.heads), 1)
+
+        # Cycle 2: 10s later -> no new HEAD
+        current_time[0] += 10.0
+        await watcher.cycle()
+        self.assertEqual(len(session.heads), 1)
+
+        # Cycle 3: 21s later -> new HEAD issued
+        current_time[0] += 11.0
+        await watcher.cycle()
+        self.assertEqual(len(session.heads), 2)
+
+    async def test_trade_watch_fired_cannot_re_fire(self):
+        w = self._make_sell_watch()
+        session = _FakeSession(response_body={"isSuccessful": True, "id": "ord-1"})
+        feed = _FakeFeed(self.book_queue, self.lim)
+        valid_jwt = make_test_jwt(self.now + 3600)
+
+        events = []
+        current_time = [self.now]
+        settings = GlobalSettings(dry_run=False, session_start="00:00:00", session_end="23:59:59")
+        watcher = Watcher(
+            settings, [w], feed, on_event=events.append,
+            session=session, token_reader=lambda acc: valid_jwt,
+            clock=lambda: current_time[0],
+        )
+
+        # Cycle 1 & 2: arms and fires
+        with contextlib.redirect_stdout(io.StringIO()):
+            await watcher.cycle()
+            current_time[0] += 1.0
+            feed.b = self.book_collapsed
+            await watcher.cycle()
+        self.assertEqual(len([e for e in events if e.event == "fired"]), 1)
+        self.assertFalse(watcher.is_armed("w1"))
+
+        # Cycle 3: subsequent cycle cannot re-fire
+        current_time[0] += 1.0
+        with contextlib.redirect_stdout(io.StringIO()):
+            await watcher.cycle()
+        self.assertEqual(len([e for e in events if e.event == "fired"]), 1)
+        self.assertEqual(len([e for e in events if e.event == "order_plan"]), 1)
+
+    async def test_buy_watch_plans_side_0_at_ceiling(self):
+        w_buy = WatchSettings(
+            id="wb1", symbol="خزامیا", isin="IRO1ZMYD0001", ins_code="2589887561569709",
+            name="زامیاد", queue_side="buy", action="buy",
+            signals=SignalConfig(drop_from_peak_pct=50.0, confirm_polls=1),
+            qty_mode="shares", qty_value=50_000, holding=0, max_order=50_000, account=1,
+            armed=True,
+        )
+        session = _FakeSession(response_body={"isSuccessful": True, "id": "buy-ord-1"})
+        book_buy_queue = Book(self.now, (Level(2049.0, 1_000_000, 100),), ())
+        book_buy_collapsed = Book(self.now + 1, (Level(2049.0, 300_000, 30),), ())
+        feed = _FakeFeed(book_buy_queue, self.lim)
+        valid_jwt = make_test_jwt(self.now + 3600)
+
+        events = []
+        current_time = [self.now]
+        settings = GlobalSettings(dry_run=False, session_start="00:00:00", session_end="23:59:59")
+        watcher = Watcher(
+            settings, [w_buy], feed, on_event=events.append,
+            session=session, token_reader=lambda acc: valid_jwt,
+            clock=lambda: current_time[0], sleep=lambda d: asyncio.sleep(0),
+        )
+
+        with contextlib.redirect_stdout(io.StringIO()):
+            await watcher.cycle()
+            current_time[0] += 1.0
+            feed.b = book_buy_collapsed
+            await watcher.cycle()
+
+        plans = [e for e in events if e.event == "order_plan"]
+        self.assertEqual(len(plans), 1)
+        self.assertEqual(plans[0].payload["plan"]["side"], 0)
+        self.assertEqual(plans[0].payload["plan"]["price"], 2049.0)
+
+    async def test_manual_max_order_clamped_to_broker_max(self):
+        # Watch manual max_order = 100,000, but broker limits max_sell_volume = 40,000
+        lim_clamped = Limits(1931.0, 2049.0, "A", max_sell_volume=40_000)
+        w = self._make_sell_watch(qty_value=100_000, max_order=100_000)
+        session = _FakeSession(response_body=lambda cnt: {"isSuccessful": True, "id": f"ord-{cnt}"})
+        feed = _FakeFeed(self.book_queue, lim_clamped)
+        valid_jwt = make_test_jwt(self.now + 3600)
+
+        events = []
+        current_time = [self.now]
+        settings = GlobalSettings(dry_run=False, session_start="00:00:00", session_end="23:59:59")
+        watcher = Watcher(
+            settings, [w], feed, on_event=events.append,
+            session=session, token_reader=lambda acc: valid_jwt,
+            clock=lambda: current_time[0], sleep=lambda d: asyncio.sleep(0),
+        )
+
+        with contextlib.redirect_stdout(io.StringIO()):
+            await watcher.cycle()
+            current_time[0] += 1.0
+            feed.b = self.book_collapsed
+            await watcher.cycle()
+
+        plans = [e for e in events if e.event == "order_plan"]
+        self.assertEqual(len(plans), 1)
+        # Chunks split by 40,000 max -> [40_000, 40_000, 20_000]
+        self.assertEqual(plans[0].payload["plan"]["chunks"], [40_000, 40_000, 20_000])
+
+    async def test_unknown_broker_max_blocks_trade_when_manual_zero(self):
+        # max_order=0 and broker limit None -> blocks trade
+        lim_no_max = Limits(1931.0, 2049.0, "A", max_sell_volume=None)
+        w = self._make_sell_watch(qty_value=100_000, max_order=0)
+        session = _FakeSession()
+        feed = _FakeFeed(self.book_queue, lim_no_max)
+        valid_jwt = make_test_jwt(self.now + 3600)
+
+        events = []
+        current_time = [self.now]
+        settings = GlobalSettings(dry_run=False, session_start="00:00:00", session_end="23:59:59")
+        watcher = Watcher(
+            settings, [w], feed, on_event=events.append,
+            session=session, token_reader=lambda acc: valid_jwt,
+            clock=lambda: current_time[0],
+        )
+
+        with contextlib.redirect_stdout(io.StringIO()):
+            await watcher.cycle()
+            current_time[0] += 1.0
+            feed.b = self.book_collapsed
+            await watcher.cycle()
+
+        blocked = [e for e in events if e.event == "trade_blocked"]
+        self.assertEqual(len(blocked), 1)
+        self.assertEqual(len([e for e in events if e.event == "order_plan"]), 0)
+
+    async def test_events_never_contain_the_token(self):
+        w = self._make_sell_watch()
+        secret_jwt = make_test_jwt(self.now + 3600)
+        session = _FakeSession(response_body={"isSuccessful": True, "id": "ord-1"})
+        feed = _FakeFeed(self.book_queue, self.lim)
+
+        events = []
+        current_time = [self.now]
+        settings = GlobalSettings(dry_run=False, session_start="00:00:00", session_end="23:59:59")
+        watcher = Watcher(
+            settings, [w], feed, on_event=events.append,
+            session=session, token_reader=lambda acc: secret_jwt,
+            clock=lambda: current_time[0], sleep=lambda d: asyncio.sleep(0),
+        )
+
+        with contextlib.redirect_stdout(io.StringIO()):
+            await watcher.cycle()
+            current_time[0] += 1.0
+            feed.b = self.book_collapsed
+            await watcher.cycle()
+
+        for ev in events:
+            ev_json = ev.to_json()
+            self.assertNotIn(secret_jwt, ev_json)
+
+    async def test_keep_warm_skipped_on_dry_run(self):
+        w = self._make_sell_watch()
+        session = _FakeSession()
+        feed = _FakeFeed(self.book_queue, self.lim)
+
+        current_time = [self.now]
+        settings = GlobalSettings(dry_run=True, session_start="00:00:00", session_end="23:59:59")
+        watcher = Watcher(
+            settings, [w], feed, on_event=lambda e: None,
+            session=session, clock=lambda: current_time[0],
+        )
+
+        await watcher.cycle()
+        self.assertEqual(len(session.heads), 0)

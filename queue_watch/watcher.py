@@ -7,10 +7,15 @@ import time
 from typing import Any, Callable
 
 from queue_watch.composite import CompositeFeed
-from queue_watch.config import GlobalSettings, WatchSettings
+from queue_watch.config import GlobalSettings, WatchSettings, resolved_quantity
 from queue_watch.engine import WatchEngine, WatchState
+from queue_watch.executor import ChunkResult, OrderBudget, OrderPlan, build_plan, execute_plan
+from queue_watch.feed import BrokerRestFeed
 from queue_watch.models import Book, Limits, Side, WatchKey, detect_queue
 from queue_watch.recorder import Recorder
+from queue_watch.sizing import effective_max_order
+from queue_watch.tokens import read_token, token_valid_for
+from order_core import build_headers, order_url
 
 
 @dataclass
@@ -35,14 +40,22 @@ class Watcher:
         feed: CompositeFeed,
         on_event: Callable[[Event], None],
         recorder: Recorder | None = None,
+        session: Any = None,
+        token_reader: Callable[[int], str] | None = None,
+        rest_feed: BrokerRestFeed | None = None,
         clock: Callable[[], float] = time.time,
+        sleep: Callable[[float], Any] = asyncio.sleep,
     ):
         self.settings = copy.deepcopy(settings)
         self.watches = [copy.deepcopy(w) for w in watches]
         self.feed = feed
         self.on_event = on_event
         self.recorder = recorder
+        self.session = session
+        self.token_reader = token_reader
+        self.rest_feed = rest_feed
         self.clock = clock
+        self.sleep = sleep
 
         self._engines: dict[str, WatchEngine] = {}
         self._armed: dict[str, bool] = {}
@@ -52,6 +65,7 @@ class Watcher:
         self._limits_cache: dict[WatchKey, Limits] = {}
         self._unhealthy_since: dict[str, float | None] = {}
         self._stale_emitted: dict[str, bool] = {}
+        self._last_keep_warm_ts: float = 0.0
 
         for w in self.watches:
             side = Side.BUY if w.queue_side.lower() == "buy" else Side.SELL
@@ -90,6 +104,19 @@ class Watcher:
 
         now = self.clock()
         distinct_keys = {WatchKey(w.isin, w.ins_code) for w in armed_watches}
+
+        # Keep-warm HEAD every 20s if live session is present and at least one armed watch has trade action
+        if (
+            not self.settings.dry_run
+            and self.session is not None
+            and any(w.action in ("sell", "buy") for w in armed_watches)
+        ):
+            if now - self._last_keep_warm_ts >= 20.0:
+                self._last_keep_warm_ts = now
+                try:
+                    await self.session.head(order_url())
+                except Exception:
+                    pass
 
         # 1. Fetch missing limits concurrently and cache valid responses
         missing_keys = [k for k in distinct_keys if k not in self._limits_cache]
@@ -189,6 +216,17 @@ class Watcher:
                         symbol=w.symbol,
                         payload={"reasons": ev.data.get("reasons", [])},
                     ))
+                    if w.action in ("sell", "buy"):
+                        if not ev.data.get("trade_allowed", True):
+                            self._emit(Event(
+                                ts=now,
+                                event="trade_blocked",
+                                watch_id=w.id,
+                                symbol=w.symbol,
+                                payload={"reason": ev.data.get("block_reason", "disallowed")},
+                            ))
+                        else:
+                            await self._execute_trade(w, lim, now)
                 elif ev.kind in ("queue_formed", "recovered", "state_unknown"):
                     self._emit(Event(
                         ts=now,
@@ -238,6 +276,159 @@ class Watcher:
                     metrics=getattr(engine, "_last_metrics", {}),
                     source=current_source,
                 )
+
+    async def _execute_trade(self, w: WatchSettings, lim: Limits | None, now: float) -> None:
+        if lim is None:
+            self._emit(Event(
+                ts=now,
+                event="trade_blocked",
+                watch_id=w.id,
+                symbol=w.symbol,
+                payload={"reason": "limits_unavailable"},
+            ))
+            return
+
+        try:
+            total_qty = resolved_quantity(w)
+        except Exception as e:
+            self._emit(Event(
+                ts=now,
+                event="trade_blocked",
+                watch_id=w.id,
+                symbol=w.symbol,
+                payload={"reason": f"invalid_quantity: {e}"},
+            ))
+            return
+
+        tok = self.token_reader(w.account) if self.token_reader else read_token(w.account)
+        if not token_valid_for(tok, seconds=60.0, now=now):
+            self._emit(Event(
+                ts=now,
+                event="token_warning",
+                watch_id=w.id,
+                symbol=w.symbol,
+                payload={"account": w.account, "reason": "expired_or_too_short"},
+            ))
+            return
+
+        broker_max = lim.max_sell_volume if w.action == "sell" else lim.max_buy_volume
+        try:
+            eff_max = effective_max_order(w.max_order, broker_max)
+        except ValueError as e:
+            self._emit(Event(
+                ts=now,
+                event="trade_blocked",
+                watch_id=w.id,
+                symbol=w.symbol,
+                payload={"reason": str(e)},
+            ))
+            return
+
+        try:
+            plan = build_plan(
+                action=w.action,
+                limits=lim,
+                isin=w.isin,
+                name=w.name or w.symbol,
+                total=total_qty,
+                max_order=eff_max,
+                account=w.account,
+            )
+        except Exception as e:
+            self._emit(Event(
+                ts=now,
+                event="trade_blocked",
+                watch_id=w.id,
+                symbol=w.symbol,
+                payload={"reason": str(e)},
+            ))
+            return
+
+        budget = OrderBudget(total_qty)
+        self._emit(Event(
+            ts=now,
+            event="order_plan",
+            watch_id=w.id,
+            symbol=w.symbol,
+            payload={"plan": asdict(plan), "dry_run": self.settings.dry_run},
+        ))
+
+        headers = build_headers(tok)
+        chunk_results = await execute_plan(
+            session=self.session,
+            plan=plan,
+            headers=headers,
+            budget=budget,
+            dry_run=self.settings.dry_run,
+            gap_s=self.settings.chunk_gap_s,
+            sleep=self.sleep,
+        )
+
+        for idx, res in enumerate(chunk_results):
+            self._emit(Event(
+                ts=self.clock(),
+                event="order_result",
+                watch_id=w.id,
+                symbol=w.symbol,
+                payload={
+                    "index": idx,
+                    "qty": res.qty,
+                    "classification": res.classification,
+                    "status": res.status,
+                    "order_id": res.order_id,
+                },
+            ))
+
+        if not self.settings.dry_run and self.rest_feed is not None:
+            try:
+                await self.sleep(1.0)
+                orders = await self.rest_feed.orders()
+                order_ids = list(dict.fromkeys(c.order_id for c in chunk_results if c.order_id))
+                if order_ids:
+                    for oid in order_ids:
+                        matching = next(
+                            (o for o in orders if str(o.get("id")) == str(oid) or str(o.get("orderId")) == str(oid)),
+                            None,
+                        )
+                        if matching:
+                            self._emit(Event(
+                                ts=self.clock(),
+                                event="order_status",
+                                watch_id=w.id,
+                                symbol=w.symbol,
+                                payload={
+                                    "order_id": oid,
+                                    "executed_qty": matching.get("executedQuantity", 0),
+                                    "order_state": matching.get("orderState"),
+                                    "order_state_str": matching.get("orderStateStr", ""),
+                                },
+                            ))
+                else:
+                    matching = next(
+                        (o for o in orders if o.get("symbolIsin") == w.isin and o.get("side") == plan.side and o.get("price") == plan.price),
+                        None,
+                    )
+                    if matching:
+                        self._emit(Event(
+                            ts=self.clock(),
+                            event="order_status",
+                            watch_id=w.id,
+                            symbol=w.symbol,
+                            payload={
+                                "order_id": str(matching.get("id", "")),
+                                "executed_qty": matching.get("executedQuantity", 0),
+                                "order_state": matching.get("orderState"),
+                                "order_state_str": matching.get("orderStateStr", ""),
+                            },
+                        ))
+            except Exception as e:
+                self._emit(Event(
+                    ts=self.clock(),
+                    event="order_status",
+                    watch_id=w.id,
+                    symbol=w.symbol,
+                    payload={"error": str(e)},
+                ))
 
     async def run(self, stop_event: asyncio.Event) -> None:
         while not stop_event.is_set():
