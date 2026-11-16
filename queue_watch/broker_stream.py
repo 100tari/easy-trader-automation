@@ -1,0 +1,199 @@
+"""Broker Lightstreamer push stream feed for real-time 5-level book and symbol limits."""
+import asyncio
+from dataclasses import dataclass
+import time
+from typing import Any, Callable
+
+from queue_watch.feed import FeedError
+from queue_watch.models import Book, Limits, WatchKey
+from queue_watch.parsers import parse_stream_book, parse_stream_limits
+
+BOOK_FIELDS = ["timestamp"] + [
+    f"{side}-{what}-{n}"
+    for n in range(1, 6)
+    for side in ("buy", "sell")
+    for what in ("price", "volume", "order-count")
+]
+
+SYMBOL_FIELDS = [
+    "min-daily-price",
+    "max-daily-price",
+    "state-code",
+    "min-dealable-price",
+    "min-valid-buy-volume",
+    "max-valid-buy-volume",
+    "min-valid-sell-volume",
+    "max-valid-sell-volume",
+    "last-trade-price",
+    "prev-closing-price",
+    "trade-date2",
+]
+
+
+@dataclass
+class StreamAuth:
+    server_url: str = "https://ls.easytrader.ir/"
+    adapter_set: str = "lsadapter-conf"
+    user: str = ""
+    password: str = ""
+    cookie: str | None = None
+
+
+class _SubListener:
+    def __init__(
+        self,
+        isin: str,
+        schema_fields: list[str],
+        cache: dict[str, str],
+        on_update: Callable[[str], None],
+    ):
+        self.isin = isin
+        self.schema_fields = schema_fields
+        self.cache = cache
+        self.on_update = on_update
+
+    def onItemUpdate(self, update: Any) -> None:
+        changed = False
+        for f in self.schema_fields:
+            has_changed = True
+            if hasattr(update, "isValueChanged"):
+                try:
+                    has_changed = update.isValueChanged(f)
+                except Exception:
+                    has_changed = True
+            if has_changed:
+                try:
+                    val = update.getValue(f)
+                except Exception:
+                    val = None
+                if val is not None:
+                    self.cache[f] = str(val)
+                    changed = True
+        if changed:
+            self.on_update(self.isin)
+
+
+class _ClientStatusListener:
+    def __init__(self, on_status_change: Callable[[str], None]):
+        self.on_status_change = on_status_change
+
+    def onStatusChange(self, status: str) -> None:
+        self.on_status_change(status)
+
+
+class BrokerStreamFeed:
+    """Lightstreamer client managing bestlimit and symbol subscriptions."""
+
+    def __init__(
+        self,
+        auth: StreamAuth,
+        isins: list[str],
+        client_factory: Any = None,
+        subscription_factory: Any = None,
+        clock: Callable[[], float] = time.time,
+        stale_after_s: float = 5.0,
+    ):
+        self.auth = auth
+        self.isins = list(isins)
+        self.clock = clock
+        self.stale_after_s = float(stale_after_s)
+
+        self._book_fields: dict[str, dict[str, str]] = {isin: {} for isin in self.isins}
+        self._symbol_fields: dict[str, dict[str, str]] = {isin: {} for isin in self.isins}
+        self._last_update_ts: dict[str, float] = {}
+        self._last_update_overall: float | None = None
+        self._status: str = "DISCONNECTED"
+
+        if client_factory:
+            self.client = client_factory(auth.server_url, auth.adapter_set)
+        else:
+            from lightstreamer.client import LightstreamerClient
+            self.client = LightstreamerClient(auth.server_url, auth.adapter_set)
+
+        if hasattr(self.client, "connectionDetails"):
+            if auth.user:
+                self.client.connectionDetails.setUser(auth.user)
+            if auth.password:
+                self.client.connectionDetails.setPassword(auth.password)
+
+        if auth.cookie and hasattr(self.client, "addCookies"):
+            try:
+                self.client.addCookies(auth.server_url, [auth.cookie])
+            except Exception:
+                pass
+
+        if subscription_factory:
+            sub_cls = subscription_factory
+        else:
+            from lightstreamer.client import Subscription
+            sub_cls = Subscription
+
+        self.client.addListener(_ClientStatusListener(self._on_status_change))
+
+        # Create two subscriptions per ISIN
+        for isin in self.isins:
+            book_sub = sub_cls("MERGE", [f"bestlimit:{isin}"], BOOK_FIELDS)
+            book_sub.setDataAdapter("BESTLIMIT_ADAPTER")
+            book_sub.setRequestedSnapshot("yes")
+            book_sub.addListener(
+                _SubListener(isin, BOOK_FIELDS, self._book_fields[isin], self._record_update)
+            )
+            self.client.subscribe(book_sub)
+
+            sym_sub = sub_cls("MERGE", [f"symbol:{isin}"], SYMBOL_FIELDS)
+            sym_sub.setDataAdapter("RLC_ADAPTER")
+            sym_sub.setRequestedSnapshot("yes")
+            sym_sub.addListener(
+                _SubListener(isin, SYMBOL_FIELDS, self._symbol_fields[isin], self._record_update)
+            )
+            self.client.subscribe(sym_sub)
+
+    def _record_update(self, isin: str) -> None:
+        now = self.clock()
+        self._last_update_ts[isin] = now
+        self._last_update_overall = now
+
+    def _on_status_change(self, status: str) -> None:
+        self._status = status
+
+    async def start(self) -> None:
+        self.client.connect()
+        deadline = time.time() + 5.0
+        while time.time() < deadline:
+            st = self.client.getStatus() if hasattr(self.client, "getStatus") else self._status
+            if st in ("CONNECTED:WS-STREAMING", "CONNECTED:HTTP-STREAMING"):
+                return
+            await asyncio.sleep(0.05)
+
+    async def stop(self) -> None:
+        self.client.disconnect()
+
+    def book(self, key: WatchKey) -> Book:
+        fields = self._book_fields.get(key.isin)
+        if not fields:
+            raise FeedError("no book yet")
+        last_ts = self._last_update_ts.get(key.isin)
+        if last_ts is None or (self.clock() - last_ts > self.stale_after_s):
+            raise FeedError("stream stale")
+        try:
+            return parse_stream_book(fields, self.clock())
+        except ValueError as e:
+            raise FeedError(f"incomplete: {e}")
+
+    def limits(self, key: WatchKey) -> Limits:
+        fields = self._symbol_fields.get(key.isin)
+        if not fields:
+            raise FeedError("no limits yet")
+        lim = parse_stream_limits(fields)
+        if lim is None:
+            raise FeedError("incomplete limits")
+        return lim
+
+    def healthy(self) -> bool:
+        st = self.client.getStatus() if hasattr(self.client, "getStatus") else self._status
+        connected = st in ("CONNECTED:WS-STREAMING", "CONNECTED:HTTP-STREAMING")
+        fresh = (
+            self._last_update_overall is not None
+            and (self.clock() - self._last_update_overall <= self.stale_after_s)
+        )
+        return connected and fresh
