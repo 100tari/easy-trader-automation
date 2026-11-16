@@ -168,3 +168,27 @@ QLabel[role="section-header"] {
     padding-bottom: 4px;
 }
 
+/* Queue Watch Panel */
+QLabel[role="qw-banner-crash"] {
+    background-color: #fdeeed;
+    color: #b3382c;
+    border: 1px solid #f0c4c0;
+    border-radius: 4px;
+    padding: 8px;
+    font-weight: bold;
+}
+
+QLabel[role="qw-status-idle"] {
+    color: #666666;
+}
+
+QLabel[role="qw-status-running"] {
+    color: #2b7a4b;
+    font-weight: bold;
+}
+
+QLabel[role="qw-status-error"] {
+    color: #b3382c;
+    font-weight: bold;
+}
+
