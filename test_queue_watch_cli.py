@@ -1,0 +1,138 @@
+import asyncio
+import json
+import subprocess
+import sys
+import tempfile
+import unittest
+from pathlib import Path
+
+from queue_watch.config import GlobalSettings, WatchSettings, globals_to_dict, watch_to_dict
+from queue_watch.feed import ReplayFeed
+from queue_watch.models import Book, Level, Limits, WatchKey
+from queue_watch.signals import SignalConfig
+from queue_watch.watcher import Event, Watcher, main, run_replay
+
+
+class TestCliImportAndHelp(unittest.TestCase):
+    def test_help_exits_zero_without_qt(self):
+        # 1. --help exits 0
+        cmd = [sys.executable, "-m", "queue_watch.watcher", "--help"]
+        res = subprocess.run(cmd, capture_output=True, text=True)
+        self.assertEqual(res.returncode, 0)
+        self.assertIn("--state", res.stdout)
+        self.assertIn("--synthetic", res.stdout)
+
+        # 2. Importing queue_watch.watcher does not import PyQt6 or playwright
+        check_code = (
+            "import sys\n"
+            "import queue_watch.watcher\n"
+            "assert 'PyQt6' not in sys.modules, 'PyQt6 should not be imported'\n"
+            "assert 'playwright' not in sys.modules, 'playwright should not be imported'\n"
+        )
+        res2 = subprocess.run([sys.executable, "-c", check_code], capture_output=True, text=True)
+        self.assertEqual(res2.returncode, 0, f"Import check failed: {res2.stderr}")
+
+
+class TestCliSyntheticMode(unittest.TestCase):
+    def test_synthetic_mode_end_to_end(self):
+        with tempfile.TemporaryDirectory() as td:
+            state_file = Path(td) / "queue-watch-state.json"
+            events_file = Path(td) / "events.jsonl"
+
+            # One alarm watch, one sell watch; both unarmed, dry_run = False
+            w_alarm = WatchSettings(
+                id="w_alarm", symbol="فولاد", isin="IRO1FOLD0001", ins_code="123",
+                name="فولاد مبارکه", queue_side="buy", action="alarm",
+                signals=SignalConfig(drop_from_peak_pct=50.0, confirm_polls=1),
+                armed=False,
+            )
+            w_sell = WatchSettings(
+                id="w_sell", symbol="خزامیا", isin="IRO1ZMYD0001", ins_code="456",
+                name="زامیاد", queue_side="sell", action="sell",
+                signals=SignalConfig(drop_from_peak_pct=50.0, confirm_polls=1),
+                qty_mode="shares", qty_value=200_000, holding=300_000, max_order=0,
+                account=1, armed=False,
+            )
+            g = GlobalSettings(dry_run=False, session_start="09:00:00", session_end="12:30:00")
+            initial_state = {
+                "globals": globals_to_dict(g),
+                "watches": [watch_to_dict(w_alarm), watch_to_dict(w_sell)],
+            }
+            initial_bytes = json.dumps(initial_state, ensure_ascii=False, indent=2).encode("utf-8")
+            state_file.write_bytes(initial_bytes)
+
+            argv = [
+                "--state", str(state_file),
+                "--events", str(events_file),
+                "--synthetic",
+            ]
+            ret = main(argv)
+            self.assertEqual(ret, 0)
+
+            # State file must remain byte-identical on disk
+            after_bytes = state_file.read_bytes()
+            self.assertEqual(initial_bytes, after_bytes)
+
+            # Events file must contain fired for both watches, order_plan with dry_run True, order_result
+            lines = [json.loads(line) for line in events_file.read_text(encoding="utf-8").strip().splitlines() if line.strip()]
+            event_types = [ev["event"] for ev in lines]
+
+            fired_watches = [ev["watch_id"] for ev in lines if ev["event"] == "fired"]
+            self.assertIn("w_alarm", fired_watches)
+            self.assertIn("w_sell", fired_watches)
+
+            plans = [ev for ev in lines if ev["event"] == "order_plan"]
+            self.assertEqual(len(plans), 1)
+            self.assertTrue(plans[0]["payload"]["dry_run"])
+            self.assertEqual(plans[0]["payload"]["plan"]["chunks"], [100_000, 100_000])
+
+            results = [ev for ev in lines if ev["event"] == "order_result"]
+            self.assertEqual(len(results), 2)
+            for r in results:
+                self.assertEqual(r["payload"]["classification"], "dry_run")
+
+
+class TestRunReplay(unittest.IsolatedAsyncioTestCase):
+    async def test_run_replay_stops_when_exhausted(self):
+        b1 = Book(10.0, (Level(100.0, 10, 1),), ())
+        b2 = Book(11.0, (Level(100.0, 5, 1),), ())
+        lim = Limits(90.0, 110.0, "A")
+        key = WatchKey("ISIN1", "123")
+
+        feed = ReplayFeed({"ISIN1": [b1, b2]}, {"ISIN1": lim})
+        w = WatchSettings(
+            id="w1", symbol="S", isin="ISIN1", ins_code="123",
+            signals=SignalConfig(drop_from_peak_pct=50.0), armed=True,
+        )
+        watcher = Watcher(GlobalSettings(session_start="00:00:00", session_end="23:59:59"),
+                          [w], feed, on_event=lambda e: None, clock=lambda: feed.now)
+
+        ret = await run_replay(watcher, feed, [key], speed=0.0)
+        self.assertEqual(ret, 0)
+        self.assertTrue(feed.exhausted(key))
+
+    async def test_replay_speed_sleeps_scaled_gaps(self):
+        # b1 at t=10, b2 at t=12 -> gap is 2.0s
+        # With speed = 2.0 -> sleep = 2.0 / 2.0 = 1.0s
+        b1 = Book(10.0, (Level(100.0, 10, 1),), ())
+        b2 = Book(12.0, (Level(100.0, 5, 1),), ())
+        lim = Limits(90.0, 110.0, "A")
+        key = WatchKey("ISIN1", "123")
+
+        feed = ReplayFeed({"ISIN1": [b1, b2]}, {"ISIN1": lim})
+        w = WatchSettings(
+            id="w1", symbol="S", isin="ISIN1", ins_code="123",
+            signals=SignalConfig(drop_from_peak_pct=50.0), armed=True,
+        )
+        watcher = Watcher(GlobalSettings(session_start="00:00:00", session_end="23:59:59"),
+                          [w], feed, on_event=lambda e: None, clock=lambda: feed.now)
+
+        sleep_calls = []
+
+        async def fake_sleep(d):
+            sleep_calls.append(d)
+
+        ret = await run_replay(watcher, feed, [key], speed=2.0, sleep=fake_sleep)
+        self.assertEqual(ret, 0)
+        self.assertEqual(len(sleep_calls), 1)
+        self.assertAlmostEqual(sleep_calls[0], 1.0, places=5)
