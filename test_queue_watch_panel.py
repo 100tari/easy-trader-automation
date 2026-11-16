@@ -17,12 +17,14 @@ _app = QApplication.instance() or QApplication([])
 
 class TestQueueWatchPanel(unittest.TestCase):
     def test_panel_initial_state_defaults(self):
-        panel = QueueWatchPanel(state_path="/tmp/non_existent_state.json")
-        self.assertTrue(panel.dry_run_cb.isChecked())
-        self.assertEqual(panel.session_start_edit.time(), QTime(9, 0, 0))
-        self.assertEqual(panel.session_end_edit.time(), QTime(12, 30, 0))
-        self.assertEqual(len(panel.watches), 0)
-        self.assertFalse(panel.toggle_btn.isEnabled())
+        with tempfile.TemporaryDirectory() as td:
+            non_existent = Path(td) / "missing_state.json"
+            panel = QueueWatchPanel(state_path=str(non_existent))
+            self.assertTrue(panel.dry_run_cb.isChecked())
+            self.assertEqual(panel.session_start_edit.time(), QTime(9, 0, 0))
+            self.assertEqual(panel.session_end_edit.time(), QTime(12, 30, 0))
+            self.assertEqual(len(panel.watches), 0)
+            self.assertFalse(panel.toggle_btn.isEnabled())
 
     def test_panel_save_and_reload_state(self):
         with tempfile.TemporaryDirectory() as td:
@@ -51,30 +53,130 @@ class TestQueueWatchPanel(unittest.TestCase):
             self.assertEqual(panel.session_start_edit.time(), QTime(9, 15, 0))
 
     def test_panel_start_button_disabled_when_invalid(self):
-        panel = QueueWatchPanel(state_path="/tmp/non_existent_state.json")
-        # 0 watches -> disabled
-        panel._update_start_button_state()
-        self.assertFalse(panel.toggle_btn.isEnabled())
+        with tempfile.TemporaryDirectory() as td:
+            non_existent = Path(td) / "missing_state.json"
+            panel = QueueWatchPanel(state_path=str(non_existent))
+            # 0 watches -> disabled
+            panel._update_start_button_state()
+            self.assertFalse(panel.toggle_btn.isEnabled())
 
-        # Valid watch added -> enabled
-        w = WatchSettings("w1", "خزامیا", "IRO1ZMYD0001", "123", "زامیاد", queue_side="sell", action="alarm")
-        panel.watches.append(w)
-        panel._update_start_button_state()
-        self.assertTrue(panel.toggle_btn.isEnabled())
+            # Valid watch added -> enabled
+            w = WatchSettings("w1", "خزامیا", "IRO1ZMYD0001", "123", "زامیاد", queue_side="sell", action="alarm")
+            panel.watches.append(w)
+            panel._update_start_button_state()
+            self.assertTrue(panel.toggle_btn.isEnabled())
 
     def test_panel_unexpected_crash_shows_banner(self):
-        panel = QueueWatchPanel(state_path="/tmp/non_existent_state.json")
-        panel.show()
-        w_trade = WatchSettings("w1", "خزامیا", "IRO1ZMYD0001", "123", "زامیاد",
-                                 queue_side="sell", action="sell", qty_mode="shares",
-                                 qty_value=1000, holding=1000, max_order=100, armed=True)
-        panel.watches.append(w_trade)
+        with tempfile.TemporaryDirectory() as td:
+            non_existent = Path(td) / "missing_state.json"
+            panel = QueueWatchPanel(state_path=str(non_existent))
+            panel.show()
+            w_trade = WatchSettings("w1", "خزامیا", "IRO1ZMYD0001", "123", "زامیاد",
+                                     queue_side="sell", action="sell", qty_mode="shares",
+                                     qty_value=1000, holding=1000, max_order=100, armed=True)
+            panel.watches.append(w_trade)
 
-        # Simulate runner finished with non-zero exit code while trade watch armed
-        warnings = []
-        panel.warning_emitted.connect(warnings.append)
+            # Simulate runner finished with non-zero exit code while trade watch armed
+            warnings = []
+            panel.warning_emitted.connect(warnings.append)
 
-        panel._on_process_finished(exit_code=1)
-        self.assertTrue(panel.banner_label.isVisible())
-        self.assertIn("unexpectedly", panel.banner_label.text().lower())
-        self.assertEqual(len(warnings), 1)
+            panel._on_process_finished(exit_code=1)
+            self.assertTrue(panel.banner_label.isVisible())
+            self.assertIn("unexpectedly", panel.banner_label.text().lower())
+            self.assertEqual(len(warnings), 1)
+
+    def test_table_renders_loaded_watches(self):
+        with tempfile.TemporaryDirectory() as td:
+            non_existent = Path(td) / "missing_state.json"
+            panel = QueueWatchPanel(state_path=str(non_existent))
+            w1 = WatchSettings("w1", "خزامیا", "IRO1ZMYD0001", "123", "زامیاد",
+                               queue_side="sell", action="alarm", armed=False)
+            w2 = WatchSettings("w2", "فولاد", "IRO1FOLD0001", "456", "فولاد مبارکه",
+                               queue_side="buy", action="buy", qty_mode="shares",
+                               qty_value=10_000, holding=0, max_order=10_000, armed=True)
+            panel.watches = [w1, w2]
+            panel.render_table()
+
+            self.assertEqual(panel.table.rowCount(), 2)
+            self.assertEqual(panel.table.item(0, 0).text(), "w1")
+            self.assertEqual(panel.table.item(0, 1).text(), "خزامیا")
+            self.assertEqual(panel.table.item(1, 1).text(), "فولاد")
+
+    def test_arm_toggle_opens_confirm_for_trade_action_and_sets_armed(self):
+        from unittest import mock
+        with tempfile.TemporaryDirectory() as td:
+            non_existent = Path(td) / "missing_state.json"
+            panel = QueueWatchPanel(state_path=str(non_existent))
+            w = WatchSettings("w1", "خزامیا", "IRO1ZMYD0001", "123", "زامیاد",
+                              queue_side="sell", action="sell", qty_mode="shares",
+                              qty_value=50_000, holding=50_000, max_order=50_000, armed=False)
+            panel.watches = [w]
+            panel.render_table()
+
+            # Mock confirm dialog returning True (Accepted)
+            with mock.patch.object(panel, "_confirm_arm_trade", return_value=True) as mock_confirm:
+                cb = panel.get_arm_checkbox(0)
+                self.assertIsNotNone(cb)
+                cb.setChecked(True)
+                self.assertEqual(mock_confirm.call_count, 1)
+                self.assertTrue(w.armed)
+                self.assertGreater(w.arm_id, 0)
+
+    def test_arm_toggle_alarm_action_needs_no_dialog(self):
+        from unittest import mock
+        with tempfile.TemporaryDirectory() as td:
+            non_existent = Path(td) / "missing_state.json"
+            panel = QueueWatchPanel(state_path=str(non_existent))
+            w = WatchSettings("w1", "خزامیا", "IRO1ZMYD0001", "123", "زامیاد",
+                              queue_side="sell", action="alarm", armed=False)
+            panel.watches = [w]
+            panel.render_table()
+
+            with mock.patch.object(panel, "_confirm_arm_trade") as mock_confirm:
+                cb = panel.get_arm_checkbox(0)
+                cb.setChecked(True)
+                mock_confirm.assert_not_called()
+                self.assertTrue(w.armed)
+
+    def test_status_event_updates_row_cells(self):
+        with tempfile.TemporaryDirectory() as td:
+            non_existent = Path(td) / "missing_state.json"
+            panel = QueueWatchPanel(state_path=str(non_existent))
+            w = WatchSettings("w1", "خزامیا", "IRO1ZMYD0001", "123", "زامیاد", armed=True)
+            panel.watches = [w]
+            panel.render_table()
+
+            # Send status event for w1
+            ev = {
+                "event": "status",
+                "watch_id": "w1",
+                "payload": {
+                    "state": "armed_on_queue",
+                    "queue_volume": 1_234_567,
+                    "source": "stream",
+                },
+            }
+            panel._on_event(ev)
+
+            # Columns: Status (col 7), Queue Vol (col 8), Source (col 9)
+            self.assertEqual(panel.table.item(0, 7).text(), "armed_on_queue")
+            self.assertIn("1,234,567", panel.table.item(0, 8).text())
+            self.assertEqual(panel.table.item(0, 9).text(), "stream")
+
+    def test_combined_quantity_warning_displayed(self):
+        with tempfile.TemporaryDirectory() as td:
+            non_existent = Path(td) / "missing_state.json"
+            panel = QueueWatchPanel(state_path=str(non_existent))
+            panel.show()
+            w1 = WatchSettings("w1", "خزامیا", "IRO1ZMYD0001", "123", "زامیاد",
+                               queue_side="sell", action="sell", qty_mode="shares",
+                               qty_value=40_000, holding=50_000, max_order=50_000, account=1)
+            w2 = WatchSettings("w2", "خزامیا", "IRO1ZMYD0001", "123", "زامیاد",
+                               queue_side="sell", action="sell", qty_mode="shares",
+                               qty_value=30_000, holding=50_000, max_order=50_000, account=1)
+            panel.watches = [w1, w2]
+            panel.render_table()
+
+            self.assertTrue(panel.warning_banner.isVisible())
+            self.assertIn("exceeds", panel.warning_banner.text().lower())
+
