@@ -145,8 +145,9 @@ class TestQueueWatchPanel(unittest.TestCase):
             panel.watches = [w]
             panel.render_table()
 
-            # Mock confirm dialog returning True (Accepted)
-            with mock.patch.object(panel, "_confirm_arm_trade", return_value=True) as mock_confirm:
+            # Mock valid token + confirm dialog returning True (Accepted)
+            with mock.patch("gui.panels.queue_watch_panel.token_valid_for", return_value=True), \
+                 mock.patch.object(panel, "_confirm_arm_trade", return_value=True) as mock_confirm:
                 cb = panel.get_arm_checkbox(0)
                 self.assertIsNotNone(cb)
                 cb.setChecked(True)
