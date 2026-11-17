@@ -99,7 +99,7 @@ class TestCompositeFeed(unittest.IsolatedAsyncioTestCase):
 
     async def test_book_falls_back_to_tsetmc_when_both_unhealthy(self):
         stream = _FakeFeed(is_healthy=False)
-        rest = _FakeAsyncFeed(is_healthy=False)
+        rest = _FakeAsyncFeed(book_res=FeedError("rest down"), is_healthy=False)
         tsetmc = _FakeAsyncFeed(book_res=self.b_tsetmc, is_healthy=True)
 
         comp = CompositeFeed(stream, rest, tsetmc)
@@ -109,7 +109,7 @@ class TestCompositeFeed(unittest.IsolatedAsyncioTestCase):
 
     async def test_all_fail_raises_last_error(self):
         stream = _FakeFeed(is_healthy=False)
-        rest = _FakeAsyncFeed(is_healthy=False)
+        rest = _FakeAsyncFeed(book_res=FeedError("rest down"), is_healthy=False)
         tsetmc = _FakeAsyncFeed(book_res=FeedError("tsetmc down"), is_healthy=False)
 
         comp = CompositeFeed(stream, rest, tsetmc)

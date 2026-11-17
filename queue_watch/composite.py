@@ -36,7 +36,11 @@ class CompositeFeed:
 
     @property
     def rest_active(self) -> bool:
-        if self.rest is None or not self.rest.healthy():
+        # REST is gated by cooldown/backoff, not by the healthy flag: the flag
+        # starts False and would otherwise never let REST bootstrap. After a
+        # failure, _rest_cooldown_until holds the feed off; once the cooldown
+        # expires it is retried with growing backoff.
+        if self.rest is None:
             return False
         return self.clock() >= self._rest_cooldown_until
 
@@ -93,14 +97,22 @@ class CompositeFeed:
         exchange_lim: Limits | None = None
         last_err: Exception | None = None
 
-        # Primary: TSETMC exchange limits
+        # 1. TSETMC exchange limits (authoritative price bands / state)
         try:
             exchange_lim = await self._call(self.tsetmc.limits, key)
         except Exception as e:
             last_err = e
 
-        # Fallback for exchange limits: broker REST
-        if exchange_lim is None and self.rest is not None and self.rest.healthy():
+        # 2. Broker stream limits — consulted before REST per the binding plan
+        # when exchange limits are unavailable, provided the stream is live.
+        if exchange_lim is None and self.stream is not None and self.stream_active:
+            try:
+                exchange_lim = await self._call(self.stream.limits, key)
+            except Exception as e:
+                last_err = e
+
+        # 3. Broker REST limits
+        if exchange_lim is None and self.rest_active:
             try:
                 exchange_lim = await self._call(self.rest.limits, key)
             except Exception as e:
@@ -111,15 +123,15 @@ class CompositeFeed:
                 raise last_err
             raise FeedError(f"failed to obtain limits: {last_err}")
 
-        # Secondary: merge broker limits and volumes if available
+        # Secondary: merge broker order/volume maxima over exchange bands.
         broker_lim: Limits | None = None
-        if self.stream is not None:
+        if self.stream is not None and self.stream_active:
             try:
                 broker_lim = await self._call(self.stream.limits, key)
             except Exception:
                 broker_lim = None
 
-        if broker_lim is None and self.rest is not None and self.rest.healthy():
+        if broker_lim is None and self.rest_active:
             try:
                 broker_lim = await self._call(self.rest.limits, key)
             except Exception:
