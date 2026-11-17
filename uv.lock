@@ -318,6 +318,7 @@ dependencies = [
     { name = "aiohttp" },
     { name = "beautifulsoup4" },
     { name = "jdatetime" },
+    { name = "lightstreamer-client-lib" },
     { name = "lxml" },
     { name = "pandas" },
     { name = "playwright" },
@@ -337,6 +338,7 @@ requires-dist = [
     { name = "aiohttp", specifier = "==3.14.3" },
     { name = "beautifulsoup4", specifier = "==4.15.0" },
     { name = "jdatetime", specifier = "==6.0.2" },
+    { name = "lightstreamer-client-lib", specifier = "==2.2.3" },
     { name = "lxml", specifier = "==6.1.1" },
     { name = "pandas", specifier = "==3.0.5" },
     { name = "playwright", specifier = "==1.62.0" },
@@ -507,6 +509,40 @@ dependencies = [
 sdist = { url = "https://files.pythonhosted.org/packages/68/6b/bece93eac24d2f8a5f7e6665a13a5ade92a67aa976e22c602f97fb40f751/jdatetime-6.0.2.tar.gz", hash = "sha256:cdf061ccde278b62728c9f68876ddee53f978891725b4cb843a851422ad3fcdf", size = 22660, upload-time = "2026-08-06T11:47:05.965Z" }
 wheels = [
     { url = "https://files.pythonhosted.org/packages/35/72/1ba67c09361815acdf1eb752bc83fe043f4ed0093888b8ca00ade5a23e7c/jdatetime-6.0.2-py3-none-any.whl", hash = "sha256:f9b3148456f071c45ff42b444a0ac0c9bf4f200cb3dc1a5efd220933263d4b74", size = 12799, upload-time = "2026-08-06T11:47:04.866Z" },
+]
+
+[[package]]
+name = "jsonpatch"
+version = "1.47"
+source = { registry = "https://pypi.org/simple" }
+dependencies = [
+    { name = "jsonpointer" },
+]
+sdist = { url = "https://files.pythonhosted.org/packages/8f/13/43ae689f9340dc7339dc7f5a3b1772edcd48fb1eb62fd5d801a2aa09d382/jsonpatch-1.47.tar.gz", hash = "sha256:5ed650b7517789e0f43428aa7b09442c0b90de0a0fd17a53fd0ebf55205c601e", size = 80423, upload-time = "2026-11-11T10:13:30.696Z" }
+wheels = [
+    { url = "https://files.pythonhosted.org/packages/5d/e9/a09b859f5fbd7a192ed40f9098fb746607ab46eaacc1eecaea713e4df0de/jsonpatch-1.47-py3-none-any.whl", hash = "sha256:c9ba6de59c481bf2be05041514ecb0d97f994aa645c4e00831805dbe2281811a", size = 25270, upload-time = "2026-11-11T10:13:29.316Z" },
+]
+
+[[package]]
+name = "jsonpointer"
+version = "3.12"
+source = { registry = "https://pypi.org/simple" }
+sdist = { url = "https://files.pythonhosted.org/packages/46/cb/2c3112a061a718d93866c2555dad1e9d53865e4703d0f3be550d252b277b/jsonpointer-3.12.tar.gz", hash = "sha256:7a3dcc11b64053eaa9c549e85e413f8d40a075215f793a331bed9182a14251ae", size = 23217, upload-time = "2026-11-11T09:34:22.894Z" }
+wheels = [
+    { url = "https://files.pythonhosted.org/packages/72/07/3c953fceee478798f6bdf7b39e0da0793f437e8b5f9e9e1360fba32fb25c/jsonpointer-3.12-py3-none-any.whl", hash = "sha256:89f391335ee2719ae72149e1bf30a4d4c7c5d92f15a3f53faa8d20cc7c6c7f19", size = 10562, upload-time = "2026-11-11T09:34:21.711Z" },
+]
+
+[[package]]
+name = "lightstreamer-client-lib"
+version = "2.2.3"
+source = { registry = "https://pypi.org/simple" }
+dependencies = [
+    { name = "aiohttp" },
+    { name = "jsonpatch" },
+]
+sdist = { url = "https://files.pythonhosted.org/packages/cd/6c/4f439d60b894ef17ad8c7608408609c0ff1fa6fe83a00835c12e23845ff5/lightstreamer_client_lib-2.2.3.tar.gz", hash = "sha256:2c0cf48d79457aa133b0c35b02589ba260efa835b46c06bb20afcee0f4a05fb8", size = 119401, upload-time = "2026-08-20T09:53:19.615Z" }
+wheels = [
+    { url = "https://files.pythonhosted.org/packages/e2/6e/5ddc3b66a3fb8437c1a7a2b09a0b8b8eb6ab81ba04f7fa918784a78e715e/lightstreamer_client_lib-2.2.3-py3-none-any.whl", hash = "sha256:fdf8e36838f650796fd47427193c9b8dc19f91a005947d70d8978cfc19ca4726", size = 121232, upload-time = "2026-08-20T09:53:18.29Z" },
 ]
 
 [[package]]

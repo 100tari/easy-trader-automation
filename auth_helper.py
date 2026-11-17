@@ -4,6 +4,18 @@ import json
 import base64
 import asyncio
 
+
+def _write_env_file(path: str, content: str) -> None:
+    """Write .env content with owner-only permissions (0600).
+
+    Bearer tokens and session cookies are secrets; the file must not be
+    world- or group-readable (POSIX open would otherwise yield 0644 under a
+    0022 umask).
+    """
+    fd = os.open(path, os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600)
+    with os.fdopen(fd, "w", encoding="utf-8") as f:
+        f.write(content)
+
 def load_env():
     """Loads environment variables from .env file into os.environ if they are not already set."""
     if os.path.exists(".env"):
@@ -78,33 +90,72 @@ def save_token_to_env(token, account_idx=1):
             env_lines.append("# EasyTrader Environment Configuration\n")
         env_lines.append(f"{key_name}={token}\n")
         
-    with open(".env", "w") as f:
-        f.writelines(env_lines)
-    
+    _persist_env_lines(env_lines)
+
     # Update current process environment as well
     os.environ[key_name] = token
 
-async def get_token_via_browser(account_idx=1):
+
+def _persist_env_lines(env_lines: list[str]) -> None:
+    _write_env_file(".env", "".join(env_lines))
+
+
+def _cookie_matches_host(domain: str, host: str) -> bool:
+    """True if a cookie scoped to `domain` would be sent to `host`.
+
+    A host-only cookie (e.g. d.easytrader.ir) is NOT sent to a different
+    subdomain (e.g. ls.easytrader.ir). A domain-scoped cookie (e.g.
+    .easytrader.ir) IS sent to all subdomains. This prevents replaying
+    portal-only cookies to the Lightstreamer origin (FEED-7).
+    """
+    domain = (domain or "").strip(".")
+    host = (host or "").strip(".")
+    if not domain or not host:
+        return False
+    if domain == host:
+        return True
+    return host.endswith("." + domain)
+
+
+
+
+def save_cookie_to_env(cookie_str, account_idx=1):
+    """Saves or updates the EASYTRADER_LS_COOKIE_<account_idx> key in the .env file."""
+    env_lines = []
+    has_cookie = False
+    key_name = f"EASYTRADER_LS_COOKIE_{account_idx}"
+    val = f'"{cookie_str}"'
+    if os.path.exists(".env"):
+        with open(".env", "r") as f:
+            for line in f:
+                if line.strip().startswith(f"{key_name}="):
+                    env_lines.append(f"{key_name}={val}\n")
+                    has_cookie = True
+                else:
+                    env_lines.append(line)
+    if not has_cookie:
+        env_lines.append(f"{key_name}={val}\n")
+    _persist_env_lines(env_lines)
+    os.environ[key_name] = cookie_str
+
+async def get_token_via_browser(account_idx=1, min_valid_seconds=300):
     """Launches Playwright headed browser to intercept the token from EasyTrader."""
     from playwright.async_api import async_playwright
 
     token = None
-    
+
     async with async_playwright() as p:
         user_data_dir = os.path.join(os.getcwd(), f".playwright_session_{account_idx}")
         print(f"[{account_idx}] Launching browser with session dir: {user_data_dir}")
-        
+
         # Use persistent context to preserve cookies/login session
         context = await p.chromium.launch_persistent_context(
             user_data_dir=user_data_dir,
             headless=False,
             viewport={"width": 1200, "height": 800}
         )
-        
-        page = context.pages[0] if context.pages else await context.new_page()
 
-        print(f"[{account_idx}] Opening EasyTrader portal (https://d.easytrader.ir/)...")
-        await page.goto("https://d.easytrader.ir/")
+        page = context.pages[0] if context.pages else await context.new_page()
 
         async def handle_request(request):
             nonlocal token
@@ -114,13 +165,18 @@ async def get_token_via_browser(account_idx=1):
                     headers = await request.all_headers()
                     auth = headers.get("authorization")
                     if auth and auth.lower().startswith("bearer "):
-                        if is_token_valid(auth):
+                        if is_token_valid(auth, buffer_seconds=min_valid_seconds):
                             token = auth
             except Exception:
                 # Avoid crashing when browser closes or page navigation tears down channel
                 pass
 
+        # Register the listener BEFORE navigating so token-bearing requests
+        # issued while the page loads are not missed (FEED-6).
         page.on("request", lambda req: asyncio.create_task(handle_request(req)))
+
+        print(f"[{account_idx}] Opening EasyTrader portal (https://d.easytrader.ir/)...")
+        await page.goto("https://d.easytrader.ir/")
 
         print("==================================================================")
         print(f"Please log in to EasyTrader for Account #{account_idx} in the browser window.")
@@ -138,11 +194,30 @@ async def get_token_via_browser(account_idx=1):
                 break
             await asyncio.sleep(0.5)
 
+        cookies = []
+        try:
+            cookies = await context.cookies()
+        except Exception:
+            pass
+
         await context.close()
         
         if token:
             print(f"[{account_idx}] Successfully intercepted a valid OIDC Bearer token!")
             save_token_to_env(token, account_idx)
+            if cookies:
+                # Only persist cookies that the Lightstreamer host would
+                # actually receive. Host-only cookies for d.easytrader.ir or
+                # other subdomains must not be replayed to ls.easytrader.ir.
+                ls_host = "ls.easytrader.ir"
+                et_cookies = [
+                    c for c in cookies
+                    if _cookie_matches_host(c.get("domain", ""), ls_host)
+                ]
+                if et_cookies:
+                    cookie_str = "; ".join(f"{c['name']}={c['value']}" for c in et_cookies)
+                    save_cookie_to_env(cookie_str, account_idx)
+                    print(f"[{account_idx}] Captured session cookies for Lightstreamer.")
             return token
         else:
             print(f"[{account_idx}] Error: Could not retrieve a valid token within the timeout.")
@@ -171,7 +246,7 @@ async def get_valid_token(account_idx=1, min_valid_seconds=300):
         return token
 
     print(f"[{account_idx}] Token is missing, or expires within {min_valid_seconds:.0f}s. Initializing browser login...")
-    return await get_token_via_browser(account_idx)
+    return await get_token_via_browser(account_idx, min_valid_seconds)
 
 if __name__ == "__main__":
     # Test script standalone

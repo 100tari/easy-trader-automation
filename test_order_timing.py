@@ -60,6 +60,14 @@ class TestResolveRunEpochs(unittest.TestCase):
         self.assertEqual(datetime.fromtimestamp(ramp).day, 5)
         self.assertLess(ramp, now.timestamp())  # ramp in the past -> start immediately
 
+    def test_lead_sends_derives_ramp_from_target(self):
+        now = datetime(2026, 8, 5, 8, 0, 0)
+        # 60 sends at 30/s = 2.0 seconds lead
+        ramp, target = m.resolve_run_epochs(
+            "08:44:00.000", "08:45:00.000", now=now, lead_sends=60, base_rate=30.0
+        )
+        self.assertAlmostEqual(target - ramp, 2.0, places=3)
+
 
 class TestTokenHorizon(unittest.TestCase):
     def setUp(self):
@@ -98,6 +106,19 @@ class TestAccountsToSend(unittest.TestCase):
 
     def test_inactive_account_never_sent(self):
         self.assertEqual(m.accounts_to_send({1}, [0, 0], [0, 0], 8), [1])
+
+
+class TestComputeSendIntervalJitter(unittest.TestCase):
+    def test_jitter_zero_is_exact(self):
+        interval = m.compute_send_interval(0.0, 10.0, 20.0, jitter_pct=0.0)
+        self.assertAlmostEqual(interval, 1.0 / m.BASE_RATE_PER_SEC)
+
+    def test_jitter_positive_stretches_interval_within_bounds(self):
+        base = 1.0 / m.BASE_RATE_PER_SEC
+        for _ in range(50):
+            interval = m.compute_send_interval(0.0, 10.0, 20.0, jitter_pct=0.1)
+            self.assertGreaterEqual(interval, base)
+            self.assertLessEqual(interval, base * 1.1000001)
 
 
 if __name__ == "__main__":

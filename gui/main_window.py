@@ -1,19 +1,28 @@
 import asyncio
 import os
 
-from PyQt6.QtCore import QThread, pyqtSignal
+from PyQt6.QtCore import QThread, QTime, pyqtSignal
 from PyQt6.QtWidgets import (
     QMainWindow, QWidget, QHBoxLayout, QVBoxLayout, QPushButton,
-    QComboBox, QInputDialog, QMessageBox,
+    QComboBox, QInputDialog, QMessageBox, QTabWidget,
 )
 
+from gui.alerts import AlertManager
 from gui.config_io import read_env, write_env, load_orders, dump_orders
 from gui.panels.accounts_panel import AccountsPanel
 from gui.panels.orders_panel import OrdersPanel
+from gui.panels.queue_watch_panel import QueueWatchPanel
 from gui.panels.run_panel import RunPanel
 from gui.profiles import list_profiles, load_profile, save_profile, delete_profile
 from gui.runner import TradingRunner
 from gui.validation import validate_orders, validate_timing
+from queue_watch.config import (
+    GlobalSettings,
+    globals_from_dict,
+    globals_to_dict,
+    watch_from_dict,
+    watch_to_dict,
+)
 
 ENV_PATH = ".env"
 
@@ -52,6 +61,13 @@ class MainWindow(QMainWindow):
         self.setCentralWidget(central)
         outer = QVBoxLayout(central)
 
+        self.tab_widget = QTabWidget(central)
+
+        # Tab 1: Race-to-Open
+        race_tab = QWidget()
+        race_layout = QVBoxLayout(race_tab)
+        race_layout.setContentsMargins(0, 0, 0, 0)
+
         panels = QWidget()
         panels_layout = QHBoxLayout(panels)
         panels_layout.setContentsMargins(0, 0, 0, 0)
@@ -63,7 +79,7 @@ class MainWindow(QMainWindow):
         panels_layout.addWidget(self.accounts_panel, stretch=1)
         panels_layout.addWidget(self.orders_panel, stretch=2)
         panels_layout.addWidget(self.run_panel, stretch=1)
-        outer.addWidget(panels, stretch=1)
+        race_layout.addWidget(panels, stretch=1)
 
         profile_row = QWidget()
         profile_layout = QHBoxLayout(profile_row)
@@ -77,10 +93,21 @@ class MainWindow(QMainWindow):
         profile_layout.addWidget(self.profile_save_button)
         profile_layout.addWidget(self.profile_save_as_button)
         profile_layout.addWidget(self.profile_delete_button)
-        outer.addWidget(profile_row)
+        race_layout.addWidget(profile_row)
 
         self.save_button = QPushButton("Save")
-        outer.addWidget(self.save_button)
+        race_layout.addWidget(self.save_button)
+
+        self.tab_widget.addTab(race_tab, "Race-to-Open")
+
+        # Tab 2: Queue Watch
+        self.queue_watch_panel = QueueWatchPanel(self)
+        self.tab_widget.addTab(self.queue_watch_panel, "Queue Watch")
+
+        self.alert_manager = AlertManager(self)
+        self.queue_watch_panel.event_received.connect(self.alert_manager.alarm_on_event)
+
+        outer.addWidget(self.tab_widget, stretch=1)
 
         self._num_accounts = num_accounts
         self._login_workers: dict[int, LoginWorker] = {}
@@ -114,6 +141,29 @@ class MainWindow(QMainWindow):
     def _on_save(self) -> None:
         write_env(self._current_env_updates(), self.env_path)
 
+    def _apply_profile(self, profile: dict) -> None:
+        if hasattr(self, "queue_watch_panel") and self.queue_watch_panel.runner.is_running():
+            self.queue_watch_panel.runner.stop()
+
+        self.orders_panel.set_orders(profile.get("orders", []))
+        self.run_panel.set_timing_config(profile.get("timing", {}))
+        qw_data = profile.get("queue_watch")
+        if qw_data:
+            g = globals_from_dict(qw_data.get("globals", {}))
+            self.queue_watch_panel._globals = g
+            self.queue_watch_panel.dry_run_cb.setChecked(g.dry_run)
+            self.queue_watch_panel.session_start_edit.setTime(QTime.fromString(g.session_start, "HH:mm:ss"))
+            self.queue_watch_panel.session_end_edit.setTime(QTime.fromString(g.session_end, "HH:mm:ss"))
+            self.queue_watch_panel.watches = [watch_from_dict(w) for w in qw_data.get("watches", [])]
+            self.queue_watch_panel.render_table()
+        else:
+            self.queue_watch_panel._globals = GlobalSettings()
+            self.queue_watch_panel.watches = []
+            self.queue_watch_panel.render_table()
+
+        if hasattr(self, "queue_watch_panel"):
+            self.queue_watch_panel.save_state()
+
     def _on_profile_selected(self, name: str) -> None:
         if not name:
             return
@@ -121,23 +171,38 @@ class MainWindow(QMainWindow):
             profile = load_profile(name)
         except FileNotFoundError:
             return
-        self.orders_panel.set_orders(profile.get("orders", []))
-        self.run_panel.set_timing_config(profile.get("timing", {}))
+        self._apply_profile(profile)
         write_env({"LAST_PROFILE": name}, self.env_path)
+
+    def _current_qw_profile_data(self) -> dict:
+        return {
+            "globals": globals_to_dict(self.queue_watch_panel.get_globals()),
+            "watches": [watch_to_dict(w) for w in self.queue_watch_panel.watches],
+        }
 
     def _on_profile_save(self) -> None:
         name = self.profile_combo.currentText()
         if not name:
             self._on_profile_save_as()
             return
-        save_profile(name, self.orders_panel.get_orders(), self.run_panel.get_timing_config())
+        save_profile(
+            name,
+            self.orders_panel.get_orders(),
+            self.run_panel.get_timing_config(),
+            queue_watch=self._current_qw_profile_data(),
+        )
 
     def _on_profile_save_as(self) -> None:
         name, ok = QInputDialog.getText(self, "Save Profile As", "Profile name:")
         name = name.strip()
         if not ok or not name:
             return
-        save_profile(name, self.orders_panel.get_orders(), self.run_panel.get_timing_config())
+        save_profile(
+            name,
+            self.orders_panel.get_orders(),
+            self.run_panel.get_timing_config(),
+            queue_watch=self._current_qw_profile_data(),
+        )
         if self.profile_combo.findText(name) < 0:
             self.profile_combo.addItem(name)
         self.profile_combo.setCurrentText(name)
@@ -231,6 +296,24 @@ class MainWindow(QMainWindow):
         self._runner.start()
 
     def closeEvent(self, event) -> None:
+        has_armed_trade = any(
+            w.action in ("sell", "buy") and w.armed
+            for w in getattr(self.queue_watch_panel, "watches", [])
+        )
+        if has_armed_trade:
+            res = QMessageBox.question(
+                self,
+                "Armed Trade Watches",
+                "Trade watches are currently armed. Closing the window will stop the watcher and disarm all watches. Proceed?",
+                QMessageBox.StandardButton.Yes | QMessageBox.StandardButton.No,
+            )
+            if res != QMessageBox.StandardButton.Yes:
+                event.ignore()
+                return
+
+        if hasattr(self, "queue_watch_panel") and self.queue_watch_panel.runner.is_running():
+            self.queue_watch_panel.runner.stop()
+
         for worker in list(self._login_workers.values()):
             if worker.isRunning():
                 worker.requestInterruption()

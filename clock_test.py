@@ -10,6 +10,7 @@ import aiohttp
 import time
 from datetime import datetime, timezone
 from auth_helper import load_env
+from broker_clock import get_clock_offset, query_ntp_pools
 
 load_env()
 URL = os.environ.get("URL", "https://api-mts.orbis.easytrader.ir/core/api/v2/order")
@@ -87,6 +88,15 @@ async def sync_clock(session, url, samples=SAMPLES):
 
 
 async def main():
+    print("--- Network Time Protocol (NTP) Check ---")
+    try:
+        ntp_offset, ntp_rtt, ntp_host = query_ntp_pools()
+        print(f"NTP server ({ntp_host}): offset = {ntp_offset*1000:+.1f} ms | RTT = {ntp_rtt*1000:.1f} ms")
+        print(f"  ({'local clock behind NTP' if ntp_offset > 0 else 'local clock ahead of NTP'})\n")
+    except Exception as e:
+        print(f"NTP query failed: {e}\n")
+
+    print("--- Broker HTTP Date Header Samples ---")
     async with aiohttp.ClientSession() as session:
         await sync_clock(session, URL)
 

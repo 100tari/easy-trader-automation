@@ -119,6 +119,212 @@ class TestFetchCache(unittest.TestCase):
             orders_panel.resolve_tse_ticker_cancellable("کیا")
         self.assertEqual(f.call_count, 1)
 
+
+class TestFetchInsCode(unittest.TestCase):
+    def test_fetch_includes_ins_code(self):
+        class FakeResp:
+            def __init__(self, payload):
+                self.status_code = 200
+                self._payload = payload
+
+            def json(self):
+                return self._payload
+
+        def fake_get(url, **kwargs):
+            if "GetInstrumentSearch" in url:
+                return FakeResp({
+                    "instrumentSearch": [
+                        {"insCode": "778253364357513", "lVal18AFC": "وبملت", "lVal30": "بانک ملت", "lastDate": 1}
+                    ]
+                })
+            return FakeResp({
+                "instrumentInfo": {
+                    "insCode": "778253364357513",
+                    "instrumentID": "IRO1BMLT0001",
+                    "lVal30": "بانک ملت",
+                    "staticThreshold": {"psGelStaMin": 100.0, "psGelStaMax": 120.0},
+                }
+            })
+
+        with mock.patch("requests.get", side_effect=fake_get):
+            res = orders_panel._fetch_tse_ticker("وبملت")
+            self.assertIsNotNone(res)
+            self.assertEqual(res.get("insCode"), "778253364357513")
+
+    def test_search_still_returns_ins_code_when_info_fails(self):
+        class FakeResp:
+            status_code = 200
+
+            def json(self):
+                return {
+                    "instrumentSearch": [
+                        {"insCode": "778253364357513", "lVal18AFC": "وبملت", "lVal30": "بانک ملت", "lastDate": 1}
+                    ]
+                }
+
+        def fake_get(url, **kwargs):
+            if "GetInstrumentSearch" in url:
+                return FakeResp()
+            raise RuntimeError("info timeout")
+
+        with mock.patch("requests.get", side_effect=fake_get):
+            res = orders_panel._fetch_tse_ticker("وبملت")
+            self.assertIsNotNone(res)
+            self.assertEqual(res.get("insCode"), "778253364357513")
+
+
+class TestTask25BoundedResolverAndIdentity(unittest.TestCase):
+    def setUp(self):
+        orders_panel.clear_resolve_cache()
+
+    def tearDown(self):
+        orders_panel.clear_resolve_cache()
+
+    def test_symbol_edit_immediately_clears_identity_before_debounce(self):
+        # Task 25 / GUI-1: changing symbol text must clear ISIN/name/limits AT ONCE,
+        # not wait for the 300ms debounce timer.
+        pool = _FakePool()
+        with mock.patch.object(orders_panel, "POOL", pool):
+            panel = OrdersPanel([{
+                "symbol": "وبملت",
+                "symbolName": "بانک ملت",
+                "symbolIsin": "IRO1BMLT0001",
+                "price": 1500,
+                "quantity": 100,
+                "side": 0,
+            }])
+            pw = panel.table.cellWidget(0, 3)
+            pw.set_range(1400.0, 1600.0, auto_fill_side=0)
+            sym = panel.table.cellWidget(0, 0)
+
+            # Edit symbol WITHOUT firing debounce timer
+            sym.setText("شستا")
+            orders = panel.get_orders()
+            self.assertEqual(len(orders), 1)
+            self.assertEqual(orders[0].get("symbol"), "شستا")
+            self.assertNotIn("symbolIsin", orders[0])
+            self.assertNotIn("symbolName", orders[0])
+            self.assertEqual(pw.get_range(), (None, None))
+
+    def test_symbol_edit_and_restore_triggers_fresh_resolution(self):
+        # Regression 3: editing text clears identity immediately, so restoring
+        # the same normalized symbol before debounce fires must still re-resolve
+        # instead of being skipped by stale _last_requested.
+        pool = _FakePool()
+        with mock.patch.object(orders_panel, "POOL", pool):
+            panel = OrdersPanel([{
+                "symbol": "وبملت",
+                "symbolName": "بانک ملت",
+                "symbolIsin": "IRO1BMLT0001",
+                "price": 1500,
+                "quantity": 100,
+                "side": 0,
+            }])
+            self.assertEqual(len(pool.tasks), 1)
+            sym = panel.table.cellWidget(0, 0)
+
+            # Edit and restore the same symbol before debounce fires
+            sym.setText("وبمل")
+            sym.setText("وبملت")
+            sym._debounce_timer.stop()
+            sym._debounce_timer.timeout.emit()
+
+            self.assertEqual(len(pool.tasks), 2, "restored symbol must re-trigger resolution after identity clear")
+
+    def test_fetch_uses_bounded_cdn_search_and_info_without_pytse(self):
+        # Task 25 / GUI-3: _fetch_tse_ticker must use bounded requests.get to
+        # cdn.tsetmc.com GetInstrumentSearch + GetInstrumentInfo (timeout=4, no proxy)
+        # and never call unbounded pytse_client.Ticker.
+        calls = []
+
+        class FakeResp:
+            def __init__(self, payload):
+                self.status_code = 200
+                self._payload = payload
+
+            def json(self):
+                return self._payload
+
+        def fake_get(url, **kwargs):
+            calls.append((url, kwargs))
+            if "GetInstrumentSearch" in url:
+                return FakeResp({
+                    "instrumentSearch": [
+                        {"insCode": "999", "lVal18AFC": "وبملتح", "lVal30": "حق تقدم", "lastDate": 1},
+                        {"insCode": "111", "lVal18AFC": "وبملت", "lVal30": "بانک ملت قدیم", "lastDate": 0},
+                        {"insCode": "778253364357513", "lVal18AFC": "وبملت", "lVal30": "بانك ملت", "lastDate": 1},
+                    ]
+                })
+            if "GetInstrumentInfo/778253364357513" in url:
+                return FakeResp({
+                    "instrumentInfo": {
+                        "insCode": "778253364357513",
+                        "instrumentID": "IRO1BMLT0001",
+                        "lVal18AFC": "وبملت",
+                        "lVal30": "بانك ملت",
+                        "staticThreshold": {"psGelStaMin": 1476.0, "psGelStaMax": 1566.0},
+                    }
+                })
+            raise AssertionError(f"unexpected URL: {url}")
+
+        with mock.patch("pytse_client.Ticker", side_effect=AssertionError("must not call pytse_client.Ticker")):
+            with mock.patch("requests.get", side_effect=fake_get):
+                res = orders_panel._fetch_tse_ticker("وبملت")
+
+        self.assertIsNotNone(res)
+        self.assertEqual(res["insCode"], "778253364357513")
+        self.assertEqual(res["symbolIsin"], "IRO1BMLT0001")
+        self.assertEqual(res["symbolName"], "بانک ملت")
+        self.assertEqual(res["sta_min"], 1476.0)
+        self.assertEqual(res["sta_max"], 1566.0)
+        self.assertEqual(len(calls), 2)
+        for _url, kw in calls:
+            self.assertEqual(kw.get("timeout"), 4)
+            self.assertEqual(kw.get("proxies"), {"http": None, "https": None})
+
+    def test_fetch_rejects_non_exact_search_match(self):
+        # Task 25 / GUI-2: non-exact matches must return None.
+        class FakeResp:
+            status_code = 200
+
+            def json(self):
+                return {
+                    "instrumentSearch": [
+                        {"insCode": "999", "lVal18AFC": "وبملتح", "lVal30": "حق تقدم", "lastDate": 1},
+                        {"insCode": "888", "lVal18AFC": "خوبملت", "lVal30": "دیگر", "lastDate": 1},
+                    ]
+                }
+
+        with mock.patch("requests.get", return_value=FakeResp()):
+            res = orders_panel._fetch_tse_ticker("وبملت")
+        self.assertIsNone(res)
+
+    def test_fetch_stops_when_cancelled_after_search(self):
+        import threading
+        cancel_ev = threading.Event()
+        calls = []
+
+        class FakeResp:
+            status_code = 200
+
+            def json(self):
+                return {
+                    "instrumentSearch": [
+                        {"insCode": "778253364357513", "lVal18AFC": "وبملت", "lVal30": "بانک ملت", "lastDate": 1},
+                    ]
+                }
+
+        def fake_get(url, **kwargs):
+            calls.append(url)
+            cancel_ev.set()
+            return FakeResp()
+
+        with mock.patch("requests.get", side_effect=fake_get):
+            res = orders_panel._fetch_tse_ticker("وبملت", cancel_event=cancel_ev)
+        self.assertIsNone(res)
+        self.assertEqual(len(calls), 1)
+
+
     def test_cached_result_is_a_copy(self):
         with mock.patch.object(orders_panel, "_fetch_tse_ticker", return_value={"symbol": "a"}):
             first = orders_panel.resolve_tse_ticker_cancellable("وبملت")

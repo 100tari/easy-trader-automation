@@ -10,6 +10,7 @@ import os
 import sys
 
 RUN_SCRIPT_FLAG = "--run-trading-script"
+RUN_WATCHER_FLAG = "--run-watcher"
 SCRIPT_NAME = "4-concurrent-test.py"
 
 
@@ -36,3 +37,21 @@ def trading_script_args(argv: list[str]) -> list[str] | None:
     if RUN_SCRIPT_FLAG not in argv:
         return None
     return argv[argv.index(RUN_SCRIPT_FLAG) + 1:]
+
+
+def watcher_script_args(argv: list[str]) -> list[str] | None:
+    """Args to pass to queue_watch.watcher.main if argv asks for it."""
+    if RUN_WATCHER_FLAG not in argv:
+        return None
+    return argv[argv.index(RUN_WATCHER_FLAG) + 1:]
+
+
+def default_queue_state_path() -> str:
+    return resource_path("logs/queue-watch-state.json")
+
+
+def default_queue_events_path(day=None) -> str:
+    import datetime as dt
+    if day is None:
+        day = dt.date.today()
+    return resource_path(f"logs/queue-events-{day.isoformat()}.jsonl")

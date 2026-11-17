@@ -299,3 +299,32 @@ The user confirmed that using the EasyTrader session's data is acceptable, becau
 - **Reaction speed:** with the stream the lag is measurable live (`timestamp` vs local time), which resolves the earlier "lag unknown until after the session" limitation; TSETMC polling measured about 12 ms round trip and was not throttled at 5 requests per second.
 - **Login at start:** arming a watch first ensures a valid token (the existing login flow, in the GUI), then starts the watcher. The watcher itself still never opens a browser.
 - Operational notes: TSETMC requests must ignore the environment proxy (the machine's proxy variable points to a dead port); TSETMC stores names with Arabic letters (`عيار`), so search keys need ی→ي and ک→ك.
+
+## Update 2026-11-16: broker REST book and active orders
+
+A read-only look at the logged-in site found plain REST endpoints on the order API host that need only the bearer token. Details and evidence: `docs/superpowers/specs/2026-11-16-broker-rest-findings.md`.
+
+- **Second book source (broker REST):** `GET /ms/api/MarketSheet/all/<ISIN>` returns every price level with volume and order count; `GET /ms/api/MarketSheet/sum/<ISIN>` returns whole-book totals. Feed order becomes: broker stream, then broker REST, then TSETMC. The REST book has no timestamp, so its observation time is the receipt time (same rule as TSETMC polling).
+- **Queue size beyond level 1:** the engine still measures the queue as the level-1 volume at the limit price. The whole-queue totals from `sum` are recorded and shown as extra metrics only; signals do not use them in v1.
+- **Queue test on the REST book:** a locked queue can still list a few far-side levels far from the limit (خزامیا had three sell levels at 3,300+ against a 2,049 limit). The existing rule (best price equals the limit, no opposite order at or through it) already handles this; "far side empty" must not be used.
+- **Allowed price band:** `POST /symbols/api/MarketData/symbol-info-data` gives `highAllowedPrice`/`lowAllowedPrice`. It is a broker-side fallback for the exchange limits when TSETMC is unavailable. Whether it equals the TSETMC band for ETFs is unverified.
+- **Fill tracking (was deferred):** `GET /core/api/order` lists the day's orders with `orderState` (`6` on board, `20` executed) and `executedQuantity`. After a fire, the watcher reads it once per fire, about 1 s after the last chunk result, to report what was seated or filled. It never resends based on it.
+- **Session hours:** `GET /symbols/api/TradingTime` gives hours per instrument class. Defaults stay 08:45–12:30; using this endpoint to set them per watch is left for after v1.
+- Still open: holdings source, rate limits on the REST book, behaviour before the open, and all Lightstreamer probe questions (plan Task 0).
+
+
+## Update 2026-11-16 (b): plan review decisions
+
+Decisions taken while reviewing the plan; they override the text above where they differ.
+
+- **Session default:** 09:00:00–12:30:00. The 08:45–09:00 pre-open is excluded by default because pre-open books are indicative; the user can widen the window.
+- **Holdings:** entered by hand. A broker lookup is deferred.
+- **Queue totals:** `MarketSheet/sum` is not read in v1 (neither for signals nor for display).
+- **Token at fire time:** the trade needs a token valid for 60 more seconds. Coverage of the whole session is checked when arming (login) and by a periodic warning. A token that is not a decodable JWT never authorizes a trade.
+- **Chunk sending:** chunks start 0.05 s apart (configurable) instead of all at once, because the broker's per-second order limit is unknown.
+- **Stream observation time:** while the stream connection is healthy, each read of the merged book counts as a fresh observation, so a collapse that stays collapsed is confirmed on the next step.
+
+## Update 2026-11-16 (c): TSETMC data contracts (verified live)
+
+- **Allowed price band source:** `GET /Instrument/GetInstrumentInfo/{insCode}` → `instrumentInfo.staticThreshold.{psGelStaMin, psGelStaMax}`. Do NOT use `ClosingPriceInfo.priceMin/priceMax` (those are intraday traded low/high, not allowed limits). State code comes from `ClosingPriceInfo.instrumentState.cEtaval`.
+- **History delta reconstruction:** `/BestLimits/{insCode}/{date}` is an event delta feed keyed by `refID`, not snapshot-per-second. Reconstruct state by sorted integer `refID` with 5-level bid/ask carry-forward. Preserve distinct events within the same second (`hEven`). Zero volume/price updates clear levels.

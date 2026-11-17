@@ -36,6 +36,7 @@ datas = [
     # Executed in-process via `<exe> --run-trading-script` (see gui/paths.py):
     # a onefile build has no separate Python interpreter to run it with.
     (os.path.join(repo_root, "4-concurrent-test.py"), "."),
+    (os.path.join(repo_root, "broker_clock.py"), "."),
     (browsers_dir, os.path.join("playwright", "driver", "package", ".local-browsers")),
 ]
 
@@ -46,7 +47,29 @@ a = Analysis(
     datas=datas,
     # Imported only by 4-concurrent-test.py, which is loaded at runtime via
     # runpy, so PyInstaller's static analysis can't see these.
-    hiddenimports=["aiohttp", "pytse_client"],
+    hiddenimports=[
+        "aiohttp",
+        "pytse_client",
+        "queue_watch",
+        "queue_watch.models",
+        "queue_watch.parsers",
+        "queue_watch.sizing",
+        "queue_watch.signals",
+        "queue_watch.engine",
+        "queue_watch.executor",
+        "queue_watch.config",
+        "queue_watch.tokens",
+        "queue_watch.feed",
+        "queue_watch.recorder",
+        "queue_watch.lag",
+        "queue_watch.finder",
+        "queue_watch.broker_stream",
+        "queue_watch.composite",
+        "queue_watch.synthetic",
+        "queue_watch.watcher",
+        "lightstreamer.client",
+        "PyQt6.QtMultimedia",
+    ],
     hookspath=[],
     hooksconfig={},
     runtime_hooks=[],
