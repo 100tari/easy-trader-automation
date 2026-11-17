@@ -453,8 +453,10 @@ def step_quantity(base, send_index, step, reset_after):
 
 
 def stagger_delays(account_indexes, per_account_seconds):
-    """Delay before each account's send inside one tick, by position."""
-    return {idx: pos * per_account_seconds for pos, idx in enumerate(account_indexes)}
+    """Delay before each account's send inside one tick, anchored to the
+    account's fixed index so an account's send phase never shifts when an
+    earlier account drops out (SCHED-7)."""
+    return {idx: idx * per_account_seconds for idx in account_indexes}
 
 
 # ---------------------------------------------------------------------------

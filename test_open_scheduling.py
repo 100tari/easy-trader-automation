@@ -73,11 +73,15 @@ class TestStaggerDelays(unittest.TestCase):
     def test_no_stagger(self):
         self.assertEqual(m.stagger_delays([0, 1, 2], 0.0), {0: 0.0, 1: 0.0, 2: 0.0})
 
-    def test_stagger_by_position_in_tick(self):
+    def test_stagger_anchored_to_account_index(self):
+        # SCHED-7: Delay must be anchored to the account's fixed index, not its
+        # position in the eligible subset. Otherwise, when an earlier account
+        # reaches its cap and leaves the subset, the remaining account's delay
+        # shifts earlier, compressing its inter-send interval.
         d = m.stagger_delays([0, 2, 3], 0.02)
         self.assertEqual(d[0], 0.0)
-        self.assertAlmostEqual(d[2], 0.02)
-        self.assertAlmostEqual(d[3], 0.04)
+        self.assertAlmostEqual(d[2], 0.04)
+        self.assertAlmostEqual(d[3], 0.06)
 
 
 class _CountingSend:
