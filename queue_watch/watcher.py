@@ -494,7 +494,7 @@ class Watcher:
         if not self.settings.dry_run and self.rest_feed is not None:
             try:
                 await self.sleep(1.0)
-                orders = await self.rest_feed.orders()
+                orders = await self.rest_feed.orders(account=w.account)
                 order_ids = list(dict.fromkeys(c.order_id for c in chunk_results if c.order_id))
                 if order_ids:
                     for oid in order_ids:

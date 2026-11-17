@@ -156,14 +156,7 @@ class BrokerRestFeed:
         return self._healthy
 
     def _get_headers(self, is_post: bool = False) -> dict:
-        tok = self.token_reader(self.account)
-        if not tok or not tok.strip():
-            self._healthy = False
-            raise FeedError("no token", status=401)
-        headers = build_headers(tok)
-        if not is_post:
-            headers.pop("content-type", None)
-        return headers
+        return self._get_headers_for_account(self.account, is_post)
 
     async def book(self, key: WatchKey) -> Book:
         url = f"{self.base_url}/ms/api/MarketSheet/all/{key.isin}"
@@ -214,10 +207,11 @@ class BrokerRestFeed:
                 raise
             raise FeedError(str(e))
 
-    async def orders(self) -> list[dict]:
+    async def orders(self, account: int | None = None) -> list[dict]:
         url = f"{self.base_url}/core/api/order"
         try:
-            headers = self._get_headers(is_post=False)
+            acc = account if account is not None else self.account
+            headers = self._get_headers_for_account(acc, is_post=False)
             payload = await _get_json(self.session, "GET", url, headers=headers)
             self._healthy = True
             return payload.get("orders") or []
@@ -226,6 +220,16 @@ class BrokerRestFeed:
             if isinstance(e, FeedError):
                 raise
             raise FeedError(str(e))
+
+    def _get_headers_for_account(self, account: int, is_post: bool = False) -> dict:
+        tok = self.token_reader(account)
+        if not tok or not tok.strip():
+            self._healthy = False
+            raise FeedError("no token", status=401)
+        headers = build_headers(tok)
+        if not is_post:
+            headers.pop("content-type", None)
+        return headers
 
 
 class ReplayFeed:

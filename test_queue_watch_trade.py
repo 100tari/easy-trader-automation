@@ -80,11 +80,13 @@ class _FakeRestFeed:
     def __init__(self, orders=None):
         self._orders = orders or []
         self.healthy_val = True
+        self.last_account = None
 
     def healthy(self):
         return self.healthy_val
 
-    async def orders(self):
+    async def orders(self, account=None):
+        self.last_account = account
         return self._orders
 
 
@@ -270,6 +272,41 @@ class TestWatcherTrade(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(len(statuses), 1)
         self.assertEqual(statuses[0].payload["executed_qty"], 50_000)
         self.assertEqual(statuses[0].payload["order_state"], 20)
+
+    async def test_fill_report_queries_watch_account_not_startup_account(self):
+        # CORE-11: orders() must be called with the fired watch's account,
+        # not the rest_feed's startup account.
+        w = self._make_sell_watch(account=2)
+        session = _FakeSession(response_body={"isSuccessful": True, "id": "ord-123"})
+        feed = _FakeFeed(self.book_queue, self.lim)
+        valid_jwt = make_test_jwt(self.now + 3600)
+        rest_feed = _FakeRestFeed(orders=[{
+            "id": "ord-123",
+            "executedQuantity": 50_000,
+            "orderState": 20,
+            "orderStateStr": "OrderExecuted",
+        }])
+
+        events = []
+        current_time = [self.now]
+        settings = GlobalSettings(dry_run=False, session_start="00:00:00", session_end="23:59:59")
+        watcher = Watcher(
+            settings, [w], feed, on_event=events.append,
+            session=session, token_reader=lambda acc: valid_jwt,
+            rest_feed=rest_feed, clock=lambda: current_time[0],
+            sleep=lambda d: asyncio.sleep(0),
+        )
+
+        with contextlib.redirect_stdout(io.StringIO()):
+            await watcher.cycle()
+            current_time[0] += 1.0
+            feed.b = self.book_collapsed
+            await watcher.cycle()
+        await watcher.drain_trade_tasks()
+
+        self.assertEqual(rest_feed.last_account, 2,
+                         "orders() must be called with the watch's account (2), "
+                         f"not the startup account (got {rest_feed.last_account})")
 
     async def test_fill_report_skipped_on_dry_run(self):
         w = self._make_sell_watch()
