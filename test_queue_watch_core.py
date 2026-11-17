@@ -331,3 +331,144 @@ class TestWatcherCore(unittest.IsolatedAsyncioTestCase):
         err_events = [e for e in events if e.event == "watcher_error"]
         self.assertEqual(len(err_events), 1)
         self.assertIn("temporary cycle crash", err_events[0].payload["error"])
+
+    async def test_reload_rearmed_watch_resets_fired_engine(self):
+        # Regression 2: When a fired watch is re-armed on disk with a new arm_id,
+        # reload_state_if_changed() must rebuild its WatchEngine (not leave it in FIRED).
+        import json, os, tempfile
+        from pathlib import Path
+        from queue_watch.config import globals_to_dict, watch_to_dict
+
+        with tempfile.TemporaryDirectory() as td:
+            state_path = Path(td) / "state.json"
+            g = GlobalSettings(session_start="00:00:00", session_end="23:59:59")
+            w = self._make_watch(wid="w1", isin="ISIN1", ins="INS1")
+            w.arm_id = 100
+            state_path.write_text(
+                json.dumps({"globals": globals_to_dict(g), "watches": [watch_to_dict(w)]}),
+                encoding="utf-8",
+            )
+
+            t = [self.now]
+            feed = _FakeCompositeFeed(
+                books={"ISIN1": Book(t[0], (Level(2049.0, 1000, 1),), ())},
+                limits={"ISIN1": self.lim},
+            )
+            events = []
+            watcher = Watcher(g, [w], feed, on_event=events.append, clock=lambda: t[0], state_path=str(state_path))
+
+            # Arm on queue then collapse -> fires
+            await watcher.cycle()
+            t[0] += 1.0
+            feed.books["ISIN1"] = Book(t[0], (Level(2049.0, 200, 1),), ())
+            await watcher.cycle()
+            self.assertEqual(len([e for e in events if e.event == "fired"]), 1)
+            self.assertFalse(watcher.is_armed("w1"))
+
+            # User re-arms watch in GUI with a new arm_id
+            w.armed = True
+            w.arm_id = 200
+            state_path.write_text(
+                json.dumps({"globals": globals_to_dict(g), "watches": [watch_to_dict(w)]}),
+                encoding="utf-8",
+            )
+            os.utime(state_path, (state_path.stat().st_atime + 2, state_path.stat().st_mtime + 2))
+
+            # Queue forms again, then collapses -> must fire a second time
+            t[0] += 1.0
+            feed.books["ISIN1"] = Book(t[0], (Level(2049.0, 1000, 1),), ())
+            await watcher.cycle()
+            self.assertTrue(watcher.is_armed("w1"))
+
+            t[0] += 1.0
+            feed.books["ISIN1"] = Book(t[0], (Level(2049.0, 200, 1),), ())
+            await watcher.cycle()
+            self.assertEqual(len([e for e in events if e.event == "fired"]), 2)
+
+    async def test_reload_stale_state_file_does_not_rearm_fired_watch(self):
+        # Regression 2: If another watch is saved before the GUI persists w1's
+        # fired disarm, w1 still has armed=True with the SAME arm_id on disk;
+        # reload must keep w1 disarmed.
+        import json, os, tempfile
+        from pathlib import Path
+        from queue_watch.config import globals_to_dict, watch_to_dict
+
+        with tempfile.TemporaryDirectory() as td:
+            state_path = Path(td) / "state.json"
+            g = GlobalSettings(session_start="00:00:00", session_end="23:59:59")
+            w1 = self._make_watch(wid="w1", isin="ISIN1", ins="INS1")
+            w1.arm_id = 100
+            w2 = self._make_watch(wid="w2", isin="ISIN2", ins="INS2", armed=False)
+            state_path.write_text(
+                json.dumps({"globals": globals_to_dict(g), "watches": [watch_to_dict(w1), watch_to_dict(w2)]}),
+                encoding="utf-8",
+            )
+
+            t = [self.now]
+            feed = _FakeCompositeFeed(
+                books={"ISIN1": Book(t[0], (Level(2049.0, 1000, 1),), ())},
+                limits={"ISIN1": self.lim},
+            )
+            watcher = Watcher(g, [w1, w2], feed, on_event=lambda e: None, clock=lambda: t[0], state_path=str(state_path))
+
+            # w1 fires
+            await watcher.cycle()
+            t[0] += 1.0
+            feed.books["ISIN1"] = Book(t[0], (Level(2049.0, 200, 1),), ())
+            await watcher.cycle()
+            self.assertFalse(watcher.is_armed("w1"))
+
+            # State file rewritten with w2 changed, but w1 still carries old arm_id=100
+            w2.symbol = "NEW"
+            state_path.write_text(
+                json.dumps({"globals": globals_to_dict(g), "watches": [watch_to_dict(w1), watch_to_dict(w2)]}),
+                encoding="utf-8",
+            )
+            os.utime(state_path, (state_path.stat().st_atime + 2, state_path.stat().st_mtime + 2))
+
+            watcher.reload_state_if_changed()
+            self.assertFalse(watcher.is_armed("w1"), "stale state file must not re-arm already-fired arm_id")
+
+    async def test_reload_updates_engine_when_watch_signals_change(self):
+        # Regression 2: Editing a watch's signal threshold while running must
+        # rebuild its engine so the updated threshold takes effect.
+        import json, os, tempfile
+        from pathlib import Path
+        from queue_watch.config import globals_to_dict, watch_to_dict
+
+        with tempfile.TemporaryDirectory() as td:
+            state_path = Path(td) / "state.json"
+            g = GlobalSettings(session_start="00:00:00", session_end="23:59:59")
+            w = self._make_watch(wid="w1", isin="ISIN1", ins="INS1")
+            w.signals = SignalConfig(drop_from_peak_pct=80.0, confirm_polls=1)
+            state_path.write_text(
+                json.dumps({"globals": globals_to_dict(g), "watches": [watch_to_dict(w)]}),
+                encoding="utf-8",
+            )
+
+            t = [self.now]
+            feed = _FakeCompositeFeed(
+                books={"ISIN1": Book(t[0], (Level(2049.0, 1000, 1),), ())},
+                limits={"ISIN1": self.lim},
+            )
+            events = []
+            watcher = Watcher(g, [w], feed, on_event=events.append, clock=lambda: t[0], state_path=str(state_path))
+            await watcher.cycle()
+
+            # Lower threshold from 80% to 10% on disk
+            w.signals = SignalConfig(drop_from_peak_pct=10.0, confirm_polls=1)
+            state_path.write_text(
+                json.dumps({"globals": globals_to_dict(g), "watches": [watch_to_dict(w)]}),
+                encoding="utf-8",
+            )
+            os.utime(state_path, (state_path.stat().st_atime + 2, state_path.stat().st_mtime + 2))
+
+            # Queue forms at 1000 on rebuilt engine, then drops 20% -> must fire under 10% threshold
+            t[0] += 1.0
+            feed.books["ISIN1"] = Book(t[0], (Level(2049.0, 1000, 1),), ())
+            await watcher.cycle()
+            t[0] += 1.0
+            feed.books["ISIN1"] = Book(t[0], (Level(2049.0, 800, 1),), ())
+            await watcher.cycle()
+
+            self.assertEqual(len([e for e in events if e.event == "fired"]), 1)

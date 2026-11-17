@@ -83,7 +83,9 @@ class Watcher:
             self._state_mtime = 0.0
 
         self._engines: dict[str, WatchEngine] = {}
+        self._engine_specs: dict[str, tuple] = {}
         self._armed: dict[str, bool] = {}
+        self._fired_arm_ids: dict[str, int] = {}
         self._last_status_ts: dict[str, float] = {}
         self._last_state: dict[str, str] = {}
         self._last_source: dict[str, str] = {}
@@ -98,26 +100,45 @@ class Watcher:
         self._trade_tasks: set = set()
 
         for w in self.watches:
-            side = Side.BUY if w.queue_side.lower() == "buy" else Side.SELL
-            engine = WatchEngine(
-                watch_id=w.id,
-                queue_side=side,
-                signals=w.signals,
-                max_poll_age_s=settings.max_poll_age_s,
-                session_start=settings.session_start,
-                session_end=settings.session_end,
-                notify_on_form=w.notify_on_form,
-            )
+            engine = self._build_engine(w, self.settings)
             self._engines[w.id] = engine
+            self._engine_specs[w.id] = self._engine_spec(w, self.settings)
             self._armed[w.id] = bool(w.armed)
             self._last_state[w.id] = engine.state.value
+
+    @staticmethod
+    def _engine_spec(w: WatchSettings, settings: GlobalSettings) -> tuple:
+        return (
+            w.isin,
+            w.ins_code,
+            w.queue_side.lower(),
+            copy.deepcopy(w.signals),
+            w.notify_on_form,
+            settings.max_poll_age_s,
+            settings.session_start,
+            settings.session_end,
+        )
+
+    @staticmethod
+    def _build_engine(w: WatchSettings, settings: GlobalSettings) -> WatchEngine:
+        side = Side.BUY if w.queue_side.lower() == "buy" else Side.SELL
+        return WatchEngine(
+            watch_id=w.id,
+            queue_side=side,
+            signals=w.signals,
+            max_poll_age_s=settings.max_poll_age_s,
+            session_start=settings.session_start,
+            session_end=settings.session_end,
+            notify_on_form=w.notify_on_form,
+        )
 
     def reload_state_if_changed(self) -> None:
         """Reload settings/watches from the state file if it has changed.
 
         Lets the GUI (or any external writer) disarm watches, toggle
-        dry-run, add or delete watches while the watcher process is running.
-        Reads are mtime-gated so an unchanged file costs only a stat call.
+        dry-run, edit parameters, re-arm, add or delete watches while the
+        watcher process is running. Reads are mtime-gated so an unchanged
+        file costs only a stat call.
         """
         if self._state_path is None or not self._state_path.is_file():
             return
@@ -142,37 +163,42 @@ class Watcher:
         # time via self.settings, so toggling dry_run takes effect immediately.
         self.settings = copy.deepcopy(new_globals)
 
-        # Reconcile armed state per watch. Preserve existing engines for
-        # watches that still exist; create engines for new watches; drop
-        # engines for deleted watches.
+        # Reconcile watches and engines. Rebuild an engine when its watch is
+        # new, when its config/global parameters changed, or when a FIRED
+        # watch is explicitly re-armed with a fresh arm_id.
         new_by_id = {w.id: w for w in new_watches}
-        keep_ids = set(self._engines) & set(new_by_id)
-        new_ids = set(new_by_id) - set(self._engines)
         dead_ids = set(self._engines) - set(new_by_id)
-
         for wid in dead_ids:
             self._engines.pop(wid, None)
+            self._engine_specs.pop(wid, None)
             self._armed.pop(wid, None)
+            self._fired_arm_ids.pop(wid, None)
             self._last_state.pop(wid, None)
 
-        self.watches = [new_by_id[wid] for wid in keep_ids] + [new_by_id[wid] for wid in new_ids]
-        for wid in new_ids:
-            w = new_by_id[wid]
-            side = Side.BUY if w.queue_side.lower() == "buy" else Side.SELL
-            engine = WatchEngine(
-                watch_id=w.id,
-                queue_side=side,
-                signals=w.signals,
-                max_poll_age_s=self.settings.max_poll_age_s,
-                session_start=self.settings.session_start,
-                session_end=self.settings.session_end,
-                notify_on_form=w.notify_on_form,
-            )
-            self._engines[wid] = engine
-            self._last_state[wid] = engine.state.value
-
+        self.watches = new_watches
         for w in self.watches:
-            self._armed[w.id] = bool(w.armed)
+            if w.id in self._fired_arm_ids:
+                if w.armed and w.arm_id == self._fired_arm_ids[w.id]:
+                    armed = False
+                else:
+                    self._fired_arm_ids.pop(w.id, None)
+                    armed = bool(w.armed)
+            else:
+                armed = bool(w.armed)
+
+            spec = self._engine_spec(w, self.settings)
+            existing = self._engines.get(w.id)
+            if (
+                existing is None
+                or self._engine_specs.get(w.id) != spec
+                or (armed and existing.state is WatchState.FIRED)
+            ):
+                engine = self._build_engine(w, self.settings)
+                self._engines[w.id] = engine
+                self._engine_specs[w.id] = spec
+                self._last_state[w.id] = engine.state.value
+
+            self._armed[w.id] = armed
 
     def is_armed(self, watch_id: str) -> bool:
         return self._armed.get(watch_id, False)
@@ -313,6 +339,7 @@ class Watcher:
                 if ev.kind == "fired":
                     fired_ev = ev
                     self._armed[w.id] = False
+                    self._fired_arm_ids[w.id] = w.arm_id
                     w.armed = False
                     # If the event sink failed (disk full, permissions), do
                     # not proceed to live trade — there would be no audit
