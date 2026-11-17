@@ -1,0 +1,124 @@
+import asyncio
+from datetime import datetime, timezone
+import struct
+import unittest
+from unittest.mock import MagicMock, patch
+
+import broker_clock
+
+
+class TestParseHttpDate(unittest.TestCase):
+    def test_parses_gmt_date(self):
+        date_str = "Mon, 16 Nov 2026 20:26:16 GMT"
+        ts = broker_clock.parse_http_date(date_str)
+        dt = datetime.fromtimestamp(ts, tz=timezone.utc)
+        self.assertEqual(dt.year, 2026)
+        self.assertEqual(dt.month, 11)
+        self.assertEqual(dt.day, 16)
+        self.assertEqual(dt.hour, 20)
+        self.assertEqual(dt.minute, 26)
+        self.assertEqual(dt.second, 16)
+
+
+class TestSntpUnpacking(unittest.TestCase):
+    @patch("socket.socket")
+    def test_query_sntp_mock_packet(self, mock_socket_cls):
+        mock_sock = MagicMock()
+        mock_socket_cls.return_value = mock_sock
+
+        # Construct a synthetic 48-byte NTP response
+        # Seconds since 1900 for epoch 1700000000
+        epoch_ts = 1700000000.5
+        secs = int(epoch_ts) + broker_clock.NTP_DELTA
+        frac = int(0.5 * (2**32))
+        pkt = bytearray(48)
+        pkt[0] = 0x1C  # LI=0, VN=3, Mode=4 (server)
+        pkt[40:48] = struct.pack("!II", secs, frac)
+        mock_sock.recvfrom.return_value = (bytes(pkt), ("1.2.3.4", 123))
+
+        with patch("time.time", side_effect=[1700000000.0, 1700000000.2]):
+            with patch("time.perf_counter", side_effect=[10.0, 10.02]):
+                offset, rtt = broker_clock.query_sntp("fake.ntp.server")
+
+        self.assertAlmostEqual(offset, 0.49, places=2)
+        self.assertAlmostEqual(rtt, 0.02, places=3)
+
+
+class TestQueryNtpPools(unittest.TestCase):
+    @patch("broker_clock.query_sntp")
+    def test_fallback_to_second_host(self, mock_sntp):
+        mock_sntp.side_effect = [OSError("timeout"), (0.15, 0.03)]
+        offset, rtt, host = broker_clock.query_ntp_pools(hosts=("bad.host", "good.host"))
+        self.assertEqual(host, "good.host")
+        self.assertAlmostEqual(offset, 0.15)
+        self.assertAlmostEqual(rtt, 0.03)
+
+    @patch("broker_clock.query_sntp")
+    def test_all_failing_raises_oserror(self, mock_sntp):
+        mock_sntp.side_effect = OSError("network unreachable")
+        with self.assertRaises(OSError):
+            broker_clock.query_ntp_pools(hosts=("h1", "h2"))
+
+
+class _FakeHttpResponse:
+    def __init__(self, headers):
+        self.headers = headers
+
+
+class _FakeHttpCtx:
+    def __init__(self, headers):
+        self.headers = headers
+
+    async def __aenter__(self):
+        return _FakeHttpResponse(self.headers)
+
+    async def __aexit__(self, *exc):
+        return False
+
+
+class _FakeHttpSession:
+    def __init__(self, headers):
+        self.headers = headers
+
+    def head(self, url, timeout=2.0):
+        return _FakeHttpCtx(self.headers)
+
+
+class TestQueryHttpDate(unittest.TestCase):
+    def test_query_http_date_success(self):
+        date_str = "Mon, 16 Nov 2026 20:00:00 GMT"
+        session = _FakeHttpSession({"Date": date_str})
+        expected_epoch = broker_clock.parse_http_date(date_str)
+
+        with patch("time.time", return_value=expected_epoch):
+            with patch("time.perf_counter", side_effect=[100.0, 100.04]):
+                offset, rtt = asyncio.run(
+                    broker_clock.query_http_date(session, "https://example.com")
+                )
+
+        # local_arrival = expected_epoch + 0.04
+        # estimated_server = expected_epoch + 0.02
+        # offset = -0.02
+        self.assertAlmostEqual(offset, -0.02, places=3)
+        self.assertAlmostEqual(rtt, 0.04, places=3)
+
+
+class TestGetClockOffset(unittest.TestCase):
+    @patch("broker_clock.query_ntp_pools")
+    def test_get_clock_offset_prefers_ntp(self, mock_ntp):
+        mock_ntp.return_value = (0.05, 0.02, "time.google.com")
+        offset, rtt, src = asyncio.run(broker_clock.get_clock_offset(prefer_ntp=True))
+        self.assertEqual(src, "ntp:time.google.com")
+        self.assertAlmostEqual(offset, 0.05)
+
+    @patch("broker_clock.query_ntp_pools", side_effect=OSError("NTP down"))
+    def test_get_clock_offset_fallback_to_http(self, mock_ntp):
+        session = _FakeHttpSession({"Date": "Mon, 16 Nov 2026 20:00:00 GMT"})
+        offset, rtt, src = asyncio.run(
+            broker_clock.get_clock_offset(session, "https://example.com", prefer_ntp=True)
+        )
+        self.assertTrue(src.startswith("http:"))
+
+
+if __name__ == "__main__":
+    unittest.main()

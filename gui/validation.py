@@ -25,6 +25,13 @@ def _valid_time(text: str) -> bool:
     return 0 <= h < 24 and 0 <= m < 60 and 0 <= s < 60
 
 
+def _parse_seconds(text: str) -> float:
+    parts = text.strip().split(":")
+    h, m = int(parts[0]), int(parts[1])
+    s = float(parts[2]) if len(parts) == 3 else 0.0
+    return h * 3600.0 + m * 60.0 + s
+
+
 def _positive_int(text: str) -> bool:
     try:
         return int(text.strip()) > 0
@@ -41,10 +48,15 @@ def _positive_float(text: str) -> bool:
 
 def validate_timing(timing: dict) -> list[str]:
     errors = []
-    if not _valid_time(timing.get("RAMP_START_TIME", "")):
+    ramp_valid = _valid_time(timing.get("RAMP_START_TIME", ""))
+    target_valid = _valid_time(timing.get("TARGET_OPEN_TIME", ""))
+    if not ramp_valid:
         errors.append("Ramp start must look like HH:MM:SS or HH:MM:SS.mmm")
-    if not _valid_time(timing.get("TARGET_OPEN_TIME", "")):
+    if not target_valid:
         errors.append("Target open must look like HH:MM:SS or HH:MM:SS.mmm")
+    if ramp_valid and target_valid:
+        if _parse_seconds(timing["RAMP_START_TIME"]) > _parse_seconds(timing["TARGET_OPEN_TIME"]):
+            errors.append("Ramp start time must be before target open time")
     if not _positive_float(timing.get("SAFE_RATE_PER_SEC", "")):
         errors.append("Rate/sec must be a number greater than 0")
     if not _positive_int(timing.get("ORDER_CAP", "")):

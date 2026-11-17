@@ -77,6 +77,24 @@ class OrderCoreTests(unittest.TestCase):
         self.assertEqual(session.urls, ["https://given/url"])
         self.assertEqual(result, (200, body))
 
+    def test_payload_validity_date_and_type(self):
+        spec = {
+            "price": 100,
+            "quantity": 1,
+            "symbolIsin": "IRX",
+            "symbolName": "X",
+            "validityType": 1,
+            "validityDate": "2026-11-17T12:30:00",
+        }
+        payload = order_core.make_order_payload(spec)
+        self.assertEqual(payload["validityType"], 1)
+        self.assertEqual(payload["validityDate"], "2026-11-17T12:30:00")
+
+    def test_format_validity_date(self):
+        # 1700000000 -> 2023-11-14T...
+        formatted = order_core.format_validity_date(1700000000)
+        self.assertRegex(formatted, r"^\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}$")
+
 
 if __name__ == "__main__":
     unittest.main()

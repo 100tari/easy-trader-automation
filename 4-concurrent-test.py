@@ -34,6 +34,7 @@ import time
 import json
 import os
 import argparse
+import random
 import pytse_client as tse
 from datetime import datetime, timedelta
 
@@ -45,6 +46,7 @@ from auth_helper import get_valid_token, is_token_valid, load_env
 
 load_env()
 
+from broker_clock import get_clock_offset
 from order_core import (
     ACCEPT_ID_FIELDS,
     NOT_YET_OPEN_MARKERS,
@@ -52,6 +54,7 @@ from order_core import (
     build_headers,
     classify_response,
     format_create_datetime,
+    format_validity_date,
     make_order_payload,
     send_order,
 )
@@ -99,6 +102,40 @@ TOKEN_MARGIN_SECONDS = float(os.environ.get("TOKEN_MARGIN_SECONDS", "120"))
 TOKEN_REFRESH_LEAD_SECONDS = float(os.environ.get("TOKEN_REFRESH_LEAD_SECONDS", "300"))
 
 NUM_ACCOUNTS = int(os.environ.get("NUM_ACCOUNTS", "1"))
+
+# --- Open-window scheduling options (adopted from the CheetahPlus analysis) --
+# All off by default except SKIP_MISSED_SLOTS, which only changes behavior
+# when the event loop stalls (it prevents a catch-up burst above the rate cap).
+#   SKIP_MISSED_SLOTS   1: a send slot the loop missed is dropped, never made
+#                       up in a burst. 0: old catch-up behavior.
+#   SEND_END_TIME       Optional HH:MM:SS[.fff] hard stop for NEW sends, on the
+#                       target's date. Empty = only the tail window ends the run.
+#   MAX_SENDS           Stop scheduling after this many send ticks. 0 = off.
+#   ACCOUNT_STAGGER_MS  Delay between accounts inside one tick (account k waits
+#                       k * this). 0 = all accounts at the same instant.
+#   VOLUME_STEP         Quantity is lowered by this much each tick (floor 1,
+#                       never above the order's quantity), so consecutive
+#                       orders differ -- a workaround for brokers that reject
+#                       identical repeated orders. UNTESTED against this
+#                       broker; 0 = off.
+#   VOLUME_STEP_RESET   Return to the full quantity every N ticks. 0 = never.
+#   AUTO_CLOCK_SYNC     1: Query network/broker clock offset before ramp and
+#                       adjust schedule epochs accordingly. 0 = off.
+#   SEND_JITTER_PCT     Positive float [0.0, 1.0]. Randomly stretches interval
+#                       up to (1 + jitter) so sends avoid rigid metronomes.
+#                       Rate never exceeds SAFE_RATE_PER_SEC. 0 = off.
+#   RAMP_LEAD_SENDS     Derives ramp start time from target time minus (lead_sends / base_rate).
+#                       When > 0, overrides RAMP_START_TIME. 0 = off.
+SKIP_MISSED_SLOTS = os.environ.get("SKIP_MISSED_SLOTS", "1") != "0"
+SEND_END_TIME = os.environ.get("SEND_END_TIME", "").strip()
+SEND_END_EPOCH = None  # resolved from SEND_END_TIME in main()
+MAX_SENDS = int(os.environ.get("MAX_SENDS", "0"))
+ACCOUNT_STAGGER_SECONDS = float(os.environ.get("ACCOUNT_STAGGER_MS", "0")) / 1000.0
+VOLUME_STEP = int(os.environ.get("VOLUME_STEP", "0"))
+VOLUME_STEP_RESET = int(os.environ.get("VOLUME_STEP_RESET", "0"))
+AUTO_CLOCK_SYNC = os.environ.get("AUTO_CLOCK_SYNC", "1") != "0"
+SEND_JITTER_PCT = float(os.environ.get("SEND_JITTER_PCT", "0"))
+RAMP_LEAD_SENDS = int(os.environ.get("RAMP_LEAD_SENDS", "0"))
 
 ORDERS_TO_PLACE_JSON = os.environ.get("ORDERS_TO_PLACE", "[]")
 try:
@@ -247,19 +284,28 @@ def _epoch_today_at(time_str, now=None):
     return target_dt.timestamp()
 
 
-def resolve_run_epochs(ramp_str, target_str, now=None):
+def resolve_run_epochs(ramp_str, target_str, now=None, lead_sends=0, base_rate=30.0):
     """Returns (ramp_epoch, target_epoch). The day roll is decided by the
     target alone: if the target time has already passed today, both move to
     tomorrow; otherwise both stay today even if the ramp start is already a
-    few ms in the past (then sending just starts immediately). Rolling each
-    independently split them across days when run in the gap between ramp
-    and target, and the script then silently waited ~24h."""
+    few ms in the past (then sending just starts immediately).
+
+    If lead_sends > 0 and base_rate > 0, ramp_dt is computed directly from
+    target_dt - (lead_sends / base_rate) instead of parsing ramp_str."""
     now = now or datetime.now()
-    ramp_dt = _dt_today_at(ramp_str, now)
     target_dt = _dt_today_at(target_str, now)
-    if target_dt < now:
-        ramp_dt += timedelta(days=1)
+    target_rolled = target_dt < now
+    if target_rolled:
         target_dt += timedelta(days=1)
+
+    if lead_sends > 0 and base_rate > 0:
+        lead_seconds = lead_sends / base_rate
+        ramp_dt = target_dt - timedelta(seconds=lead_seconds)
+    else:
+        ramp_dt = _dt_today_at(ramp_str, now)
+        if target_rolled:
+            ramp_dt += timedelta(days=1)
+
     return ramp_dt.timestamp(), target_dt.timestamp()
 
 
@@ -317,7 +363,7 @@ def log_attempt(label, wall_send_time, rtt, status, data, classification):
         f.write(json.dumps(entry, ensure_ascii=False) + "\n")
 
 
-def log_run_meta(ramp_epoch, target_epoch):
+def log_run_meta(ramp_epoch, target_epoch, clock_offset=0.0):
     """Logs one metadata line per invocation of run_open_window, so an
     offline pass (analyze_logs.py) can later compute each account's actual
     acceptance offset relative to *this run's* TARGET_OPEN_TIME/ramp config
@@ -333,6 +379,15 @@ def log_run_meta(ramp_epoch, target_epoch):
         "peak_rate_per_sec": PEAK_RATE_PER_SEC,
         "order_cap": ORDER_CAP,
         "num_accounts": NUM_ACCOUNTS,
+        "skip_missed_slots": SKIP_MISSED_SLOTS,
+        "send_end_time": SEND_END_TIME or None,
+        "max_sends": MAX_SENDS,
+        "account_stagger_ms": ACCOUNT_STAGGER_SECONDS * 1000.0,
+        "volume_step": VOLUME_STEP,
+        "volume_step_reset": VOLUME_STEP_RESET,
+        "send_jitter_pct": SEND_JITTER_PCT,
+        "ramp_lead_sends": RAMP_LEAD_SENDS,
+        "clock_offset_ms": round(clock_offset * 1000, 1),
     }
     date_str = datetime.now().strftime("%Y-%m-%d")
     with open(f"logs/run-{date_str}.jsonl", "a") as f:
@@ -343,9 +398,11 @@ def log_run_meta(ramp_epoch, target_epoch):
 # Rate shaping
 # ---------------------------------------------------------------------------
 
-def compute_send_interval(now_wall, ramp_epoch, target_epoch):
+def compute_send_interval(now_wall, ramp_epoch, target_epoch, jitter_pct=None):
     """Returns seconds until the next send tick, given a piecewise-linear
-    rate curve (see BASE_RATE_PER_SEC / PEAK_RATE_PER_SEC comments above)."""
+    rate curve (see BASE_RATE_PER_SEC / PEAK_RATE_PER_SEC comments above).
+    Optional jitter_pct randomly stretches the interval up to (1 + jitter_pct)
+    so sends avoid strict metronome periodicity without exceeding safe rates."""
     if now_wall <= ramp_epoch or target_epoch <= ramp_epoch:
         rate = BASE_RATE_PER_SEC
     elif now_wall < target_epoch:
@@ -359,7 +416,45 @@ def compute_send_interval(now_wall, ramp_epoch, target_epoch):
     else:
         rate = BASE_RATE_PER_SEC
     rate = max(rate, 0.1)  # guard against div-by-zero / negative from bad config
-    return 1.0 / rate
+    interval = 1.0 / rate
+    pct = SEND_JITTER_PCT if jitter_pct is None else jitter_pct
+    if pct > 0:
+        interval *= (1.0 + random.uniform(0.0, pct))
+    return interval
+
+
+def next_slot(next_send, interval, now, skip_missed=True):
+    """Next send slot after `next_send`. With skip_missed, a slot that is
+    already in the past is dropped (advance whole intervals until it is
+    ahead of `now`) instead of being fired immediately -- otherwise a stalled
+    event loop is followed by a burst well above the configured rate."""
+    nxt = next_send + interval
+    if skip_missed and nxt <= now:
+        nxt += (int((now - nxt) // interval) + 1) * interval
+    return nxt
+
+
+def send_stop_reason(now_wall, sent_count, end_epoch, max_sends):
+    """Why NEW sends must stop (besides cap/breaker/tail), or None."""
+    if end_epoch and now_wall >= end_epoch:
+        return "end time"
+    if max_sends and sent_count >= max_sends:
+        return "max sends"
+    return None
+
+
+def step_quantity(base, send_index, step, reset_after):
+    """Quantity for tick `send_index` (0-based): lowered by `step` per tick,
+    restarting every `reset_after` ticks. Floor 1, never above `base`."""
+    if step <= 0:
+        return base
+    n = send_index % reset_after if reset_after > 0 else send_index
+    return max(1, base - step * n)
+
+
+def stagger_delays(account_indexes, per_account_seconds):
+    """Delay before each account's send inside one tick, by position."""
+    return {idx: pos * per_account_seconds for pos, idx in enumerate(account_indexes)}
 
 
 # ---------------------------------------------------------------------------
@@ -434,7 +529,11 @@ async def run_open_window(session, ramp_epoch, target_epoch, orders, headers_lis
 
     next_send = time.perf_counter()
 
-    async def _tracked_send(idx, label, wall_send_time, t0_perf, order_spec, headers):
+    async def _tracked_send(idx, label, wall_send_time, t0_perf, order_spec, headers, delay=0.0):
+        if delay > 0:
+            await asyncio.sleep(delay)
+            wall_send_time = time.time()
+            t0_perf = time.perf_counter()
         status, data = await send_order(session, order_spec, headers, label)
         return idx, label, wall_send_time, t0_perf, status, data
 
@@ -489,6 +588,11 @@ async def run_open_window(session, ramp_epoch, target_epoch, orders, headers_lis
         tail = max(TAIL_MIN_SECONDS, 2 * latest_rtt) if latest_rtt else TAIL_MIN_SECONDS
         past_tail = now_wall >= target_epoch + tail
 
+        stop_reason = send_stop_reason(now_wall, sent_count, SEND_END_EPOCH, MAX_SENDS)
+        if stop_reason and active_accounts:
+            print(f"Stop condition ({stop_reason}) reached — no longer scheduling new sends.")
+            active_accounts.clear()
+
         if past_tail or not active_accounts:
             if past_tail and active_accounts:
                 print(f"Tail window elapsed ({tail:.2f}s past target) — no longer scheduling new sends.")
@@ -515,20 +619,29 @@ async def run_open_window(session, ramp_epoch, target_epoch, orders, headers_lis
             continue
 
         order_spec = orders[order_idx % len(orders)]
+        if VOLUME_STEP:
+            order_spec = dict(order_spec, quantity=step_quantity(
+                order_spec["quantity"], sent_count, VOLUME_STEP, VOLUME_STEP_RESET))
         wall_send_time = time.time()
         t0_perf = time.perf_counter()
+        delays = stagger_delays(eligible, ACCOUNT_STAGGER_SECONDS)
 
         for idx in eligible:
             in_flight[idx] += 1
             label = f"acc#{idx+1}-req#{sent_count + 1}"
             task = asyncio.create_task(
-                _tracked_send(idx, label, wall_send_time, t0_perf, order_spec, headers_list[idx])
+                _tracked_send(idx, label, wall_send_time, t0_perf, order_spec, headers_list[idx], delays[idx])
             )
             pending.add(task)
 
         order_idx += 1
         sent_count += 1
-        next_send += compute_send_interval(wall_send_time, ramp_epoch, target_epoch)
+        next_send = next_slot(
+            next_send,
+            compute_send_interval(wall_send_time, ramp_epoch, target_epoch),
+            time.perf_counter(),
+            SKIP_MISSED_SLOTS,
+        )
 
         await _reap(wait_for_all=False)
 
@@ -570,14 +683,24 @@ async def main():
     args = parser.parse_args()
 
     # Resolve target orders using pytse-client at startup
-    global ORDERS_TO_PLACE
+    global ORDERS_TO_PLACE, SEND_END_EPOCH
     ORDERS_TO_PLACE = resolve_orders(ORDERS_TO_PLACE)
 
+    clock_offset = 0.0
     if args.now:
         horizon_epoch = time.time()
     else:
-        ramp_epoch, target_epoch = resolve_run_epochs(RAMP_START_TIME, TARGET_OPEN_TIME)
+        ramp_epoch, target_epoch = resolve_run_epochs(
+            RAMP_START_TIME,
+            TARGET_OPEN_TIME,
+            lead_sends=RAMP_LEAD_SENDS,
+            base_rate=BASE_RATE_PER_SEC,
+        )
         horizon_epoch = target_epoch
+        if SEND_END_TIME:
+            SEND_END_EPOCH = _dt_today_at(SEND_END_TIME, datetime.fromtimestamp(target_epoch)).timestamp()
+            if SEND_END_EPOCH <= target_epoch:
+                raise SystemExit(f"Error: SEND_END_TIME {SEND_END_TIME} is not after TARGET_OPEN_TIME {TARGET_OPEN_TIME}.")
 
     # Tokens: fetched now against the run's end time, then re-checked shortly
     # before warm-up so a long wait can't leave them expiring mid-run.
@@ -610,6 +733,17 @@ async def main():
             print("Warming up connections...")
             await warm_up_connections(session, headers_list)
         else:
+            if AUTO_CLOCK_SYNC:
+                try:
+                    clock_offset, clk_rtt, clk_src = await get_clock_offset(session, URL)
+                    print(f"[clock] Sync via {clk_src}: offset={clock_offset*1000:+.1f}ms, rtt={clk_rtt*1000:.1f}ms")
+                    ramp_epoch -= clock_offset
+                    target_epoch -= clock_offset
+                    if SEND_END_EPOCH:
+                        SEND_END_EPOCH -= clock_offset
+                except Exception as e:
+                    print(f"[clock] Sync skipped ({e}); using unadjusted local clock.")
+
             warmup_epoch = ramp_epoch - WARMUP_LEAD_SECONDS
 
             if warmup_epoch > time.time():
@@ -619,12 +753,12 @@ async def main():
             print("Warming up connections...")
             await warm_up_connections(session, headers_list)
 
-            print(f"Waiting until ramp start {RAMP_START_TIME}...")
+            print(f"Waiting until ramp start {RAMP_START_TIME} (epoch {ramp_epoch:.3f})...")
             sleep_until(ramp_epoch)
 
         print(f"Sending for {NUM_ACCOUNTS} accounts, rate-shaped {BASE_RATE_PER_SEC}->{PEAK_RATE_PER_SEC}/s, not waiting on responses between sends...")
         try:
-            log_run_meta(ramp_epoch, target_epoch)
+            log_run_meta(ramp_epoch, target_epoch, clock_offset=clock_offset)
         except Exception as e:
             print(f"log_run_meta failed (non-fatal): {e}")
         sent_count, accepted_counts = await run_open_window(session, ramp_epoch, target_epoch, ORDERS_TO_PLACE, headers_list)

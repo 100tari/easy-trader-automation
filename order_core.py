@@ -27,19 +27,29 @@ def format_create_datetime(epoch):
     return f"{dt.month}/{dt.day}/{dt.year}, {hour12}:{dt.minute:02d}:{dt.second:02d} {meridiem}"
 
 
+def format_validity_date(epoch=None):
+    """Formats validityDate timestamp for broker API (ISO-like string)."""
+    t = time.time() if epoch is None else epoch
+    # EasyTrader expects wall-clock ISO string without trailing Z
+    return datetime.fromtimestamp(t).strftime("%Y-%m-%dT%H:%M:%S")
+
+
 def make_order_payload(order_spec):
     now_str = format_create_datetime(time.time())
-    return {
+    payload = {
         "price": order_spec["price"],
         "quantity": order_spec["quantity"],
         "side": order_spec.get("side", 0),
-        "validityType": 0,
+        "validityType": order_spec.get("validityType", 0),
         "createDateTime": now_str,
         "symbolIsin": order_spec["symbolIsin"],
         "symbolName": order_spec["symbolName"],
         "orderModelType": 1,
         "orderFrom": 34,
     }
+    if "validityDate" in order_spec and order_spec["validityDate"]:
+        payload["validityDate"] = order_spec["validityDate"]
+    return payload
 
 
 async def send_order(session, order_spec, headers, label="", url=None):

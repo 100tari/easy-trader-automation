@@ -25,6 +25,11 @@ class TestValidateTiming(unittest.TestCase):
         self.assertEqual(len(errs), 1)
         self.assertIn("Ramp start", errs[0])
 
+    def test_ramp_after_target_rejected(self):
+        errs = validate_timing(dict(GOOD_TIMING, RAMP_START_TIME="08:45:01", TARGET_OPEN_TIME="08:45:00"))
+        self.assertEqual(len(errs), 1)
+        self.assertIn("before target open", errs[0])
+
     def test_out_of_range_time(self):
         self.assertEqual(len(validate_timing(dict(GOOD_TIMING, TARGET_OPEN_TIME="25:00:00"))), 1)
 
