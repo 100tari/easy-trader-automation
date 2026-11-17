@@ -12,7 +12,7 @@ from typing import Any, Callable
 
 import aiohttp
 
-from order_core import build_headers, order_url
+from broker.orders import build_headers, order_url
 from queue_watch.broker_stream import BrokerStreamFeed, StreamAuth
 from queue_watch.composite import CompositeFeed
 from queue_watch.config import (

@@ -7,7 +7,7 @@ import time
 import unittest
 from unittest import mock
 
-import auth_helper
+from broker import auth as auth_helper
 
 
 def make_jwt(seconds_left: float) -> str:

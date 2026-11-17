@@ -2,7 +2,7 @@ import datetime
 from PyQt6.QtCore import pyqtSignal
 from PyQt6.QtWidgets import QWidget, QVBoxLayout, QHBoxLayout, QLabel, QPushButton, QScrollArea
 
-from auth_helper import is_token_valid, get_token_expiry
+from broker.auth import is_token_valid, get_token_expiry
 
 
 class AccountRow(QWidget):

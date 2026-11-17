@@ -36,7 +36,6 @@ datas = [
     # Executed in-process via `<exe> --run-trading-script` (see gui/paths.py):
     # a onefile build has no separate Python interpreter to run it with.
     (os.path.join(repo_root, "4-concurrent-test.py"), "."),
-    (os.path.join(repo_root, "broker_clock.py"), "."),
     (browsers_dir, os.path.join("playwright", "driver", "package", ".local-browsers")),
 ]
 
@@ -50,6 +49,11 @@ a = Analysis(
     hiddenimports=[
         "aiohttp",
         "pytse_client",
+        "broker",
+        "broker.auth",
+        "broker.clock",
+        "broker.orders",
+        "broker.tse",
         "queue_watch",
         "queue_watch.models",
         "queue_watch.parsers",

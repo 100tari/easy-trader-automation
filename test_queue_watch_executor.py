@@ -4,7 +4,7 @@ import io
 import unittest
 from unittest import mock
 
-from order_core import NOT_YET_OPEN_MARKERS
+from broker.orders import NOT_YET_OPEN_MARKERS
 from queue_watch.executor import (
     ChunkResult,
     OrderBudget,

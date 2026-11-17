@@ -28,7 +28,7 @@ from PyQt6.QtWidgets import (
     QWidget,
 )
 
-from gui.panels.orders_panel import normalize_symbol
+from broker.tse import normalize_symbol
 from gui.paths import default_queue_events_path, default_queue_state_path
 from gui.tse_pool import POOL, SymbolResolveTask
 from gui.watcher_runner import WatcherRunner

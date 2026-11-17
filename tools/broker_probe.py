@@ -14,8 +14,8 @@ from typing import Any
 
 import aiohttp
 
-import auth_helper
-from order_core import build_headers
+from broker import auth as auth_helper
+from broker.orders import build_headers
 from queue_watch.broker_stream import BOOK_FIELDS, SYMBOL_FIELDS, StreamAuth
 from queue_watch.tokens import customer_isin, read_ls_cookie, read_token
 

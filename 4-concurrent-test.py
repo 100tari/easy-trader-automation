@@ -42,12 +42,12 @@ from datetime import datetime, timedelta
 # CONFIGURATION LOADING
 # ---------------------------------------------------------------------------
 
-from auth_helper import get_valid_token, is_token_valid, load_env
+from broker.auth import get_valid_token, is_token_valid, load_env
 
 load_env()
 
-from broker_clock import get_clock_offset
-from order_core import (
+from broker.clock import get_clock_offset
+from broker.orders import (
     ACCEPT_ID_FIELDS,
     NOT_YET_OPEN_MARKERS,
     REAL_FAILURE_MARKERS,

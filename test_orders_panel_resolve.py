@@ -6,6 +6,7 @@ os.environ.setdefault("QT_QPA_PLATFORM", "offscreen")
 
 from PyQt6.QtWidgets import QApplication, QLineEdit
 
+from broker import tse as tse_resolver
 from gui.panels import orders_panel
 from gui.panels.orders_panel import OrdersPanel
 
@@ -79,44 +80,44 @@ class TestResolveDedup(unittest.TestCase):
 
 class TestFetchCache(unittest.TestCase):
     def setUp(self):
-        orders_panel.clear_resolve_cache()
+        tse_resolver.clear_resolve_cache()
         self._t = [1000.0]
-        self._clock = mock.patch.object(orders_panel.time, "monotonic", lambda: self._t[0])
+        self._clock = mock.patch.object(tse_resolver.time, "monotonic", lambda: self._t[0])
         self._clock.start()
 
     def tearDown(self):
         self._clock.stop()
-        orders_panel.clear_resolve_cache()
+        tse_resolver.clear_resolve_cache()
 
     def test_second_lookup_within_ttl_hits_cache(self):
-        with mock.patch.object(orders_panel, "_fetch_tse_ticker", return_value={"symbol": "a"}) as f:
-            orders_panel.resolve_tse_ticker_cancellable("وبملت")
-            orders_panel.resolve_tse_ticker_cancellable("وبملت")
+        with mock.patch.object(tse_resolver, "_fetch_tse_ticker", return_value={"symbol": "a"}) as f:
+            tse_resolver.resolve_tse_ticker_cancellable("وبملت")
+            tse_resolver.resolve_tse_ticker_cancellable("وبملت")
         self.assertEqual(f.call_count, 1)
 
     def test_lookup_after_ttl_refetches(self):
-        with mock.patch.object(orders_panel, "_fetch_tse_ticker", return_value={"symbol": "a"}) as f:
-            orders_panel.resolve_tse_ticker_cancellable("وبملت")
-            self._t[0] += orders_panel.RESOLVE_CACHE_TTL_SECONDS + 1
-            orders_panel.resolve_tse_ticker_cancellable("وبملت")
+        with mock.patch.object(tse_resolver, "_fetch_tse_ticker", return_value={"symbol": "a"}) as f:
+            tse_resolver.resolve_tse_ticker_cancellable("وبملت")
+            self._t[0] += tse_resolver.RESOLVE_CACHE_TTL_SECONDS + 1
+            tse_resolver.resolve_tse_ticker_cancellable("وبملت")
         self.assertEqual(f.call_count, 2)
 
     def test_force_bypasses_cache(self):
-        with mock.patch.object(orders_panel, "_fetch_tse_ticker", return_value={"symbol": "a"}) as f:
-            orders_panel.resolve_tse_ticker_cancellable("وبملت")
-            orders_panel.resolve_tse_ticker_cancellable("وبملت", force=True)
+        with mock.patch.object(tse_resolver, "_fetch_tse_ticker", return_value={"symbol": "a"}) as f:
+            tse_resolver.resolve_tse_ticker_cancellable("وبملت")
+            tse_resolver.resolve_tse_ticker_cancellable("وبملت", force=True)
         self.assertEqual(f.call_count, 2)
 
     def test_failures_are_not_cached(self):
-        with mock.patch.object(orders_panel, "_fetch_tse_ticker", return_value=None) as f:
-            orders_panel.resolve_tse_ticker_cancellable("zzz")
-            orders_panel.resolve_tse_ticker_cancellable("zzz")
+        with mock.patch.object(tse_resolver, "_fetch_tse_ticker", return_value=None) as f:
+            tse_resolver.resolve_tse_ticker_cancellable("zzz")
+            tse_resolver.resolve_tse_ticker_cancellable("zzz")
         self.assertEqual(f.call_count, 2)
 
     def test_different_spellings_share_one_entry(self):
-        with mock.patch.object(orders_panel, "_fetch_tse_ticker", return_value={"symbol": "a"}) as f:
-            orders_panel.resolve_tse_ticker_cancellable("كيا")
-            orders_panel.resolve_tse_ticker_cancellable("کیا")
+        with mock.patch.object(tse_resolver, "_fetch_tse_ticker", return_value={"symbol": "a"}) as f:
+            tse_resolver.resolve_tse_ticker_cancellable("كيا")
+            tse_resolver.resolve_tse_ticker_cancellable("کیا")
         self.assertEqual(f.call_count, 1)
 
 
@@ -147,7 +148,7 @@ class TestFetchInsCode(unittest.TestCase):
             })
 
         with mock.patch("requests.get", side_effect=fake_get):
-            res = orders_panel._fetch_tse_ticker("وبملت")
+            res = tse_resolver._fetch_tse_ticker("وبملت")
             self.assertIsNotNone(res)
             self.assertEqual(res.get("insCode"), "778253364357513")
 
@@ -168,17 +169,17 @@ class TestFetchInsCode(unittest.TestCase):
             raise RuntimeError("info timeout")
 
         with mock.patch("requests.get", side_effect=fake_get):
-            res = orders_panel._fetch_tse_ticker("وبملت")
+            res = tse_resolver._fetch_tse_ticker("وبملت")
             self.assertIsNotNone(res)
             self.assertEqual(res.get("insCode"), "778253364357513")
 
 
 class TestTask25BoundedResolverAndIdentity(unittest.TestCase):
     def setUp(self):
-        orders_panel.clear_resolve_cache()
+        tse_resolver.clear_resolve_cache()
 
     def tearDown(self):
-        orders_panel.clear_resolve_cache()
+        tse_resolver.clear_resolve_cache()
 
     def test_symbol_edit_immediately_clears_identity_before_debounce(self):
         # Task 25 / GUI-1: changing symbol text must clear ISIN/name/limits AT ONCE,
@@ -269,7 +270,7 @@ class TestTask25BoundedResolverAndIdentity(unittest.TestCase):
 
         with mock.patch("pytse_client.Ticker", side_effect=AssertionError("must not call pytse_client.Ticker")):
             with mock.patch("requests.get", side_effect=fake_get):
-                res = orders_panel._fetch_tse_ticker("وبملت")
+                res = tse_resolver._fetch_tse_ticker("وبملت")
 
         self.assertIsNotNone(res)
         self.assertEqual(res["insCode"], "778253364357513")
@@ -296,7 +297,7 @@ class TestTask25BoundedResolverAndIdentity(unittest.TestCase):
                 }
 
         with mock.patch("requests.get", return_value=FakeResp()):
-            res = orders_panel._fetch_tse_ticker("وبملت")
+            res = tse_resolver._fetch_tse_ticker("وبملت")
         self.assertIsNone(res)
 
     def test_fetch_stops_when_cancelled_after_search(self):
@@ -320,16 +321,16 @@ class TestTask25BoundedResolverAndIdentity(unittest.TestCase):
             return FakeResp()
 
         with mock.patch("requests.get", side_effect=fake_get):
-            res = orders_panel._fetch_tse_ticker("وبملت", cancel_event=cancel_ev)
+            res = tse_resolver._fetch_tse_ticker("وبملت", cancel_event=cancel_ev)
         self.assertIsNone(res)
         self.assertEqual(len(calls), 1)
 
 
     def test_cached_result_is_a_copy(self):
-        with mock.patch.object(orders_panel, "_fetch_tse_ticker", return_value={"symbol": "a"}):
-            first = orders_panel.resolve_tse_ticker_cancellable("وبملت")
+        with mock.patch.object(tse_resolver, "_fetch_tse_ticker", return_value={"symbol": "a"}):
+            first = tse_resolver.resolve_tse_ticker_cancellable("وبملت")
             first["symbol"] = "mutated"
-            second = orders_panel.resolve_tse_ticker_cancellable("وبملت")
+            second = tse_resolver.resolve_tse_ticker_cancellable("وبملت")
         self.assertEqual(second["symbol"], "a")
 
 

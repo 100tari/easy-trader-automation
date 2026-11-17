@@ -7,7 +7,7 @@ from typing import Any, Callable, Protocol
 
 import aiohttp
 
-from order_core import build_headers
+from broker.orders import build_headers
 from queue_watch.models import Book, Limits, WatchKey
 from queue_watch.parsers import (
     group_history,

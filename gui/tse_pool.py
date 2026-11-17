@@ -43,7 +43,7 @@ class SymbolResolveTask(QRunnable):
         self.signals.failed.connect(on_failed)
 
     def run(self) -> None:
-        from gui.panels.orders_panel import resolve_tse_ticker_cancellable
+        from broker.tse import resolve_tse_ticker_cancellable
 
         if self.cancel_event.is_set():
             return

@@ -5,7 +5,7 @@ import unittest
 
 os.environ.setdefault("EASYTRADER_BEARER_TOKEN", "test-dummy-token")
 
-import order_core
+from broker import orders as order_core
 
 _spec = importlib.util.spec_from_file_location(
     "concurrent_test_module_core",

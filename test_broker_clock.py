@@ -4,7 +4,7 @@ import struct
 import unittest
 from unittest.mock import MagicMock, patch
 
-import broker_clock
+from broker import clock as broker_clock
 
 
 class TestParseHttpDate(unittest.TestCase):
@@ -68,7 +68,7 @@ class TestSntpUnpacking(unittest.TestCase):
 
 
 class TestQueryNtpPools(unittest.TestCase):
-    @patch("broker_clock.query_sntp")
+    @patch("broker.clock.query_sntp")
     def test_fallback_to_second_host(self, mock_sntp):
         mock_sntp.side_effect = [OSError("timeout"), (0.15, 0.03)]
         offset, rtt, host = broker_clock.query_ntp_pools(hosts=("bad.host", "good.host"))
@@ -76,7 +76,7 @@ class TestQueryNtpPools(unittest.TestCase):
         self.assertAlmostEqual(offset, 0.15)
         self.assertAlmostEqual(rtt, 0.03)
 
-    @patch("broker_clock.query_sntp")
+    @patch("broker.clock.query_sntp")
     def test_all_failing_raises_oserror(self, mock_sntp):
         mock_sntp.side_effect = OSError("network unreachable")
         with self.assertRaises(OSError):
@@ -127,14 +127,14 @@ class TestQueryHttpDate(unittest.TestCase):
 
 
 class TestGetClockOffset(unittest.TestCase):
-    @patch("broker_clock.query_ntp_pools")
+    @patch("broker.clock.query_ntp_pools")
     def test_get_clock_offset_prefers_ntp(self, mock_ntp):
         mock_ntp.return_value = (0.05, 0.02, "time.google.com")
         offset, rtt, src = asyncio.run(broker_clock.get_clock_offset(prefer_ntp=True))
         self.assertEqual(src, "ntp:time.google.com")
         self.assertAlmostEqual(offset, 0.05)
 
-    @patch("broker_clock.query_ntp_pools", side_effect=OSError("NTP down"))
+    @patch("broker.clock.query_ntp_pools", side_effect=OSError("NTP down"))
     def test_get_clock_offset_fallback_to_http(self, mock_ntp):
         session = _FakeHttpSession({"Date": "Mon, 16 Nov 2026 20:00:00 GMT"})
         offset, rtt, src = asyncio.run(
@@ -142,7 +142,7 @@ class TestGetClockOffset(unittest.TestCase):
         )
         self.assertTrue(src.startswith("http:"))
 
-    @patch("broker_clock.query_ntp_pools")
+    @patch("broker.clock.query_ntp_pools")
     def test_get_clock_offset_times_out_without_blocking_loop(self, mock_ntp):
         # SCHED-8: Synchronous NTP socket queries must not block the async event
         # loop, allowing asyncio.wait_for to enforce a strict timeout.
