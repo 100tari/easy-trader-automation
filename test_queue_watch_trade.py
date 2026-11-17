@@ -308,6 +308,44 @@ class TestWatcherTrade(unittest.IsolatedAsyncioTestCase):
                          "orders() must be called with the watch's account (2), "
                          f"not the startup account (got {rest_feed.last_account})")
 
+    async def test_fill_report_reports_all_idless_matching_orders(self):
+        # CORE-12: ID-less split trade must report every matching order,
+        # not just the first.
+        w = self._make_sell_watch(account=1, qty_value=100_000)
+        # Chunks return success WITHOUT an "id" field -> order_id is None
+        session = _FakeSession(response_body={"isSuccessful": True})
+        feed = _FakeFeed(self.book_queue, self.lim)
+        valid_jwt = make_test_jwt(self.now + 3600)
+        rest_feed = _FakeRestFeed(orders=[
+            {"id": "ord-1", "executedQuantity": 50_000, "orderState": 20, "orderStateStr": "OrderExecuted",
+             "symbolIsin": w.isin, "side": 1, "price": self.lim.price_min},
+            {"id": "ord-2", "executedQuantity": 50_000, "orderState": 20, "orderStateStr": "OrderExecuted",
+             "symbolIsin": w.isin, "side": 1, "price": self.lim.price_min},
+        ])
+
+        events = []
+        current_time = [self.now]
+        settings = GlobalSettings(dry_run=False, session_start="00:00:00", session_end="23:59:59")
+        watcher = Watcher(
+            settings, [w], feed, on_event=events.append,
+            session=session, token_reader=lambda acc: valid_jwt,
+            rest_feed=rest_feed, clock=lambda: current_time[0],
+            sleep=lambda d: asyncio.sleep(0),
+        )
+
+        with contextlib.redirect_stdout(io.StringIO()):
+            await watcher.cycle()
+            current_time[0] += 1.0
+            feed.b = self.book_collapsed
+            await watcher.cycle()
+        await watcher.drain_trade_tasks()
+
+        statuses = [e for e in events if e.event == "order_status"]
+        self.assertEqual(len(statuses), 2,
+                         f"expected 2 order_status events for id-less split, got {len(statuses)}")
+        executed_qties = sorted(s.payload["executed_qty"] for s in statuses)
+        self.assertEqual(executed_qties, [50_000, 50_000])
+
     async def test_fill_report_skipped_on_dry_run(self):
         w = self._make_sell_watch()
         session = _FakeSession()

@@ -516,11 +516,12 @@ class Watcher:
                                 },
                             ))
                 else:
-                    matching = next(
-                        (o for o in orders if o.get("symbolIsin") == w.isin and o.get("side") == plan.side and o.get("price") == plan.price),
-                        None,
-                    )
-                    if matching:
+                    for matching in (
+                        o for o in orders
+                        if o.get("symbolIsin") == w.isin
+                        and o.get("side") == plan.side
+                        and o.get("price") == plan.price
+                    ):
                         self._emit(Event(
                             ts=self.clock(),
                             event="order_status",
