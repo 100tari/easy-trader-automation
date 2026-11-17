@@ -138,27 +138,24 @@ def save_cookie_to_env(cookie_str, account_idx=1):
     _persist_env_lines(env_lines)
     os.environ[key_name] = cookie_str
 
-async def get_token_via_browser(account_idx=1):
+async def get_token_via_browser(account_idx=1, min_valid_seconds=300):
     """Launches Playwright headed browser to intercept the token from EasyTrader."""
     from playwright.async_api import async_playwright
 
     token = None
-    
+
     async with async_playwright() as p:
         user_data_dir = os.path.join(os.getcwd(), f".playwright_session_{account_idx}")
         print(f"[{account_idx}] Launching browser with session dir: {user_data_dir}")
-        
+
         # Use persistent context to preserve cookies/login session
         context = await p.chromium.launch_persistent_context(
             user_data_dir=user_data_dir,
             headless=False,
             viewport={"width": 1200, "height": 800}
         )
-        
-        page = context.pages[0] if context.pages else await context.new_page()
 
-        print(f"[{account_idx}] Opening EasyTrader portal (https://d.easytrader.ir/)...")
-        await page.goto("https://d.easytrader.ir/")
+        page = context.pages[0] if context.pages else await context.new_page()
 
         async def handle_request(request):
             nonlocal token
@@ -168,13 +165,18 @@ async def get_token_via_browser(account_idx=1):
                     headers = await request.all_headers()
                     auth = headers.get("authorization")
                     if auth and auth.lower().startswith("bearer "):
-                        if is_token_valid(auth):
+                        if is_token_valid(auth, buffer_seconds=min_valid_seconds):
                             token = auth
             except Exception:
                 # Avoid crashing when browser closes or page navigation tears down channel
                 pass
 
+        # Register the listener BEFORE navigating so token-bearing requests
+        # issued while the page loads are not missed (FEED-6).
         page.on("request", lambda req: asyncio.create_task(handle_request(req)))
+
+        print(f"[{account_idx}] Opening EasyTrader portal (https://d.easytrader.ir/)...")
+        await page.goto("https://d.easytrader.ir/")
 
         print("==================================================================")
         print(f"Please log in to EasyTrader for Account #{account_idx} in the browser window.")
@@ -244,7 +246,7 @@ async def get_valid_token(account_idx=1, min_valid_seconds=300):
         return token
 
     print(f"[{account_idx}] Token is missing, or expires within {min_valid_seconds:.0f}s. Initializing browser login...")
-    return await get_token_via_browser(account_idx)
+    return await get_token_via_browser(account_idx, min_valid_seconds)
 
 if __name__ == "__main__":
     # Test script standalone
