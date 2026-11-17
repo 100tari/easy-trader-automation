@@ -596,3 +596,60 @@ class TestWatcherTrade(unittest.IsolatedAsyncioTestCase):
 
         await watcher.cycle()
         self.assertEqual(len(session.heads), 0)
+
+    async def test_watcher_run_drains_in_flight_trade_tasks_before_returning(self):
+        # Regression 1: Watcher.run() must await in-flight background trade tasks
+        # before returning so main() does not close aiohttp.ClientSession mid-trade.
+        w = self._make_sell_watch()
+        valid_jwt = make_test_jwt(self.now + 3600)
+        trade_finished = asyncio.Event()
+
+        class _SlowSession(_FakeSession):
+            def post(self, url, json=None, headers=None, timeout=None):
+                self.posts.append((url, json, headers))
+
+                class _SlowCtx:
+                    async def __aenter__(_self):
+                        await asyncio.sleep(0.05)
+                        trade_finished.set()
+                        return _FakeResp(200, {"isSuccessful": True, "id": "ord-slow"})
+
+                    async def __aexit__(_self, exc_type, exc, tb):
+                        pass
+
+                return _SlowCtx()
+
+        session = _SlowSession()
+        feed = _FakeFeed(self.book_queue, self.lim)
+        events = []
+        current_time = [self.now]
+        stop_event = asyncio.Event()
+
+        def on_event(ev):
+            events.append(ev)
+            if ev.event == "fired":
+                # Simulate shutdown right after fire while trade POST is in flight
+                stop_event.set()
+            elif ev.event == "state_changed" and ev.payload.get("to") == "armed_on_queue":
+                current_time[0] += 1.0
+                feed.b = self.book_collapsed
+
+        settings = GlobalSettings(
+            dry_run=False,
+            session_start="00:00:00",
+            session_end="23:59:59",
+            poll_interval_s=0.005,
+            step_interval_s=0.005,
+        )
+        watcher = Watcher(
+            settings, [w], feed, on_event=on_event,
+            session=session, token_reader=lambda acc: valid_jwt,
+            clock=lambda: current_time[0], sleep=lambda d: asyncio.sleep(0),
+        )
+
+        with contextlib.redirect_stdout(io.StringIO()):
+            await asyncio.wait_for(watcher.run(stop_event), timeout=1.0)
+
+        self.assertTrue(trade_finished.is_set(), "Watcher.run returned before trade POST finished")
+        self.assertEqual(len([e for e in events if e.event == "order_result"]), 2)
+        self.assertEqual(len(watcher._trade_tasks), 0)

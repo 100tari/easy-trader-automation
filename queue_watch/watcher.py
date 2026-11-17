@@ -554,30 +554,32 @@ class Watcher:
     async def drain_trade_tasks(self) -> None:
         """Wait for in-flight background trade tasks.
 
-        Used by tests that assert on trade events immediately after a cycle;
-        in production the tasks run detached so one slow trade never blocks
-        polling of other watches (CORE-4).
+        Called on shutdown (`run()` and `run_replay()`) and by tests so
+        detached trade/fill tasks finish before closing the HTTP session.
         """
-        if self._trade_tasks:
-            await asyncio.gather(*self._trade_tasks)
+        while self._trade_tasks:
+            await asyncio.gather(*list(self._trade_tasks), return_exceptions=True)
 
     async def run(self, stop_event: asyncio.Event) -> None:
-        while not stop_event.is_set():
-            try:
-                await self.cycle()
-            except Exception as e:
-                self._emit(Event(
-                    ts=self.clock(),
-                    event="watcher_error",
-                    watch_id=None,
-                    symbol=None,
-                    payload={"error": str(e)},
-                ))
-            interval = self.current_interval()
-            try:
-                await asyncio.wait_for(stop_event.wait(), timeout=interval)
-            except asyncio.TimeoutError:
-                pass
+        try:
+            while not stop_event.is_set():
+                try:
+                    await self.cycle()
+                except Exception as e:
+                    self._emit(Event(
+                        ts=self.clock(),
+                        event="watcher_error",
+                        watch_id=None,
+                        symbol=None,
+                        payload={"error": str(e)},
+                    ))
+                interval = self.current_interval()
+                try:
+                    await asyncio.wait_for(stop_event.wait(), timeout=interval)
+                except asyncio.TimeoutError:
+                    pass
+        finally:
+            await self.drain_trade_tasks()
 
 
 async def run_replay(
@@ -617,6 +619,7 @@ async def run_replay(
                     await sleep(gap / speed)
 
     await watcher.cycle()
+    await watcher.drain_trade_tasks()
     return 0
 
 

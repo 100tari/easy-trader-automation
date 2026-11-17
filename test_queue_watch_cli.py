@@ -187,3 +187,34 @@ class TestRunReplay(unittest.IsolatedAsyncioTestCase):
         self.assertFalse(watcher.is_armed("w1"), "w1 should have fired and disarmed")
         self.assertTrue(watcher.is_armed("w2"), "w2 never fired, remains armed")
         self.assertTrue(feed.exhausted(key2), "w2 reached EOF")
+
+    async def test_run_replay_drains_in_flight_trade_tasks_before_returning(self):
+        # Regression 1: run_replay must await detached trade tasks before
+        # returning so async trade chunks finish emitting order_result events.
+        lim = Limits(90.0, 110.0, "A")
+        b1 = Book(10.0, (), (Level(90.0, 100, 1),))
+        b2 = Book(11.0, (), (Level(90.0, 20, 1),))
+        key = WatchKey("ISIN1", "123")
+        feed = ReplayFeed({"ISIN1": [b1, b2]}, {"ISIN1": lim})
+
+        w = WatchSettings(
+            id="w_sell", symbol="S1", isin="ISIN1", ins_code="123",
+            queue_side="sell", action="sell",
+            qty_mode="shares", qty_value=200, holding=200, max_order=100,
+            signals=SignalConfig(drop_from_peak_pct=50.0, confirm_polls=1),
+            armed=True,
+        )
+        events = []
+
+        async def _slow_sleep(_d):
+            await asyncio.sleep(0.03)
+
+        watcher = Watcher(
+            GlobalSettings(dry_run=True, chunk_gap_s=0.03, session_start="00:00:00", session_end="23:59:59"),
+            [w], feed, on_event=events.append, clock=lambda: feed.now, sleep=_slow_sleep,
+        )
+
+        ret = await asyncio.wait_for(run_replay(watcher, feed, [key], speed=0.0), timeout=1.0)
+        self.assertEqual(ret, 0)
+        self.assertEqual(len([e for e in events if e.event == "order_result"]), 2)
+        self.assertEqual(len(watcher._trade_tasks), 0)
