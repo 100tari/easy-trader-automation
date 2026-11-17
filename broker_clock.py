@@ -4,6 +4,7 @@ Allows sub-millisecond local-to-network/broker clock alignment so scheduled
 order bursts land on the exact server-side market open.
 """
 
+import asyncio
 from datetime import datetime, timezone
 import email.utils
 import socket
@@ -137,7 +138,7 @@ async def get_clock_offset(
     """
     if prefer_ntp:
         try:
-            offset, rtt, host = query_ntp_pools(hosts=ntp_hosts)
+            offset, rtt, host = await asyncio.to_thread(query_ntp_pools, hosts=ntp_hosts)
             return offset, rtt, f"ntp:{host}"
         except Exception:
             pass  # Fall back to HTTP below

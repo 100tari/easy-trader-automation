@@ -768,15 +768,23 @@ async def main():
             await warm_up_connections(session, headers_list)
         else:
             if AUTO_CLOCK_SYNC:
-                try:
-                    clock_offset, clk_rtt, clk_src = await get_clock_offset(session, URL)
-                    print(f"[clock] Sync via {clk_src}: offset={clock_offset*1000:+.1f}ms, rtt={clk_rtt*1000:.1f}ms")
-                    ramp_epoch -= clock_offset
-                    target_epoch -= clock_offset
-                    if SEND_END_EPOCH:
-                        SEND_END_EPOCH -= clock_offset
-                except Exception as e:
-                    print(f"[clock] Sync skipped ({e}); using unadjusted local clock.")
+                now = time.time()
+                warmup_target = ramp_epoch - WARMUP_LEAD_SECONDS
+                max_sync_s = min(2.0, max(0.0, warmup_target - now))
+                if max_sync_s > 0.1:
+                    try:
+                        clock_offset, clk_rtt, clk_src = await asyncio.wait_for(
+                            get_clock_offset(session, URL), timeout=max_sync_s
+                        )
+                        print(f"[clock] Sync via {clk_src}: offset={clock_offset*1000:+.1f}ms, rtt={clk_rtt*1000:.1f}ms")
+                        ramp_epoch -= clock_offset
+                        target_epoch -= clock_offset
+                        if SEND_END_EPOCH:
+                            SEND_END_EPOCH -= clock_offset
+                    except Exception as e:
+                        print(f"[clock] Sync skipped ({e}); using unadjusted local clock.")
+                else:
+                    print(f"[clock] Sync skipped (insufficient time before warm-up/ramp); using unadjusted local clock.")
 
             warmup_epoch = ramp_epoch - WARMUP_LEAD_SECONDS
 

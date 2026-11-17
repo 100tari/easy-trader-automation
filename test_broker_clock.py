@@ -142,6 +142,31 @@ class TestGetClockOffset(unittest.TestCase):
         )
         self.assertTrue(src.startswith("http:"))
 
+    @patch("broker_clock.query_ntp_pools")
+    def test_get_clock_offset_times_out_without_blocking_loop(self, mock_ntp):
+        # SCHED-8: Synchronous NTP socket queries must not block the async event
+        # loop, allowing asyncio.wait_for to enforce a strict timeout.
+        import time as _t
+
+        def slow_ntp(*args, **kwargs):
+            _t.sleep(0.3)
+            return (0.0, 0.01, "slow.ntp")
+
+        mock_ntp.side_effect = slow_ntp
+
+        async def _run():
+            t0 = _t.perf_counter()
+            timeout_at = None
+            try:
+                await asyncio.wait_for(broker_clock.get_clock_offset(prefer_ntp=True), timeout=0.05)
+            except asyncio.TimeoutError:
+                timeout_at = _t.perf_counter()
+            self.assertIsNotNone(timeout_at, "TimeoutError was not raised")
+            elapsed = timeout_at - t0
+            self.assertLess(elapsed, 0.15, f"wait_for took {elapsed:.3f}s; loop was blocked by synchronous NTP")
+
+        asyncio.run(_run())
+
 
 if __name__ == "__main__":
     unittest.main()
