@@ -1,19 +1,25 @@
 """
-Standalone clock-offset / RTT test script.
-Run this any time to check how well your local clock is aligned to the
-broker's server clock, and how much round-trip latency to expect.
+Standalone clock-offset / RTT diagnostic utility.
+Run via `python -m tools.clock_check` to check how well your local clock is
+aligned to NTP and the broker's server clock, and what RTT to expect.
 """
 
-import os
 import asyncio
-import aiohttp
-import time
 from datetime import datetime, timezone
-from auth_helper import load_env
-from broker_clock import get_clock_offset, query_ntp_pools
+import os
+from pathlib import Path
+import sys
+import time
 
-load_env()
-URL = os.environ.get("URL", "https://api-mts.orbis.easytrader.ir/core/api/v2/order")
+import aiohttp
+
+if __package__ in (None, ""):
+    sys.path.insert(0, str(Path(__file__).resolve().parent.parent))
+
+from broker.auth import load_env
+from broker.clock import query_ntp_pools
+
+DEFAULT_URL = "https://api-mts.orbis.easytrader.ir/core/api/v2/order"
 SAMPLES = 10
 DELAY_BETWEEN_SAMPLES = 0.2  # seconds
 
@@ -88,6 +94,9 @@ async def sync_clock(session, url, samples=SAMPLES):
 
 
 async def main():
+    load_env()
+    url = os.environ.get("URL", DEFAULT_URL)
+
     print("--- Network Time Protocol (NTP) Check ---")
     try:
         ntp_offset, ntp_rtt, ntp_host = query_ntp_pools()
@@ -98,7 +107,7 @@ async def main():
 
     print("--- Broker HTTP Date Header Samples ---")
     async with aiohttp.ClientSession() as session:
-        await sync_clock(session, URL)
+        await sync_clock(session, url)
 
 
 if __name__ == "__main__":

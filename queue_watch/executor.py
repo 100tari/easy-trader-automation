@@ -3,7 +3,7 @@ import asyncio
 from dataclasses import dataclass
 from typing import Any, Callable
 
-from order_core import ACCEPT_ID_FIELDS, classify_response, send_order
+from broker.orders import ACCEPT_ID_FIELDS, classify_response, send_order
 from queue_watch.models import Limits
 from queue_watch.sizing import split_quantity
 

@@ -79,7 +79,7 @@ class WatcherRunner(QObject):
         else:
             args = [
                 "-m",
-                "queue_watch.watcher",
+                "queue_watch",
                 "--state",
                 state_path,
                 "--events",

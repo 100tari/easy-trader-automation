@@ -1,0 +1,148 @@
+"""CLI entrypoint for race-to-open order submission."""
+import argparse
+import asyncio
+from datetime import datetime
+import time
+
+import aiohttp
+
+from broker.auth import get_valid_token
+from broker.clock import get_clock_offset
+from broker.orders import build_headers
+from race_to_open.config import RunConfig, resolve_orders
+from race_to_open.runner import log_run_meta, run_open_window, warm_up_connections
+from race_to_open.scheduling import (
+    parse_time_today,
+    resolve_run_epochs,
+    sleep_until,
+    token_covers_run,
+    token_required_seconds,
+)
+
+
+async def acquire_tokens(config: RunConfig, horizon_epoch: float) -> list[str]:
+    tokens = []
+    for i in range(1, config.num_accounts + 1):
+        required = token_required_seconds(
+            horizon_epoch,
+            tail_min_s=config.tail_min_seconds,
+            token_margin_s=config.token_margin_seconds,
+        )
+        token = await get_valid_token(i, min_valid_seconds=required)
+        if not token:
+            raise SystemExit(f"Error: Failed to obtain valid token for Account #{i}")
+        tokens.append(token)
+    return tokens
+
+
+async def main(argv: list[str] | None = None) -> None:
+    parser = argparse.ArgumentParser(description="EasyTrader High-Precision Trading Automation")
+    parser.add_argument(
+        "--now",
+        action="store_true",
+        help="Execute order burst immediately without waiting for start time.",
+    )
+    args = parser.parse_args(argv)
+
+    cfg = RunConfig.from_env()
+    orders = resolve_orders(cfg.orders_to_place)
+
+    clock_offset = 0.0
+    if args.now:
+        horizon_epoch = time.time()
+    else:
+        ramp_epoch, target_epoch = resolve_run_epochs(
+            cfg.ramp_start_time,
+            cfg.target_open_time,
+            lead_sends=cfg.ramp_lead_sends,
+            base_rate=cfg.base_rate_per_sec,
+        )
+        horizon_epoch = target_epoch
+        if cfg.send_end_time:
+            cfg.send_end_epoch = parse_time_today(
+                cfg.send_end_time, datetime.fromtimestamp(target_epoch)
+            ).timestamp()
+            if cfg.send_end_epoch <= target_epoch:
+                raise SystemExit(
+                    f"Error: SEND_END_TIME {cfg.send_end_time} is not after "
+                    f"TARGET_OPEN_TIME {cfg.target_open_time}."
+                )
+
+    tokens = await acquire_tokens(cfg, horizon_epoch)
+    if not args.now:
+        refresh_epoch = ramp_epoch - cfg.warmup_lead_seconds - cfg.token_refresh_lead_seconds
+        if refresh_epoch > time.time():
+            print(f"Waiting until token re-check (~{cfg.token_refresh_lead_seconds:.0f}s before warm-up)...")
+            sleep_until(refresh_epoch)
+        tokens = await acquire_tokens(cfg, horizon_epoch)
+
+    for i, token in enumerate(tokens, 1):
+        if not token_covers_run(token, horizon_epoch, tail_min_s=cfg.tail_min_seconds):
+            raise SystemExit(
+                f"Error: token for Account #{i} expires before the run ends. Log in again and retry."
+            )
+    headers_list = [build_headers(t) for t in tokens]
+
+    connector = aiohttp.TCPConnector(
+        limit_per_host=max(cfg.num_accounts * cfg.order_cap, 10),
+        ttl_dns_cache=300,
+        keepalive_timeout=cfg.connector_keepalive_seconds,
+    )
+    async with aiohttp.ClientSession(connector=connector) as session:
+        if args.now:
+            ramp_epoch = time.time()
+            target_epoch = time.time()
+            print("Bypassing sleep wait and executing order burst immediately (--now mode)...")
+            print("Warming up connections...")
+            await warm_up_connections(session, headers_list, cfg.url)
+        else:
+            if cfg.auto_clock_sync:
+                now = time.time()
+                warmup_target = ramp_epoch - cfg.warmup_lead_seconds
+                max_sync_s = min(2.0, max(0.0, warmup_target - now))
+                if max_sync_s > 0.1:
+                    try:
+                        clock_offset, clk_rtt, clk_src = await asyncio.wait_for(
+                            get_clock_offset(session, cfg.url), timeout=max_sync_s
+                        )
+                        print(f"[clock] Sync via {clk_src}: offset={clock_offset*1000:+.1f}ms, rtt={clk_rtt*1000:.1f}ms")
+                        ramp_epoch -= clock_offset
+                        target_epoch -= clock_offset
+                        if cfg.send_end_epoch:
+                            cfg.send_end_epoch -= clock_offset
+                    except Exception as e:
+                        print(f"[clock] Sync skipped ({e}); using unadjusted local clock.")
+                else:
+                    print("[clock] Sync skipped (insufficient time before warm-up/ramp); using unadjusted local clock.")
+
+            warmup_epoch = ramp_epoch - cfg.warmup_lead_seconds
+            if warmup_epoch > time.time():
+                print(f"Waiting until warm-up time (~{cfg.warmup_lead_seconds:.1f}s before ramp start)...")
+                sleep_until(warmup_epoch)
+
+            print("Warming up connections...")
+            await warm_up_connections(session, headers_list, cfg.url)
+
+            print(f"Waiting until ramp start {cfg.ramp_start_time} (epoch {ramp_epoch:.3f})...")
+            sleep_until(ramp_epoch)
+
+        print(
+            f"Sending for {cfg.num_accounts} accounts, rate-shaped "
+            f"{cfg.base_rate_per_sec}->{cfg.peak_rate_per_sec}/s, "
+            "not waiting on responses between sends..."
+        )
+        try:
+            log_run_meta(ramp_epoch, target_epoch, cfg, clock_offset=clock_offset)
+        except Exception as e:
+            print(f"log_run_meta failed (non-fatal): {e}")
+        _, accepted_counts = await run_open_window(
+            session, ramp_epoch, target_epoch, orders, headers_list, config=cfg
+        )
+
+        print("Done.")
+        for idx, count in enumerate(accepted_counts):
+            print(f"Account #{idx+1}: accepted {count}/{cfg.order_cap} cap.")
+
+
+def run_cli(argv: list[str] | None = None) -> None:
+    asyncio.run(main(argv))

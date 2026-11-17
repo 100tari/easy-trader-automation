@@ -145,8 +145,9 @@ class TestQueueWatchPanel(unittest.TestCase):
             panel.watches = [w]
             panel.render_table()
 
-            # Mock confirm dialog returning True (Accepted)
-            with mock.patch.object(panel, "_confirm_arm_trade", return_value=True) as mock_confirm:
+            # Mock valid token + confirm dialog returning True (Accepted)
+            with mock.patch("gui.panels.queue_watch_panel.token_valid_for", return_value=True), \
+                 mock.patch.object(panel, "_confirm_arm_trade", return_value=True) as mock_confirm:
                 cb = panel.get_arm_checkbox(0)
                 self.assertIsNotNone(cb)
                 cb.setChecked(True)
@@ -238,7 +239,7 @@ class TestQueueWatchPanel(unittest.TestCase):
     def test_edit_dialog_symbol_change_clears_resolved_identity(self):
         # GUI-9: changing the symbol in the edit dialog must invalidate the
         # resolved ISIN/insCode/name until a new Lookup is performed.
-        from gui.panels.queue_watch_panel import WatchEditDialog
+        from gui.panels.watch_edit_dialog import WatchEditDialog
         from queue_watch.config import WatchSettings, SignalConfig
 
         w = WatchSettings(
@@ -265,7 +266,7 @@ class TestQueueWatchPanel(unittest.TestCase):
         # GUI-10: saving must not drop signal fields that are not represented
         # in the editor (floor_shares, floor_rials, order_count_drop_pct,
         # mode, drop_rate_window_s, min_queue_shares, reference_size).
-        from gui.panels.queue_watch_panel import WatchEditDialog
+        from gui.panels.watch_edit_dialog import WatchEditDialog
         from queue_watch.config import WatchSettings
         from queue_watch.signals import SignalConfig
 
@@ -308,14 +309,14 @@ class TestQueueWatchPanel(unittest.TestCase):
     def test_edit_dialog_lookup_uses_background_pool(self):
         # GUI-14: WatchEditDialog Lookup must not block the GUI thread with
         # synchronous resolution; it must dispatch to POOL via SymbolResolveTask.
-        from gui.panels.queue_watch_panel import WatchEditDialog
+        from gui.panels.watch_edit_dialog import WatchEditDialog
         from gui.tse_pool import SymbolResolveTask
         from unittest import mock
 
         dlg = WatchEditDialog()
         dlg.symbol_edit.setText("فولاد")
 
-        with mock.patch("gui.panels.queue_watch_panel.POOL.start") as mock_start:
+        with mock.patch("gui.panels.watch_edit_dialog.POOL.start") as mock_start:
             dlg._lookup_symbol()
             mock_start.assert_called_once()
             task = mock_start.call_args[0][0]

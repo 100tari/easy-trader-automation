@@ -6,7 +6,7 @@ from datetime import datetime
 from PyQt6.QtCore import QObject, QProcess, QProcessEnvironment, QTimer, pyqtSignal
 
 from gui.log_parsing import read_complete_lines
-from gui.paths import SCRIPT_NAME, build_command, is_frozen, resource_path
+from gui.paths import TRADING_MODULE, build_command, is_frozen
 
 
 class TradingRunner(QObject):
@@ -22,7 +22,7 @@ class TradingRunner(QObject):
         # sys.executable is the interpreter running the GUI (the venv's, in a
         # source checkout) or the frozen exe itself; see gui.paths.
         self.python_bin = python_bin or sys.executable
-        self.script_path = script_path or resource_path(SCRIPT_NAME)
+        self.script_path = script_path or TRADING_MODULE
         self.extra_args = extra_args or []
         self._process = QProcess(self)
         self._process.readyReadStandardOutput.connect(self._on_stdout)

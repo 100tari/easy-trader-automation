@@ -16,12 +16,12 @@ When you run the script, the following automatic flow takes place:
 sequenceDiagram
     autonumber
     actor User as Trader
-    participant Script as 4-concurrent-test.py
-    participant Helper as auth_helper.py
+    participant Script as race_to_open
+    participant Helper as broker/auth.py
     participant Browser as Playwright Chromium
     participant Broker as EasyTrader API
 
-    User->>Script: Run script (python 4-concurrent-test.py)
+    User->>Script: Run module (python -m race_to_open)
     Script->>Helper: load_env()
     loop For each account i from 1 to NUM_ACCOUNTS
         Script->>Helper: get_valid_token(i)
@@ -123,23 +123,29 @@ Configure your parameters inside `.env`:
 
 ## 3. Running the Scripts
 
-### Syncing Local Clock ([clock_test.py](file:///home/marifat/personal/stock-market/clock_test.py))
+### Syncing Local Clock (`tools/clock_check.py`)
 Before running a live trading session, confirm that your local clock is highly synchronized with the broker's server.
 Run:
 ```bash
-.venv/bin/python clock_test.py
+.venv/bin/python -m tools.clock_check
 ```
 This utility loads `URL` from `.env` and estimates your system's clock offset. Ideally, your clock offset should be within $\pm$50ms.
 
-### Live Trading Run ([4-concurrent-test.py](file:///home/marifat/personal/stock-market/4-concurrent-test.py))
-Run the main script 5–10 minutes before the market opens:
+### Live Trading Run (`race_to_open`)
+Run the race-to-open module 5–10 minutes before the market opens:
 ```bash
-.venv/bin/python 4-concurrent-test.py
+.venv/bin/python -m race_to_open
 ```
 
-To run the script immediately without waiting for `RAMP_START_TIME` (useful for testing or out-of-hours dry runs), pass the `--now` flag:
+To run immediately without waiting for `RAMP_START_TIME` (useful for testing or out-of-hours dry runs), pass the `--now` flag:
 ```bash
-.venv/bin/python 4-concurrent-test.py --now
+.venv/bin/python -m race_to_open --now
+```
+
+### Offline Log Calibration (`tools/analyze_logs.py`)
+After a trading session, summarize acceptance offset, RTT distribution, and unclassified responses:
+```bash
+.venv/bin/python -m tools.analyze_logs
 ```
 
 #### What happens during execution:
@@ -163,21 +169,19 @@ Instead of editing `.env` and running the script from a terminal, you can use th
 
 It reads/writes the same `.env` file the CLI script uses, manages per-account login, and launches/monitors runs.
 
-## Running a Prebuilt Executable
+## Running a Prebuilt Executable or Windows Installer
 
-If you received a single-file build (`easytrader-race-to-open` on Linux,
-`easytrader-race-to-open.exe` on Windows — produced by
-`.github/workflows/build.yml`, see `build/` for how it's built) instead of
-a source checkout, no Python, `uv`, or `playwright install` step is
-needed — everything is bundled, including the Chromium browser used for
-login.
+GitHub Actions (`.github/workflows/build.yml`, scripts in `build/`) produces:
+- **Windows installer:** `easytrader-race-to-open-setup.exe` (Inno Setup 6 — per-user install by default without admin rights, Start Menu + optional Desktop shortcuts, Add/Remove Programs uninstaller). Build locally on Windows with Inno Setup 6+ via `pwsh build/build-installer.ps1`.
+- **Standalone portable executables:** `easytrader-race-to-open` (Linux) and `easytrader-race-to-open.exe` (Windows).
+
+No Python, `uv`, or `playwright install` step is needed — everything is bundled, including the Chromium browser used for login.
 
 A few things to expect:
 
-- **Place `.env` next to the executable** before running it (copy
-  `.env.example`, fill it in — see "Configuration" above). The app reads
-  and writes `.env`, `logs/`, and `profiles/` relative to wherever you run
-  the executable from, the same way it does when run from source.
+- **Where `.env`, `logs/`, and `profiles/` live:**
+  - **Windows installer:** Stored in `%LOCALAPPDATA%\EasyTrader` (seeded with `.env` from `.env.example` on first install, preserved across upgrades and uninstalls; accessible from Start Menu -> *EasyTrader Race-to-Open Data Folder*).
+  - **Portable executable:** Place `.env` next to the executable (copy `.env.example`, fill it in). The app reads and writes `.env`, `logs/`, and `profiles/` relative to its working directory.
 - **First launch is slower than normal.** Onefile PyInstaller builds
   re-extract themselves to a temporary directory on every run (this one is
   ~400MB, mostly the bundled Chromium) — a few seconds of delay before the
@@ -211,13 +215,13 @@ Open the GUI (`.venv/bin/python -m gui.main`) and navigate to the **Queue Watch*
 #### 2. Synthetic Simulation (Offline Learning)
 Simulate queue collapses against built-in synthetic fixtures without network calls or login:
 ```bash
-.venv/bin/python -m queue_watch.watcher --synthetic --replay-speed 0
+.venv/bin/python -m queue_watch --synthetic --replay-speed 0
 ```
 
 #### 3. Historical Replay (Back-testing)
 Replay a specific day's 1-second order book deltas:
 ```bash
-.venv/bin/python -m queue_watch.watcher --replay-day 20261115 --replay-speed 1.0
+.venv/bin/python -m queue_watch --replay-day 20261115 --replay-speed 1.0
 ```
 
 #### 4. Lag Analysis & Collapse Finder
@@ -240,7 +244,15 @@ This section is dedicated to developers looking to maintain, debug, or extend th
 
 ## Codebase Architecture
 
-The project consists of lightweight scripts interacting with local environment configurations and the external EasyTrader API:
+```text
+broker/         Shared EasyTrader auth, NTP/HTTP clock sync, order payloads/classifier, TSETMC lookup
+race_to_open/   Modular open-window runner (config, scheduling, runner, cli)
+queue_watch/    Queue-collapse monitor (feeds, engine, signals, executor, trade, watcher, cli)
+gui/            PyQt6 desktop application (panels, widgets, runners, alerts)
+tools/          Standalone CLI utilities (clock_check, analyze_logs, broker_probe)
+tests/          Unit test suite (unittest)
+build/          PyInstaller packaging spec and build scripts
+```
 
 ```mermaid
 graph TD
@@ -251,11 +263,13 @@ graph TD
         LOGS["logs/run-YYYY-MM-DD.jsonl (Structured Logs)"]
     end
 
-    subgraph Scripts
-        CONC["4-concurrent-test.py (Main Execution)"]
-        CLK["clock_test.py (Clock Sync Utility)"]
-        AUTH["auth_helper.py (Token Manager)"]
-        TEST["test_classify_response.py (Unit Tests)"]
+    subgraph Packages
+        RTO["race_to_open/ (Open-Window Runner)"]
+        QW["queue_watch/ (Queue Watch Daemon)"]
+        GUI["gui/ (PyQt6 Desktop App)"]
+        BRK["broker/ (Auth, Clock, Orders, TSE)"]
+        TLS["tools/ (clock_check, analyze_logs, broker_probe)"]
+        TST["tests/ (Unit Tests)"]
     end
 
     subgraph External
@@ -263,21 +277,23 @@ graph TD
         E_API["api-mts.orbis.easytrader.ir/core/api/v2/order (Trading API)"]
     end
 
-    AUTH -->|Load/Save Tokens| ENV
-    AUTH -->|Preserve Context 1| S_1
-    AUTH -->|Preserve Context 2| S_2
-    CONC -->|Call get_valid_token| AUTH
-    CONC -->|Concurrent Batches| E_API
-    CONC -->|Append Logs| LOGS
-    CLK -->|Unauthenticated Sync| E_API
-    TEST -->|Imports & Mocks| CONC
+    BRK -->|Load/Save Tokens| ENV
+    BRK -->|Preserve Context 1| S_1
+    BRK -->|Preserve Context 2| S_2
+    RTO -->|Auth, Clock, Orders| BRK
+    QW -->|Orders| BRK
+    GUI -->|Launches| RTO
+    GUI -->|Launches| QW
+    RTO -->|Append Logs| LOGS
+    TLS -->|Clock & Log Analysis| BRK
+    TST -->|Tests| RTO
 ```
 
 ---
 
 ## 1. Authentication Interception Details
 
-The token retrieval is implemented in [auth_helper.py](file:///home/marifat/personal/stock-market/auth_helper.py).
+The token retrieval is implemented in `broker/auth.py`.
 
 ### Persistent Profiles per User
 Playwright session profiles are isolated to `./.playwright_session_<account_idx>`. This allows maintaining separate active cookies and local storage tokens for multiple users.
@@ -314,6 +330,6 @@ results = await asyncio.gather(*tasks)
 
 ### Running Unit Tests:
 ```bash
-.venv/bin/python -m unittest test_classify_response.py
+.venv/bin/python -m unittest discover -p "test_*.py"
 ```
-`auth_helper.py` parses `.env` without overriding values that are already defined in the process environment `os.environ`. This enables `test_classify_response.py` to inject mock/test tokens at runtime and successfully execute test cases without opening browser instances.
+`broker/auth.py` parses `.env` without overriding values already defined in `os.environ`, allowing tests under `tests/` to run completely offline with mocked sessions and tokens.

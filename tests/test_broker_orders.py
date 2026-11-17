@@ -1,18 +1,9 @@
 import asyncio
-import importlib.util
 import os
 import unittest
 
-os.environ.setdefault("EASYTRADER_BEARER_TOKEN", "test-dummy-token")
-
-import order_core
-
-_spec = importlib.util.spec_from_file_location(
-    "concurrent_test_module_core",
-    os.path.join(os.path.dirname(os.path.abspath(__file__)), "4-concurrent-test.py"),
-)
-m = importlib.util.module_from_spec(_spec)
-_spec.loader.exec_module(m)
+from broker import orders as order_core
+from race_to_open import runner as race_runner
 
 
 class _FakeResponse:
@@ -50,11 +41,9 @@ class _FakeSession:
 
 
 class OrderCoreTests(unittest.TestCase):
-    def test_script_reexports_same_objects(self):
-        self.assertIs(m.classify_response, order_core.classify_response)
-        self.assertIs(m.make_order_payload, order_core.make_order_payload)
-        self.assertIs(m.build_headers, order_core.build_headers)
-        self.assertIs(m.NOT_YET_OPEN_MARKERS, order_core.NOT_YET_OPEN_MARKERS)
+    def test_runner_uses_shared_order_primitives(self):
+        self.assertIs(race_runner.classify_response, order_core.classify_response)
+        self.assertIs(race_runner.send_order, order_core.send_order)
 
     def test_order_url_reads_env_at_call_time(self):
         old = os.environ.get("URL")

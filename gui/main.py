@@ -1,23 +1,18 @@
 import os
 import sys
 
-from gui.paths import SCRIPT_NAME, resource_path, trading_script_args, watcher_script_args
+from gui.paths import trading_script_args, watcher_script_args
 
 
 def run_trading_script(extra_args: list[str]) -> None:
-    """Executes the trading script in this process. This is what the frozen
-    build's TradingRunner launches (see gui.paths), since a onefile exe has
-    no separate Python interpreter to hand the script to."""
-    import runpy
+    """Execute the race-to-open runner in-process (used by frozen builds)."""
+    from race_to_open.cli import run_cli
 
-    script = resource_path(SCRIPT_NAME)
-    sys.path.insert(0, os.path.dirname(script))
-    sys.argv = [script, *extra_args]
     # The GUI reads this process's stdout through a pipe: unbuffered so log
     # lines show up as they happen, not when a block buffer fills.
     if sys.stdout is not None:
         sys.stdout.reconfigure(line_buffering=True)
-    runpy.run_path(script, run_name="__main__")
+    run_cli(extra_args)
 
 
 def main():
@@ -28,7 +23,7 @@ def main():
 
     watcher_args = watcher_script_args(sys.argv)
     if watcher_args is not None:
-        from queue_watch.watcher import main as watcher_main
+        from queue_watch.cli import main as watcher_main
 
         sys.exit(watcher_main(watcher_args))
         return

@@ -35,7 +35,7 @@ class LoginWorker(QThread):
         self.account_idx = account_idx
 
     def run(self) -> None:
-        from auth_helper import get_valid_token
+        from broker.auth import get_valid_token
         try:
             token = asyncio.run(get_valid_token(self.account_idx)) or ""
         except Exception:
@@ -257,7 +257,7 @@ class MainWindow(QMainWindow):
         worker.start()
 
     def _on_login_finished(self, account_idx: int, token: str) -> None:
-        from auth_helper import is_token_valid
+        from broker.auth import is_token_valid
         valid = bool(token) and is_token_valid(token)
         detail = "valid" if valid else "login failed"
         self.accounts_panel.set_account_status(account_idx, valid, detail)

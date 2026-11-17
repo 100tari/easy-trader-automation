@@ -11,7 +11,7 @@ import sys
 
 RUN_SCRIPT_FLAG = "--run-trading-script"
 RUN_WATCHER_FLAG = "--run-watcher"
-SCRIPT_NAME = "4-concurrent-test.py"
+TRADING_MODULE = "race_to_open"
 
 
 def is_frozen() -> bool:
@@ -25,11 +25,25 @@ def resource_path(relative: str) -> str:
     return os.path.join(base, relative)
 
 
-def build_command(frozen: bool, executable: str, script_path: str,
+def user_data_path(relative: str) -> str:
+    """Writable runtime data path (logs, state).
+
+    Frozen builds resolve relative to the working directory so files persist
+    outside PyInstaller's ephemeral _MEIPASS extraction folder (and inside the
+    installer's per-user WorkingDir). Source checkouts keep repo-root paths.
+    """
+    if is_frozen():
+        return os.path.join(os.getcwd(), relative)
+    return resource_path(relative)
+
+
+def build_command(frozen: bool, executable: str, target: str,
                   extra_args: list[str]) -> tuple[str, list[str]]:
     if frozen:
         return executable, [RUN_SCRIPT_FLAG, *extra_args]
-    return executable, [script_path, *extra_args]
+    if target.endswith(".py") or os.sep in target or "/" in target:
+        return executable, [target, *extra_args]
+    return executable, ["-m", target, *extra_args]
 
 
 def trading_script_args(argv: list[str]) -> list[str] | None:
@@ -47,11 +61,11 @@ def watcher_script_args(argv: list[str]) -> list[str] | None:
 
 
 def default_queue_state_path() -> str:
-    return resource_path("logs/queue-watch-state.json")
+    return user_data_path("logs/queue-watch-state.json")
 
 
 def default_queue_events_path(day=None) -> str:
     import datetime as dt
     if day is None:
         day = dt.date.today()
-    return resource_path(f"logs/queue-events-{day.isoformat()}.jsonl")
+    return user_data_path(f"logs/queue-events-{day.isoformat()}.jsonl")

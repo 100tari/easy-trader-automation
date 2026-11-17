@@ -1,16 +1,6 @@
-import importlib.util
-import os
 import unittest
 
-os.environ.setdefault("EASYTRADER_BEARER_TOKEN", "test-dummy-token")
-
-_spec = importlib.util.spec_from_file_location(
-    "concurrent_test_module",
-    os.path.join(os.path.dirname(os.path.abspath(__file__)), "4-concurrent-test.py"),
-)
-concurrent_test_module = importlib.util.module_from_spec(_spec)
-_spec.loader.exec_module(concurrent_test_module)
-classify_response = concurrent_test_module.classify_response
+from broker.orders import classify_response
 
 
 class TestClassifyResponse(unittest.TestCase):
