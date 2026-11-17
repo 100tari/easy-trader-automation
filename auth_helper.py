@@ -84,6 +84,27 @@ def save_token_to_env(token, account_idx=1):
     # Update current process environment as well
     os.environ[key_name] = token
 
+
+def save_cookie_to_env(cookie_str, account_idx=1):
+    """Saves or updates the EASYTRADER_LS_COOKIE_<account_idx> key in the .env file."""
+    env_lines = []
+    has_cookie = False
+    key_name = f"EASYTRADER_LS_COOKIE_{account_idx}"
+    val = f'"{cookie_str}"'
+    if os.path.exists(".env"):
+        with open(".env", "r") as f:
+            for line in f:
+                if line.strip().startswith(f"{key_name}="):
+                    env_lines.append(f"{key_name}={val}\n")
+                    has_cookie = True
+                else:
+                    env_lines.append(line)
+    if not has_cookie:
+        env_lines.append(f"{key_name}={val}\n")
+    with open(".env", "w") as f:
+        f.writelines(env_lines)
+    os.environ[key_name] = cookie_str
+
 async def get_token_via_browser(account_idx=1):
     """Launches Playwright headed browser to intercept the token from EasyTrader."""
     from playwright.async_api import async_playwright
@@ -138,11 +159,23 @@ async def get_token_via_browser(account_idx=1):
                 break
             await asyncio.sleep(0.5)
 
+        cookies = []
+        try:
+            cookies = await context.cookies()
+        except Exception:
+            pass
+
         await context.close()
         
         if token:
             print(f"[{account_idx}] Successfully intercepted a valid OIDC Bearer token!")
             save_token_to_env(token, account_idx)
+            if cookies:
+                et_cookies = [c for c in cookies if "easytrader.ir" in c.get("domain", "")]
+                if et_cookies:
+                    cookie_str = "; ".join(f"{c['name']}={c['value']}" for c in et_cookies)
+                    save_cookie_to_env(cookie_str, account_idx)
+                    print(f"[{account_idx}] Captured session cookies for Lightstreamer.")
             return token
         else:
             print(f"[{account_idx}] Error: Could not retrieve a valid token within the timeout.")

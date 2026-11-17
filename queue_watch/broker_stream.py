@@ -30,6 +30,17 @@ SYMBOL_FIELDS = [
 ]
 
 
+try:
+    import lightstreamer.client.ls_python_client_haxe as _haxe
+    _haxe.com_lightstreamer_internal__Constants_Constants_Fields_.TLCP_VERSION = "TLCP-2.1.0"
+    _haxe.com_lightstreamer_internal__Constants_Constants_Fields_.FULL_TLCP_VERSION = "TLCP-2.1.0.lightstreamer.com"
+    _haxe.com_lightstreamer_internal__Constants_Constants_Fields_.LS_LIB_NAME = "javascript_client"
+    _haxe.com_lightstreamer_internal__Constants_Constants_Fields_.LS_LIB_VERSION = "8.0.0"
+    _haxe.com_lightstreamer_internal__Constants_Constants_Fields_.LS_CID = "mgQkwtwdysogQz2BJ4Ji kOj2Bg"
+except Exception:
+    pass
+
+
 @dataclass
 class StreamAuth:
     server_url: str = "https://ls.easytrader.ir/"
@@ -118,7 +129,10 @@ class BrokerStreamFeed:
 
         if auth.cookie and hasattr(self.client, "addCookies"):
             try:
-                self.client.addCookies(auth.server_url, [auth.cookie])
+                from http.cookies import SimpleCookie
+                sc = SimpleCookie()
+                sc.load(auth.cookie)
+                self.client.addCookies(auth.server_url, sc)
             except Exception:
                 pass
 

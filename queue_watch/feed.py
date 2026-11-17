@@ -155,17 +155,20 @@ class BrokerRestFeed:
     def healthy(self) -> bool:
         return self._healthy
 
-    def _get_headers(self) -> dict:
+    def _get_headers(self, is_post: bool = False) -> dict:
         tok = self.token_reader(self.account)
         if not tok or not tok.strip():
             self._healthy = False
             raise FeedError("no token", status=401)
-        return build_headers(tok)
+        headers = build_headers(tok)
+        if not is_post:
+            headers.pop("content-type", None)
+        return headers
 
     async def book(self, key: WatchKey) -> Book:
         url = f"{self.base_url}/ms/api/MarketSheet/all/{key.isin}"
         try:
-            headers = self._get_headers()
+            headers = self._get_headers(is_post=False)
             payload = await _get_json(self.session, "GET", url, headers=headers)
             b = parse_rest_book(payload, self.clock())
             self._healthy = True
@@ -179,7 +182,7 @@ class BrokerRestFeed:
     async def totals(self, key: WatchKey) -> dict:
         url = f"{self.base_url}/ms/api/MarketSheet/sum/{key.isin}"
         try:
-            headers = self._get_headers()
+            headers = self._get_headers(is_post=False)
             payload = await _get_json(self.session, "GET", url, headers=headers)
             self._healthy = True
             return {
@@ -197,7 +200,7 @@ class BrokerRestFeed:
     async def limits(self, key: WatchKey) -> Limits:
         url = f"{self.base_url}/symbols/api/MarketData/symbol-info-data"
         try:
-            headers = self._get_headers()
+            headers = self._get_headers(is_post=True)
             payload = await _get_json(self.session, "POST", url, headers=headers, json_body={"isin": key.isin})
             try:
                 lim = parse_rest_limits(payload)
@@ -214,7 +217,7 @@ class BrokerRestFeed:
     async def orders(self) -> list[dict]:
         url = f"{self.base_url}/core/api/order"
         try:
-            headers = self._get_headers()
+            headers = self._get_headers(is_post=False)
             payload = await _get_json(self.session, "GET", url, headers=headers)
             self._healthy = True
             return payload.get("orders") or []

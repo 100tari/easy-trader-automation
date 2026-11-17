@@ -1,11 +1,13 @@
+import json
 import unittest
 from datetime import date, datetime
+from pathlib import Path
 
 from queue_watch.models import (
     Book, Level, Limits, Queue, Side, WatchKey, classify_state, detect_queue,
 )
 from queue_watch.parsers import (
-    group_history, parse_stream_book, parse_stream_limits,
+    group_history, parse_rest_book, parse_stream_book, parse_stream_limits,
     parse_tsetmc_book, parse_tsetmc_limits,
 )
 
@@ -338,6 +340,36 @@ class StreamLimitsTests(unittest.TestCase):
         f = self._sym()
         del f["max-valid-buy-volume"]
         self.assertIsNone(parse_stream_limits(f).max_buy_volume)
+
+
+class FixtureTests(unittest.TestCase):
+    def test_source_ts_14_digit_string(self):
+        want = datetime(2026, 11, 17, 12, 5, 32).timestamp()
+        self.assertEqual(parse_stream_book(_stream(timestamp="20261117120532"), 5.0).source_ts, want)
+
+    def test_parse_stream_book_from_fixture(self):
+        fixture_path = Path("fixtures/ls_bestlimit_sample.jsonl")
+        self.assertTrue(fixture_path.is_file(), "Fixture file must exist")
+        lines = fixture_path.read_text(encoding="utf-8").strip().splitlines()
+        self.assertGreater(len(lines), 0)
+        first_entry = json.loads(lines[0])
+        full_fields = first_entry.get("full", {})
+        book = parse_stream_book(full_fields, ts=100.0)
+        self.assertEqual(book.ts, 100.0)
+        self.assertIsNotNone(book.source_ts)
+        self.assertGreater(len(book.bids), 0)
+        self.assertGreater(len(book.asks), 0)
+
+    def test_parse_rest_book_from_fixture(self):
+        fixture_path = Path("fixtures/rest_marketsheet_sample.json")
+        self.assertTrue(fixture_path.is_file(), "Fixture file must exist")
+        data = json.loads(fixture_path.read_text(encoding="utf-8"))
+        book = parse_rest_book(data, ts=123.0)
+        self.assertEqual(book.ts, 123.0)
+        self.assertGreater(len(book.bids), 0)
+        self.assertGreater(len(book.asks), 0)
+        self.assertLessEqual(len(book.bids), 5)
+        self.assertLessEqual(len(book.asks), 5)
 
 
 if __name__ == "__main__":

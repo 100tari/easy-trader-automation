@@ -123,6 +123,9 @@ def _parse_source_ts(value, ts):
         elif isinstance(value, str) and value.strip():
             s = value.strip()
             digits = s.replace(":", "")
+            if digits.isdigit() and len(digits) == 14:
+                return _dt.datetime(int(digits[:4]), int(digits[4:6]), int(digits[6:8]),
+                                    int(digits[8:10]), int(digits[10:12]), int(digits[12:14])).timestamp()
             if (digits.isdigit() and len(digits) == 6
                     and (":" not in s or (len(s) == 8 and s[2] == ":" and s[5] == ":"))):
                 day = _dt.datetime.fromtimestamp(ts)
