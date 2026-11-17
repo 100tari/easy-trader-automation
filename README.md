@@ -169,21 +169,19 @@ Instead of editing `.env` and running the script from a terminal, you can use th
 
 It reads/writes the same `.env` file the CLI script uses, manages per-account login, and launches/monitors runs.
 
-## Running a Prebuilt Executable
+## Running a Prebuilt Executable or Windows Installer
 
-If you received a single-file build (`easytrader-race-to-open` on Linux,
-`easytrader-race-to-open.exe` on Windows — produced by
-`.github/workflows/build.yml`, see `build/` for how it's built) instead of
-a source checkout, no Python, `uv`, or `playwright install` step is
-needed — everything is bundled, including the Chromium browser used for
-login.
+GitHub Actions (`.github/workflows/build.yml`, scripts in `build/`) produces:
+- **Windows installer:** `easytrader-race-to-open-setup.exe` (Inno Setup 6 — per-user install by default without admin rights, Start Menu + optional Desktop shortcuts, Add/Remove Programs uninstaller). Build locally on Windows with Inno Setup 6+ via `pwsh build/build-installer.ps1`.
+- **Standalone portable executables:** `easytrader-race-to-open` (Linux) and `easytrader-race-to-open.exe` (Windows).
+
+No Python, `uv`, or `playwright install` step is needed — everything is bundled, including the Chromium browser used for login.
 
 A few things to expect:
 
-- **Place `.env` next to the executable** before running it (copy
-  `.env.example`, fill it in — see "Configuration" above). The app reads
-  and writes `.env`, `logs/`, and `profiles/` relative to wherever you run
-  the executable from, the same way it does when run from source.
+- **Where `.env`, `logs/`, and `profiles/` live:**
+  - **Windows installer:** Stored in `%LOCALAPPDATA%\EasyTrader` (seeded with `.env` from `.env.example` on first install, preserved across upgrades and uninstalls; accessible from Start Menu -> *EasyTrader Race-to-Open Data Folder*).
+  - **Portable executable:** Place `.env` next to the executable (copy `.env.example`, fill it in). The app reads and writes `.env`, `logs/`, and `profiles/` relative to its working directory.
 - **First launch is slower than normal.** Onefile PyInstaller builds
   re-extract themselves to a temporary directory on every run (this one is
   ~400MB, mostly the bundled Chromium) — a few seconds of delay before the

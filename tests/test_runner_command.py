@@ -1,9 +1,19 @@
+import datetime as dt
 import os
 import subprocess
 import sys
 import unittest
+from unittest import mock
 
-from gui.paths import TRADING_MODULE, build_command, resource_path, trading_script_args
+from gui.paths import (
+    TRADING_MODULE,
+    build_command,
+    default_queue_events_path,
+    default_queue_state_path,
+    resource_path,
+    trading_script_args,
+    user_data_path,
+)
 
 REPO = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 
@@ -44,6 +54,60 @@ class TestResourcePath(unittest.TestCase):
     def test_source_mode_points_at_repo_root(self):
         self.assertEqual(resource_path("gui/theme.qss"), os.path.join(REPO, "gui/theme.qss"))
         self.assertTrue(os.path.exists(resource_path("gui/theme.qss")))
+
+    def test_user_data_path_uses_cwd_when_frozen_not_meipass(self):
+        with (
+            mock.patch.object(sys, "frozen", True, create=True),
+            mock.patch.object(sys, "_MEIPASS", "/tmp/_MEI12345", create=True),
+            mock.patch("os.getcwd", return_value="/user/AppData/Local/EasyTrader"),
+        ):
+            self.assertEqual(
+                user_data_path("logs/queue-watch-state.json"),
+                os.path.join("/user/AppData/Local/EasyTrader", "logs/queue-watch-state.json"),
+            )
+            self.assertEqual(
+                default_queue_state_path(),
+                os.path.join("/user/AppData/Local/EasyTrader", "logs/queue-watch-state.json"),
+            )
+            self.assertEqual(
+                default_queue_events_path(dt.date(2026, 11, 18)),
+                os.path.join("/user/AppData/Local/EasyTrader", "logs/queue-events-2026-11-18.jsonl"),
+            )
+            self.assertNotIn("_MEI12345", default_queue_state_path())
+
+    def test_user_data_path_uses_repo_root_in_source_mode(self):
+        self.assertEqual(
+            default_queue_state_path(),
+            os.path.join(REPO, "logs/queue-watch-state.json"),
+        )
+
+
+class TestWindowsInstallerConfig(unittest.TestCase):
+    def test_inno_setup_script_and_workflow_wiring(self):
+        iss_path = os.path.join(REPO, "build", "installer.iss")
+        ps1_path = os.path.join(REPO, "build", "build-installer.ps1")
+        wf_path = os.path.join(REPO, ".github", "workflows", "build.yml")
+
+        self.assertTrue(os.path.isfile(iss_path), "build/installer.iss missing")
+        self.assertTrue(os.path.isfile(ps1_path), "build/build-installer.ps1 missing")
+
+        from pathlib import Path
+
+        iss = Path(iss_path).read_text(encoding="utf-8")
+        self.assertIn("OutputBaseFilename=easytrader-race-to-open-setup", iss)
+        self.assertIn("PrivilegesRequired=lowest", iss)
+        self.assertIn("easytrader-race-to-open.exe", iss)
+        self.assertIn(".env.example", iss)
+        self.assertIn("onlyifdoesntexist", iss)
+        self.assertIn("uninsneveruninstall", iss)
+        self.assertIn(r'WorkingDir: "{localappdata}\EasyTrader"', iss)
+
+        ps1 = Path(ps1_path).read_text(encoding="utf-8")
+        self.assertIn("installer.iss", ps1)
+
+        wf = Path(wf_path).read_text(encoding="utf-8")
+        self.assertIn("build/build-installer.ps1", wf)
+        self.assertIn("dist/easytrader-race-to-open-setup.exe", wf)
 
 
 class TestRunScriptEntrypoint(unittest.TestCase):

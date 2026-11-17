@@ -25,6 +25,18 @@ def resource_path(relative: str) -> str:
     return os.path.join(base, relative)
 
 
+def user_data_path(relative: str) -> str:
+    """Writable runtime data path (logs, state).
+
+    Frozen builds resolve relative to the working directory so files persist
+    outside PyInstaller's ephemeral _MEIPASS extraction folder (and inside the
+    installer's per-user WorkingDir). Source checkouts keep repo-root paths.
+    """
+    if is_frozen():
+        return os.path.join(os.getcwd(), relative)
+    return resource_path(relative)
+
+
 def build_command(frozen: bool, executable: str, target: str,
                   extra_args: list[str]) -> tuple[str, list[str]]:
     if frozen:
@@ -49,11 +61,11 @@ def watcher_script_args(argv: list[str]) -> list[str] | None:
 
 
 def default_queue_state_path() -> str:
-    return resource_path("logs/queue-watch-state.json")
+    return user_data_path("logs/queue-watch-state.json")
 
 
 def default_queue_events_path(day=None) -> str:
     import datetime as dt
     if day is None:
         day = dt.date.today()
-    return resource_path(f"logs/queue-events-{day.isoformat()}.jsonl")
+    return user_data_path(f"logs/queue-events-{day.isoformat()}.jsonl")

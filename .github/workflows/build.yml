@@ -25,10 +25,15 @@ jobs:
       - uses: actions/checkout@v4
       - uses: astral-sh/setup-uv@v3
       - run: pwsh build/build.ps1
+      - run: pwsh build/build-installer.ps1
       - uses: actions/upload-artifact@v4
         with:
           name: easytrader-windows
           path: dist/easytrader-race-to-open.exe
+      - uses: actions/upload-artifact@v4
+        with:
+          name: easytrader-windows-installer
+          path: dist/easytrader-race-to-open-setup.exe
 
   release:
     needs: [build-linux, build-windows]
