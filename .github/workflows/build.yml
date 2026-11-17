@@ -7,46 +7,69 @@ on:
       - "v*"
 
 jobs:
-  build-linux:
-    runs-on: ubuntu-latest
-    steps:
-      - uses: actions/checkout@v4
-      - uses: astral-sh/setup-uv@v3
-      - run: chmod +x build/build.sh
-      - run: ./build/build.sh
-      - uses: actions/upload-artifact@v4
-        with:
-          name: easytrader-linux
-          path: dist/easytrader-race-to-open
-
-  build-windows:
-    runs-on: windows-latest
-    steps:
-      - uses: actions/checkout@v4
-      - uses: astral-sh/setup-uv@v3
-      - run: pwsh build/build.ps1
-      - run: pwsh build/build-installer.ps1
-      - uses: actions/upload-artifact@v4
-        with:
-          name: easytrader-windows
-          path: dist/easytrader-race-to-open.exe
-      - uses: actions/upload-artifact@v4
-        with:
-          name: easytrader-windows-installer
-          path: dist/easytrader-race-to-open-setup.exe
-
-  release:
-    needs: [build-linux, build-windows]
+  prepare-release:
     if: startsWith(github.ref, 'refs/tags/v')
     runs-on: ubuntu-latest
     permissions:
       contents: write
     steps:
-      - uses: actions/download-artifact@v4
-        with:
-          path: artifacts
-          merge-multiple: true
-      - uses: softprops/action-gh-release@v2
-        with:
-          files: artifacts/*
+      - uses: actions/checkout@v4
+      - name: Ensure GitHub Release exists
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: |
+          if ! gh release view "${{ github.ref_name }}" >/dev/null 2>&1; then
+            gh release create "${{ github.ref_name }}" --title "${{ github.ref_name }}" --generate-notes
+          fi
 
+  build-linux:
+    needs: [prepare-release]
+    if: always() && (needs.prepare-release.result == 'success' || needs.prepare-release.result == 'skipped')
+    runs-on: ubuntu-latest
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/checkout@v4
+      - uses: astral-sh/setup-uv@v3
+      - run: chmod +x build/build.sh
+      - run: ./build/build.sh
+      - name: Upload Linux binary to GitHub Release
+        if: startsWith(github.ref, 'refs/tags/v')
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: gh release upload "${{ github.ref_name }}" dist/easytrader-race-to-open --clobber
+      - uses: actions/upload-artifact@v4
+        if: "!startsWith(github.ref, 'refs/tags/v')"
+        with:
+          name: easytrader-linux
+          path: dist/easytrader-race-to-open
+          retention-days: 1
+
+  build-windows:
+    needs: [prepare-release]
+    if: always() && (needs.prepare-release.result == 'success' || needs.prepare-release.result == 'skipped')
+    runs-on: windows-latest
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/checkout@v4
+      - uses: astral-sh/setup-uv@v3
+      - run: pwsh build/build.ps1
+      - run: pwsh build/build-installer.ps1
+      - name: Upload Windows binaries to GitHub Release
+        if: startsWith(github.ref, 'refs/tags/v')
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: gh release upload "${{ github.ref_name }}" dist/easytrader-race-to-open.exe dist/easytrader-race-to-open-setup.exe --clobber
+      - uses: actions/upload-artifact@v4
+        if: "!startsWith(github.ref, 'refs/tags/v')"
+        with:
+          name: easytrader-windows
+          path: dist/easytrader-race-to-open.exe
+          retention-days: 1
+      - uses: actions/upload-artifact@v4
+        if: "!startsWith(github.ref, 'refs/tags/v')"
+        with:
+          name: easytrader-windows-installer
+          path: dist/easytrader-race-to-open-setup.exe
+          retention-days: 1

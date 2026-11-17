@@ -104,10 +104,19 @@ class TestWindowsInstallerConfig(unittest.TestCase):
 
         ps1 = Path(ps1_path).read_text(encoding="utf-8")
         self.assertIn("installer.iss", ps1)
+        self.assertIn("$PSNativeCommandUseErrorActionPreference = $true", ps1)
+
+        build_ps1 = Path(os.path.join(REPO, "build", "build.ps1")).read_text(encoding="utf-8")
+        self.assertIn("$PSNativeCommandUseErrorActionPreference = $true", build_ps1)
+
+        pyver_path = os.path.join(REPO, ".python-version")
+        self.assertTrue(os.path.isfile(pyver_path), ".python-version missing")
+        self.assertEqual(Path(pyver_path).read_text(encoding="utf-8").strip(), "3.13")
 
         wf = Path(wf_path).read_text(encoding="utf-8")
         self.assertIn("build/build-installer.ps1", wf)
         self.assertIn("dist/easytrader-race-to-open-setup.exe", wf)
+        self.assertIn("gh release upload", wf)
 
 
 class TestRunScriptEntrypoint(unittest.TestCase):
