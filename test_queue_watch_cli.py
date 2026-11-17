@@ -10,17 +10,20 @@ from queue_watch.config import GlobalSettings, WatchSettings, globals_to_dict, w
 from queue_watch.feed import ReplayFeed
 from queue_watch.models import Book, Level, Limits, WatchKey
 from queue_watch.signals import SignalConfig
-from queue_watch.watcher import Event, Watcher, main, run_replay
+from queue_watch.cli import main, run_replay
+from queue_watch.trade import execute_watch_trade
+from queue_watch.watcher import Event, Watcher
 
 
 class TestCliImportAndHelp(unittest.TestCase):
     def test_help_exits_zero_without_qt(self):
-        # 1. --help exits 0
-        cmd = [sys.executable, "-m", "queue_watch.watcher", "--help"]
-        res = subprocess.run(cmd, capture_output=True, text=True)
-        self.assertEqual(res.returncode, 0)
-        self.assertIn("--state", res.stdout)
-        self.assertIn("--synthetic", res.stdout)
+        # 1. --help exits 0 (both `queue_watch` and `queue_watch.watcher`)
+        for mod in ("queue_watch", "queue_watch.watcher"):
+            cmd = [sys.executable, "-m", mod, "--help"]
+            res = subprocess.run(cmd, capture_output=True, text=True)
+            self.assertEqual(res.returncode, 0, res.stderr)
+            self.assertIn("--state", res.stdout)
+            self.assertIn("--synthetic", res.stdout)
 
         # 2. Importing queue_watch.watcher does not import PyQt6 or playwright
         check_code = (

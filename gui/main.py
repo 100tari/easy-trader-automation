@@ -23,7 +23,7 @@ def main():
 
     watcher_args = watcher_script_args(sys.argv)
     if watcher_args is not None:
-        from queue_watch.watcher import main as watcher_main
+        from queue_watch.cli import main as watcher_main
 
         sys.exit(watcher_main(watcher_args))
         return
