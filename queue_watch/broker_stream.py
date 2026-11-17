@@ -56,12 +56,14 @@ class _SubListener:
         isin: str,
         schema_fields: list[str],
         cache: dict[str, str],
-        on_update: Callable[[str], None],
+        on_update: Callable[[str, str], None],
+        kind: str = "book",
     ):
         self.isin = isin
         self.schema_fields = schema_fields
         self.cache = cache
         self.on_update = on_update
+        self.kind = kind
 
     def onItemUpdate(self, update: Any) -> None:
         changed = False
@@ -81,7 +83,7 @@ class _SubListener:
                     self.cache[f] = str(val)
                     changed = True
         if changed:
-            self.on_update(self.isin)
+            self.on_update(self.isin, self.kind)
 
 
 class _ClientStatusListener:
@@ -111,7 +113,10 @@ class BrokerStreamFeed:
 
         self._book_fields: dict[str, dict[str, str]] = {isin: {} for isin in self.isins}
         self._symbol_fields: dict[str, dict[str, str]] = {isin: {} for isin in self.isins}
-        self._last_update_ts: dict[str, float] = {}
+        # Separate freshness timestamps per feed kind: a symbol update must
+        # not refresh a stalled book's staleness clock (FEED-3).
+        self._book_ts: dict[str, float] = {}
+        self._symbol_ts: dict[str, float] = {}
         self._last_update_overall: float | None = None
         self._status: str = "DISCONNECTED"
 
@@ -150,7 +155,7 @@ class BrokerStreamFeed:
             book_sub.setDataAdapter("BESTLIMIT_ADAPTER")
             book_sub.setRequestedSnapshot("yes")
             book_sub.addListener(
-                _SubListener(isin, BOOK_FIELDS, self._book_fields[isin], self._record_update)
+                _SubListener(isin, BOOK_FIELDS, self._book_fields[isin], self._record_update, "book")
             )
             self.client.subscribe(book_sub)
 
@@ -158,13 +163,16 @@ class BrokerStreamFeed:
             sym_sub.setDataAdapter("RLC_ADAPTER")
             sym_sub.setRequestedSnapshot("yes")
             sym_sub.addListener(
-                _SubListener(isin, SYMBOL_FIELDS, self._symbol_fields[isin], self._record_update)
+                _SubListener(isin, SYMBOL_FIELDS, self._symbol_fields[isin], self._record_update, "symbol")
             )
             self.client.subscribe(sym_sub)
 
-    def _record_update(self, isin: str) -> None:
+    def _record_update(self, isin: str, kind: str) -> None:
         now = self.clock()
-        self._last_update_ts[isin] = now
+        if kind == "book":
+            self._book_ts[isin] = now
+        else:
+            self._symbol_ts[isin] = now
         self._last_update_overall = now
 
     def _on_status_change(self, status: str) -> None:
@@ -186,7 +194,7 @@ class BrokerStreamFeed:
         fields = self._book_fields.get(key.isin)
         if not fields:
             raise FeedError("no book yet")
-        last_ts = self._last_update_ts.get(key.isin)
+        last_ts = self._book_ts.get(key.isin)
         if last_ts is None or (self.clock() - last_ts > self.stale_after_s):
             raise FeedError("stream stale")
         try:
@@ -195,6 +203,13 @@ class BrokerStreamFeed:
             raise FeedError(f"incomplete: {e}")
 
     def limits(self, key: WatchKey) -> Limits:
+        # Do not serve cached limits from a disconnected or stale stream
+        # (FEED-4); require a live, fresh connection first.
+        if not self.healthy():
+            raise FeedError("stream not healthy")
+        last_ts = self._symbol_ts.get(key.isin)
+        if last_ts is None or (self.clock() - last_ts > self.stale_after_s):
+            raise FeedError("stream limits stale")
         fields = self._symbol_fields.get(key.isin)
         if not fields:
             raise FeedError("no limits yet")
