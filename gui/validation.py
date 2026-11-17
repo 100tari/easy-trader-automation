@@ -3,7 +3,7 @@
 
 def _valid_time(text: str) -> bool:
     """HH:MM[:SS[.fraction]] with in-range fields (same grammar as
-    _dt_today_at in 4-concurrent-test.py)."""
+    parse_time_today in race_to_open/scheduling.py)."""
     parts = text.strip().split(":")
     if len(parts) < 2 or len(parts) > 3:
         return False

@@ -1,17 +1,10 @@
 import asyncio
-import importlib.util
-import os
 import time
 import unittest
 
-os.environ.setdefault("EASYTRADER_BEARER_TOKEN", "test-dummy-token")
-
-_spec = importlib.util.spec_from_file_location(
-    "concurrent_test_module",
-    os.path.join(os.path.dirname(os.path.abspath(__file__)), "4-concurrent-test.py"),
-)
-m = importlib.util.module_from_spec(_spec)
-_spec.loader.exec_module(m)
+from broker.orders import NOT_YET_OPEN_MARKERS
+from race_to_open.config import RunConfig
+from race_to_open.runner import run_open_window
 
 
 class _FakeResponse:
@@ -43,7 +36,7 @@ class _FakePost:
             return _FakeResponse({"isSuccessful": True, "id": f"o{s.accepted}", "message": "", "omsError": None})
         return _FakeResponse({
             "isSuccessful": False, "id": "", "omsError": None,
-            "message": m.NOT_YET_OPEN_MARKERS[0],
+            "message": NOT_YET_OPEN_MARKERS[0],
         })
 
     async def __aexit__(self, *exc):
@@ -64,16 +57,12 @@ class _FakeSession:
 
 class TestOrderCapHolds(unittest.TestCase):
     def setUp(self):
-        self._orig = (m.ORDER_CAP, m.BASE_RATE_PER_SEC, m.PEAK_RATE_PER_SEC,
-                      m.TAIL_MIN_SECONDS, m.log_attempt)
-        m.ORDER_CAP = 8
-        m.BASE_RATE_PER_SEC = m.PEAK_RATE_PER_SEC = 100.0
-        m.TAIL_MIN_SECONDS = 1.0
-        m.log_attempt = lambda *a, **kw: None
-
-    def tearDown(self):
-        (m.ORDER_CAP, m.BASE_RATE_PER_SEC, m.PEAK_RATE_PER_SEC,
-         m.TAIL_MIN_SECONDS, m.log_attempt) = self._orig
+        self.cfg = RunConfig(
+            order_cap=8,
+            base_rate_per_sec=100.0,
+            peak_rate_per_sec=100.0,
+            tail_min_seconds=1.0,
+        )
 
     def test_cap_not_exceeded_with_high_rtt(self):
         # 200 ms RTT x 100 req/s would have put ~20 requests in flight before
@@ -84,7 +73,9 @@ class TestOrderCapHolds(unittest.TestCase):
             session = _FakeSession(0.2, open_event)
             orders = [{"price": 10, "quantity": 1, "side": 0, "symbolIsin": "X", "symbolName": "Y"}]
             now = time.time()
-            sent, accepted = await m.run_open_window(session, now, now, orders, [{}])
+            sent, accepted = await run_open_window(
+                session, now, now, orders, [{}], config=self.cfg, log_fn=lambda *a, **kw: None
+            )
             return session, sent, accepted
 
         session, sent, accepted = asyncio.run(go())
@@ -100,7 +91,11 @@ class TestOrderCapHolds(unittest.TestCase):
             session = _FakeSession(0.02, open_event)
             orders = [{"price": 10, "quantity": 1, "side": 0, "symbolIsin": "X", "symbolName": "Y"}]
             now = time.time()
-            task = asyncio.create_task(m.run_open_window(session, now, now + 0.5, orders, [{}]))
+            task = asyncio.create_task(
+                run_open_window(
+                    session, now, now + 0.5, orders, [{}], config=self.cfg, log_fn=lambda *a, **kw: None
+                )
+            )
             await asyncio.sleep(0.4)
             open_event.set()
             sent, accepted = await task

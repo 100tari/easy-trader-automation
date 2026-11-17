@@ -3,24 +3,29 @@ import subprocess
 import sys
 import unittest
 
-from gui.paths import build_command, resource_path, trading_script_args
+from gui.paths import TRADING_MODULE, build_command, resource_path, trading_script_args
 
 REPO = os.path.dirname(os.path.abspath(__file__))
 
 
 class TestBuildCommand(unittest.TestCase):
-    def test_source_mode_runs_script_with_given_interpreter(self):
-        prog, args = build_command(False, "/venv/bin/python", "/repo/4-concurrent-test.py", ["--now"])
+    def test_source_mode_runs_module_with_given_interpreter(self):
+        prog, args = build_command(False, "/venv/bin/python", TRADING_MODULE, ["--now"])
         self.assertEqual(prog, "/venv/bin/python")
-        self.assertEqual(args, ["/repo/4-concurrent-test.py", "--now"])
+        self.assertEqual(args, ["-m", "race_to_open", "--now"])
+
+    def test_source_mode_supports_explicit_script_path(self):
+        prog, args = build_command(False, "/venv/bin/python", "/repo/custom.py", ["--now"])
+        self.assertEqual(prog, "/venv/bin/python")
+        self.assertEqual(args, ["/repo/custom.py", "--now"])
 
     def test_frozen_mode_reinvokes_itself(self):
-        prog, args = build_command(True, "/opt/easytrader", "/tmp/_MEI/4-concurrent-test.py", ["--now"])
+        prog, args = build_command(True, "/opt/easytrader", TRADING_MODULE, ["--now"])
         self.assertEqual(prog, "/opt/easytrader")
         self.assertEqual(args, ["--run-trading-script", "--now"])
 
     def test_no_extra_args(self):
-        self.assertEqual(build_command(True, "x", "s.py", [])[1], ["--run-trading-script"])
+        self.assertEqual(build_command(True, "x", "race_to_open", [])[1], ["--run-trading-script"])
 
 
 class TestTradingScriptArgs(unittest.TestCase):
@@ -37,13 +42,13 @@ class TestTradingScriptArgs(unittest.TestCase):
 
 class TestResourcePath(unittest.TestCase):
     def test_source_mode_points_at_repo_root(self):
-        self.assertEqual(resource_path("4-concurrent-test.py"), os.path.join(REPO, "4-concurrent-test.py"))
-        self.assertTrue(os.path.exists(resource_path("4-concurrent-test.py")))
+        self.assertEqual(resource_path("gui/theme.qss"), os.path.join(REPO, "gui/theme.qss"))
+        self.assertTrue(os.path.exists(resource_path("gui/theme.qss")))
 
 
 class TestRunScriptEntrypoint(unittest.TestCase):
     def test_flag_runs_trading_script_cli(self):
-        # `gui.main --run-trading-script --help` must execute the real script's
+        # `gui.main --run-trading-script --help` must execute the real runner's
         # argparse (what the frozen exe does), not open the GUI.
         env = dict(os.environ, QT_QPA_PLATFORM="offscreen")
         res = subprocess.run(

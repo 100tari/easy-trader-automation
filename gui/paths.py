@@ -11,7 +11,7 @@ import sys
 
 RUN_SCRIPT_FLAG = "--run-trading-script"
 RUN_WATCHER_FLAG = "--run-watcher"
-SCRIPT_NAME = "4-concurrent-test.py"
+TRADING_MODULE = "race_to_open"
 
 
 def is_frozen() -> bool:
@@ -25,11 +25,13 @@ def resource_path(relative: str) -> str:
     return os.path.join(base, relative)
 
 
-def build_command(frozen: bool, executable: str, script_path: str,
+def build_command(frozen: bool, executable: str, target: str,
                   extra_args: list[str]) -> tuple[str, list[str]]:
     if frozen:
         return executable, [RUN_SCRIPT_FLAG, *extra_args]
-    return executable, [script_path, *extra_args]
+    if target.endswith(".py") or os.sep in target or "/" in target:
+        return executable, [target, *extra_args]
+    return executable, ["-m", target, *extra_args]
 
 
 def trading_script_args(argv: list[str]) -> list[str] | None:
