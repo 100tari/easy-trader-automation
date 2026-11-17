@@ -91,11 +91,42 @@ class AlertManager(QObject):
             pass
 
     def alarm_on_event(self, event_data: dict) -> None:
-        """Dispatch alarm and notification when alarm event is received."""
+        """Dispatch alarm and notification for alarm and critical events."""
         if self.muted:
             return
-        if event_data.get("event") == "alarm":
-            sym = event_data.get("symbol") or "Instrument"
-            reasons = ", ".join(event_data.get("payload", {}).get("reasons", []))
+        event = event_data.get("event")
+        sym = event_data.get("symbol") or "Instrument"
+        payload = event_data.get("payload", {}) or {}
+
+        if event == "alarm":
+            reasons = ", ".join(payload.get("reasons", []))
             self.play_alarm()
             self.notify("Queue Watch: Alarm", f"{sym} queue broke: {reasons}")
+        elif event == "stale":
+            age_s = payload.get("age_s", 0)
+            self.play_alarm()
+            self.notify(
+                "Queue Watch: Stale Feed",
+                f"{sym} data stale for {age_s:.0f}s",
+            )
+        elif event == "token_warning":
+            acct = payload.get("account", "?")
+            reason = payload.get("reason", "")
+            self.play_alarm()
+            self.notify(
+                "Queue Watch: Token Warning",
+                f"Account {acct}: {reason}",
+            )
+        elif event == "trade_blocked":
+            reason = payload.get("reason", "")
+            self.play_alarm()
+            self.notify(
+                "Queue Watch: Trade Blocked",
+                f"{sym}: {reason}",
+            )
+        elif event == "order_status" and payload.get("error"):
+            self.play_alarm()
+            self.notify(
+                "Queue Watch: Order Error",
+                f"{sym}: {payload.get('error')}",
+            )
