@@ -180,3 +180,29 @@ class TestQueueWatchPanel(unittest.TestCase):
             self.assertTrue(panel.warning_banner.isVisible())
             self.assertIn("exceeds", panel.warning_banner.text().lower())
 
+    def test_edit_dialog_symbol_change_clears_resolved_identity(self):
+        # GUI-9: changing the symbol in the edit dialog must invalidate the
+        # resolved ISIN/insCode/name until a new Lookup is performed.
+        from gui.panels.queue_watch_panel import WatchEditDialog
+        from queue_watch.config import WatchSettings, SignalConfig
+
+        w = WatchSettings(
+            "w1", "خزامیا", "IRO1ZMYD0001", "123", "زامیاد",
+            queue_side="sell", action="sell",
+            signals=SignalConfig(drop_from_peak_pct=50.0, confirm_polls=1),
+            qty_mode="shares", qty_value=50_000, holding=100_000, max_order=50_000, account=1,
+            armed=False,
+        )
+        dlg = WatchEditDialog(watch=w)
+
+        # Initially the resolved identity is present
+        self.assertEqual(dlg.isin_edit.text(), "IRO1ZMYD0001")
+        self.assertEqual(dlg.ins_code_edit.text(), "123")
+        self.assertEqual(dlg.name_edit.text(), "زامیاد")
+
+        # Change the symbol -> resolved identity must be cleared
+        dlg.symbol_edit.setText("فولاد")
+        self.assertEqual(dlg.isin_edit.text(), "")
+        self.assertEqual(dlg.ins_code_edit.text(), "")
+        self.assertEqual(dlg.name_edit.text(), "")
+

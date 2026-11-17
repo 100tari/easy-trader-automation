@@ -80,6 +80,9 @@ class WatchEditDialog(QDialog):
         self.symbol_edit = QLineEdit(self.watch.symbol, self)
         self.resolve_btn = QPushButton("Lookup", self)
         self.resolve_btn.clicked.connect(self._lookup_symbol)
+        # Changing the symbol invalidates the resolved ISIN/insCode/name
+        # until a new Lookup is performed (GUI-9).
+        self.symbol_edit.textChanged.connect(self._clear_resolved_identity)
         sym_row.addWidget(self.symbol_edit)
         sym_row.addWidget(self.resolve_btn)
         form.addRow("Symbol:", sym_row)
@@ -169,6 +172,17 @@ class WatchEditDialog(QDialog):
             self.isin_edit.setText(res.get("symbolIsin", ""))
             self.name_edit.setText(res.get("symbolName", ""))
             self.ins_code_edit.setText(res.get("insCode", ""))
+
+    def _clear_resolved_identity(self) -> None:
+        """Clear resolved ISIN/insCode/name when the symbol changes.
+
+        The user must press Lookup again to re-resolve; otherwise the
+        edited symbol would be paired with a stale (different instrument's)
+        identity (GUI-9).
+        """
+        self.isin_edit.setText("")
+        self.ins_code_edit.setText("")
+        self.name_edit.setText("")
 
     def _on_save(self) -> None:
         self.watch.symbol = self.symbol_edit.text().strip()
