@@ -528,21 +528,40 @@ async def run_open_window(session, ramp_epoch, target_epoch, orders, headers_lis
     pending = set()  # in-flight asyncio.Task objects not yet reaped
 
     next_send = time.perf_counter()
+    send_end_passed = False
+    scheduling_stopped = False
 
     async def _tracked_send(idx, label, wall_send_time, t0_perf, order_spec, headers, delay=0.0):
         if delay > 0:
             await asyncio.sleep(delay)
             wall_send_time = time.time()
             t0_perf = time.perf_counter()
+        if idx not in active_accounts:
+            # The account was disabled (cap/breaker) while this task waited
+            # out its stagger delay: do not issue a late POST.
+            return idx, label, wall_send_time, t0_perf, None, None
+        if send_end_passed:
+            # SEND_END_TIME passed while this task waited: do not issue a
+            # late POST past the configured hard stop.
+            return idx, label, wall_send_time, t0_perf, None, None
         status, data = await send_order(session, order_spec, headers, label)
         return idx, label, wall_send_time, t0_perf, status, data
 
     async def _process(idx, label, wall_send_time, t0_perf, status, data):
         nonlocal latest_rtt
+        if status is None:
+            # Send was skipped because the account was disabled while the
+            # stagger-delayed task was waiting. Nothing was transmitted.
+            return
         rtt = time.perf_counter() - t0_perf
         latest_rtt = rtt
-        in_flight[idx] -= 1
         classification = classify_response(status, data)
+        if classification not in ("network_error", "unknown"):
+            # Definitive outcome (accepted / real_failure / not_yet_open):
+            # free the in-flight slot. For network_error / unknown the order
+            # may still have been accepted by the broker, so keep the
+            # reservation and never let a new send reuse the slot.
+            in_flight[idx] -= 1
 
         if classification == "accepted":
             accepted_counts[idx] += 1
@@ -589,11 +608,24 @@ async def run_open_window(session, ramp_epoch, target_epoch, orders, headers_lis
         past_tail = now_wall >= target_epoch + tail
 
         stop_reason = send_stop_reason(now_wall, sent_count, SEND_END_EPOCH, MAX_SENDS)
-        if stop_reason and active_accounts:
+        if stop_reason:
             print(f"Stop condition ({stop_reason}) reached — no longer scheduling new sends.")
-            active_accounts.clear()
+            if stop_reason == "end time":
+                # Cancel in-flight stagger tasks: they must not send past the
+                # configured hard stop. MAX_SENDS intentionally lets this
+                # tick's in-flight stagger tasks complete.
+                send_end_passed = True
+                active_accounts.clear()
+            elif stop_reason == "max sends":
+                # Stop scheduling new ticks, but let in-flight stagger tasks
+                # complete (stagger timing depends on this).
+                scheduling_stopped = True
+            else:
+                # Per-account breaker / cap: already removed the account from
+                # active_accounts on response processing.
+                active_accounts.clear()
 
-        if past_tail or not active_accounts:
+        if past_tail or not active_accounts or scheduling_stopped:
             if past_tail and active_accounts:
                 print(f"Tail window elapsed ({tail:.2f}s past target) — no longer scheduling new sends.")
                 active_accounts.clear()

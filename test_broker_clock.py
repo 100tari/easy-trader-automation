@@ -33,6 +33,7 @@ class TestSntpUnpacking(unittest.TestCase):
         frac = int(0.5 * (2**32))
         pkt = bytearray(48)
         pkt[0] = 0x1C  # LI=0, VN=3, Mode=4 (server)
+        pkt[1] = 1  # stratum=1 (synchronized server, not Kiss-o'-Death)
         pkt[40:48] = struct.pack("!II", secs, frac)
         mock_sock.recvfrom.return_value = (bytes(pkt), ("1.2.3.4", 123))
 

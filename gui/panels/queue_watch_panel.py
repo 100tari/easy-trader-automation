@@ -37,6 +37,7 @@ from queue_watch.config import (
     globals_from_dict,
     globals_to_dict,
     resolved_quantity,
+    strip_runtime,
     validate_all,
     validate_watch,
     watch_from_dict,
@@ -482,6 +483,8 @@ class QueueWatchPanel(QWidget):
 
         try:
             raw = json.loads(target_path.read_text(encoding="utf-8"))
+            # Arm state does not survive app restarts; require manual re-arm.
+            raw = strip_runtime(raw)
             g = globals_from_dict(raw.get("globals", {}))
             self.dry_run_cb.setChecked(g.dry_run)
             self.session_start_edit.setTime(QTime.fromString(g.session_start, "HH:mm:ss"))

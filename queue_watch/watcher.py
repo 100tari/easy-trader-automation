@@ -59,6 +59,7 @@ class Watcher:
         rest_feed: BrokerRestFeed | None = None,
         clock: Callable[[], float] = time.time,
         sleep: Callable[[float], Any] = asyncio.sleep,
+        state_path: str | None = None,
     ):
         self.settings = copy.deepcopy(settings)
         self.watches = [copy.deepcopy(w) for w in watches]
@@ -70,6 +71,16 @@ class Watcher:
         self.rest_feed = rest_feed
         self.clock = clock
         self.sleep = sleep
+        self._state_path = Path(state_path) if state_path else None
+        # Snapshot the mtime at construction so only changes made *after* the
+        # watcher started (e.g. GUI Disarm / dry-run toggles) trigger a reload.
+        # This preserves in-memory arming done by main() (synthetic/replay
+        # modes arm watches after reading disk) while still honoring external
+        # state-file edits during a live run.
+        try:
+            self._state_mtime = self._state_path.stat().st_mtime if self._state_path else 0.0
+        except OSError:
+            self._state_mtime = 0.0
 
         self._engines: dict[str, WatchEngine] = {}
         self._armed: dict[str, bool] = {}
@@ -96,6 +107,68 @@ class Watcher:
             self._armed[w.id] = bool(w.armed)
             self._last_state[w.id] = engine.state.value
 
+    def reload_state_if_changed(self) -> None:
+        """Reload settings/watches from the state file if it has changed.
+
+        Lets the GUI (or any external writer) disarm watches, toggle
+        dry-run, add or delete watches while the watcher process is running.
+        Reads are mtime-gated so an unchanged file costs only a stat call.
+        """
+        if self._state_path is None or not self._state_path.is_file():
+            return
+        try:
+            mtime = self._state_path.stat().st_mtime
+        except OSError:
+            return
+        if mtime == self._state_mtime:
+            return
+        self._state_mtime = mtime
+        try:
+            raw = json.loads(self._state_path.read_text(encoding="utf-8"))
+        except Exception:
+            return
+        try:
+            new_globals = globals_from_dict(raw.get("globals", {}))
+            new_watches = [watch_from_dict(w) for w in raw.get("watches", [])]
+        except Exception:
+            return
+
+        # Apply global settings (dry_run, session times). read at execution
+        # time via self.settings, so toggling dry_run takes effect immediately.
+        self.settings = copy.deepcopy(new_globals)
+
+        # Reconcile armed state per watch. Preserve existing engines for
+        # watches that still exist; create engines for new watches; drop
+        # engines for deleted watches.
+        new_by_id = {w.id: w for w in new_watches}
+        keep_ids = set(self._engines) & set(new_by_id)
+        new_ids = set(new_by_id) - set(self._engines)
+        dead_ids = set(self._engines) - set(new_by_id)
+
+        for wid in dead_ids:
+            self._engines.pop(wid, None)
+            self._armed.pop(wid, None)
+            self._last_state.pop(wid, None)
+
+        self.watches = [new_by_id[wid] for wid in keep_ids] + [new_by_id[wid] for wid in new_ids]
+        for wid in new_ids:
+            w = new_by_id[wid]
+            side = Side.BUY if w.queue_side.lower() == "buy" else Side.SELL
+            engine = WatchEngine(
+                watch_id=w.id,
+                queue_side=side,
+                signals=w.signals,
+                max_poll_age_s=self.settings.max_poll_age_s,
+                session_start=self.settings.session_start,
+                session_end=self.settings.session_end,
+                notify_on_form=w.notify_on_form,
+            )
+            self._engines[wid] = engine
+            self._last_state[wid] = engine.state.value
+
+        for w in self.watches:
+            self._armed[w.id] = bool(w.armed)
+
     def is_armed(self, watch_id: str) -> bool:
         return self._armed.get(watch_id, False)
 
@@ -112,6 +185,7 @@ class Watcher:
 
     async def cycle(self) -> None:
         """One round of concurrent book polling, engine stepping, and event dispatch."""
+        self.reload_state_if_changed()
         armed_watches = [w for w in self.watches if self._armed.get(w.id, False)]
         if not armed_watches:
             return
@@ -590,6 +664,7 @@ def main(argv: list[str] | None = None) -> int:
             on_event=_append_event,
             token_reader=lambda acc: _make_synthetic_jwt(feed.now + 86400),
             clock=lambda: feed.now,
+            state_path=args.state,
         )
         return asyncio.run(run_replay(watcher, feed, keys, args.replay_speed))
 
@@ -627,6 +702,7 @@ def main(argv: list[str] | None = None) -> int:
             on_event=_append_event,
             token_reader=lambda acc: _make_synthetic_jwt(feed.now + 86400),
             clock=lambda: feed.now,
+            state_path=args.state,
         )
         return asyncio.run(run_replay(watcher, feed, keys, args.replay_speed))
 
@@ -673,6 +749,7 @@ def main(argv: list[str] | None = None) -> int:
                 session=session,
                 token_reader=lambda n: read_token(n, args.env),
                 rest_feed=rest_feed,
+                state_path=args.state,
             )
 
             stop_event = asyncio.Event()

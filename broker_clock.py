@@ -39,8 +39,27 @@ def query_sntp(host: str, port: int = 123, timeout: float = 1.5) -> tuple[float,
     if len(resp) < 48:
         raise ValueError(f"Truncated NTP response ({len(resp)} bytes)")
 
-    # Transmit timestamp is 8 bytes at offset 40: uint32 seconds, uint32 fraction
+    # Validate the NTP header before trusting the transmit timestamp.
+    # First byte: leap indicator (2 bits) | version (3 bits) | mode (3 bits).
+    first = resp[0]
+    li = (first >> 6) & 0x3
+    vn = (first >> 3) & 0x7
+    mode = first & 0x7
+    stratum = resp[1]
+    if li == 3:
+        raise ValueError(f"NTP alarm condition (LI=3) from {host}")
+    if stratum == 0:
+        raise ValueError(f"NTP unsynchronized (stratum=0, Kiss-o'-Death) from {host}")
+    if mode != 4:
+        raise ValueError(f"NTP unexpected mode={mode} from {host}")
+    if vn < 3 or vn > 4:
+        raise ValueError(f"NTP unsupported version={vn} from {host}")
+
+    # Transmit timestamp is 8 bytes at offset 40: uint32 seconds, uint32 fraction.
     secs, frac = struct.unpack("!II", resp[40:48])
+    if secs == 0 and frac == 0:
+        raise ValueError(f"NTP zero transmit timestamp from {host}")
+
     ntp_ts = (secs - NTP_DELTA) + (frac / 2**32)
     estimated_local_mid = (t0 + t1) / 2.0
     offset = ntp_ts - estimated_local_mid
