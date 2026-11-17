@@ -206,6 +206,31 @@ class TestTask25BoundedResolverAndIdentity(unittest.TestCase):
             self.assertNotIn("symbolName", orders[0])
             self.assertEqual(pw.get_range(), (None, None))
 
+    def test_symbol_edit_and_restore_triggers_fresh_resolution(self):
+        # Regression 3: editing text clears identity immediately, so restoring
+        # the same normalized symbol before debounce fires must still re-resolve
+        # instead of being skipped by stale _last_requested.
+        pool = _FakePool()
+        with mock.patch.object(orders_panel, "POOL", pool):
+            panel = OrdersPanel([{
+                "symbol": "وبملت",
+                "symbolName": "بانک ملت",
+                "symbolIsin": "IRO1BMLT0001",
+                "price": 1500,
+                "quantity": 100,
+                "side": 0,
+            }])
+            self.assertEqual(len(pool.tasks), 1)
+            sym = panel.table.cellWidget(0, 0)
+
+            # Edit and restore the same symbol before debounce fires
+            sym.setText("وبمل")
+            sym.setText("وبملت")
+            sym._debounce_timer.stop()
+            sym._debounce_timer.timeout.emit()
+
+            self.assertEqual(len(pool.tasks), 2, "restored symbol must re-trigger resolution after identity clear")
+
     def test_fetch_uses_bounded_cdn_search_and_info_without_pytse(self):
         # Task 25 / GUI-3: _fetch_tse_ticker must use bounded requests.get to
         # cdn.tsetmc.com GetInstrumentSearch + GetInstrumentInfo (timeout=4, no proxy)

@@ -301,7 +301,7 @@ class OrdersPanel(QWidget):
         debounce_timer.timeout.connect(lambda inp=sym_input: self._trigger_symbol_resolution_for_input(inp))
         sym_input._debounce_timer = debounce_timer
         sym_input.textChanged.connect(
-            lambda _, rid=row_id, tmr=debounce_timer: self._on_symbol_text_changed(rid, tmr)
+            lambda text, rid=row_id, tmr=debounce_timer: self._on_symbol_text_changed(rid, text, tmr)
         )
         sym_input.editingFinished.connect(lambda inp=sym_input: self._trigger_symbol_resolution_for_input(inp))
 
@@ -324,8 +324,12 @@ class OrdersPanel(QWidget):
                     return r
         return -1
 
-    def _on_symbol_text_changed(self, row_id: int, debounce_timer: QTimer) -> None:
-        """Immediately clear resolved identity on any symbol edit (Task 25 / GUI-1)."""
+    def _on_symbol_text_changed(self, row_id: int, text: str, debounce_timer: QTimer) -> None:
+        """Immediately clear resolved identity when normalized symbol changes (Task 25 / GUI-1)."""
+        if normalize_symbol(text) == self._last_requested.get(row_id):
+            return
+        self._cancel_resolver_for_row(row_id)
+        self._last_requested.pop(row_id, None)
         self._clear_instrument_identity(row_id)
         debounce_timer.start()
 
