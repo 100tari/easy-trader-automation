@@ -3,6 +3,7 @@ import copy
 import json
 import os
 from pathlib import Path
+import threading
 import time
 from typing import Any
 
@@ -27,8 +28,9 @@ from PyQt6.QtWidgets import (
     QWidget,
 )
 
-from gui.panels.orders_panel import resolve_tse_ticker_cancellable
+from gui.panels.orders_panel import normalize_symbol
 from gui.paths import default_queue_events_path, default_queue_state_path
+from gui.tse_pool import POOL, SymbolResolveTask
 from gui.watcher_runner import WatcherRunner
 from queue_watch.tokens import read_token, token_valid_for
 from queue_watch.config import (
@@ -70,6 +72,7 @@ class WatchEditDialog(QDialog):
         self.setWindowTitle("Edit Queue Watch" if watch else "Add Queue Watch")
         self.setModal(True)
         self.watch = copy.deepcopy(watch) if watch else WatchSettings(id=f"w_{int(time.time()*1000)%100000}")
+        self._lookup_cancel: threading.Event | None = None
         self._init_ui()
 
     def _init_ui(self) -> None:
@@ -164,15 +167,39 @@ class WatchEditDialog(QDialog):
         btn_box.addWidget(self.save_btn)
         layout.addLayout(btn_box)
 
+    def _cancel_lookup(self) -> None:
+        if self._lookup_cancel is not None:
+            self._lookup_cancel.set()
+            self._lookup_cancel = None
+
     def _lookup_symbol(self) -> None:
         sym = self.symbol_edit.text().strip()
         if not sym:
             return
-        res = resolve_tse_ticker_cancellable(sym)
-        if res:
-            self.isin_edit.setText(res.get("symbolIsin", ""))
-            self.name_edit.setText(res.get("symbolName", ""))
-            self.ins_code_edit.setText(res.get("insCode", ""))
+        self._cancel_lookup()
+        cancel_ev = threading.Event()
+        self._lookup_cancel = cancel_ev
+        self.resolve_btn.setEnabled(False)
+        task = SymbolResolveTask(
+            0, sym, cancel_ev,
+            on_resolved=self._on_symbol_resolved,
+            on_failed=self._on_symbol_failed,
+        )
+        POOL.start(task)
+
+    def _on_symbol_resolved(self, _row_id: int, symbol: str, res: dict) -> None:
+        self._lookup_cancel = None
+        self.resolve_btn.setEnabled(True)
+        if normalize_symbol(self.symbol_edit.text()) != normalize_symbol(symbol):
+            return
+        self.isin_edit.setText(res.get("symbolIsin", ""))
+        self.name_edit.setText(res.get("symbolName", ""))
+        self.ins_code_edit.setText(res.get("insCode", ""))
+
+    def _on_symbol_failed(self, _row_id: int, _symbol: str, error_msg: str) -> None:
+        self._lookup_cancel = None
+        self.resolve_btn.setEnabled(True)
+        self.name_edit.setToolTip(f"TSE lookup: {error_msg}")
 
     def _clear_resolved_identity(self) -> None:
         """Clear resolved ISIN/insCode/name when the symbol changes.
@@ -181,9 +208,15 @@ class WatchEditDialog(QDialog):
         edited symbol would be paired with a stale (different instrument's)
         identity (GUI-9).
         """
+        self._cancel_lookup()
+        self.resolve_btn.setEnabled(True)
         self.isin_edit.setText("")
         self.ins_code_edit.setText("")
         self.name_edit.setText("")
+
+    def done(self, result: int) -> None:
+        self._cancel_lookup()
+        super().done(result)
 
     def _on_save(self) -> None:
         self.watch.symbol = self.symbol_edit.text().strip()

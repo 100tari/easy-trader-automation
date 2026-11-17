@@ -305,3 +305,20 @@ class TestQueueWatchPanel(unittest.TestCase):
         self.assertEqual(saved.min_queue_shares, 100)
         self.assertEqual(saved.reference_size, 10_000)
 
+    def test_edit_dialog_lookup_uses_background_pool(self):
+        # GUI-14: WatchEditDialog Lookup must not block the GUI thread with
+        # synchronous resolution; it must dispatch to POOL via SymbolResolveTask.
+        from gui.panels.queue_watch_panel import WatchEditDialog
+        from gui.tse_pool import SymbolResolveTask
+        from unittest import mock
+
+        dlg = WatchEditDialog()
+        dlg.symbol_edit.setText("فولاد")
+
+        with mock.patch("gui.panels.queue_watch_panel.POOL.start") as mock_start:
+            dlg._lookup_symbol()
+            mock_start.assert_called_once()
+            task = mock_start.call_args[0][0]
+            self.assertIsInstance(task, SymbolResolveTask)
+            self.assertEqual(task.symbol, "فولاد")
+
