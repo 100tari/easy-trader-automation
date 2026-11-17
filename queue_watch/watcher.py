@@ -87,7 +87,9 @@ class Watcher:
         self._last_status_ts: dict[str, float] = {}
         self._last_state: dict[str, str] = {}
         self._last_source: dict[str, str] = {}
-        self._limits_cache: dict[WatchKey, Limits] = {}
+        # (Limits, fetch_ts). Stale entries are refetched each cycle so price
+        # bands, broker maximums and instrument state never freeze forever.
+        self._limits_cache: dict[WatchKey, tuple[Limits, float]] = {}
         self._unhealthy_since: dict[str, float | None] = {}
         self._stale_emitted: dict[str, bool] = {}
         self._last_keep_warm_ts: float = 0.0
@@ -190,24 +192,33 @@ class Watcher:
         if not armed_watches:
             return
 
-        now = self.clock()
+        loop_now = self.clock()
         distinct_keys = {WatchKey(w.isin, w.ins_code) for w in armed_watches}
 
-        # Keep-warm HEAD every 20s if live session is present and at least one armed watch has trade action
+        # Keep-warm HEAD every 20s if live session is present and at least one
+        # armed watch has trade action.
         if (
             not self.settings.dry_run
             and self.session is not None
             and any(w.action in ("sell", "buy") for w in armed_watches)
         ):
-            if now - self._last_keep_warm_ts >= 20.0:
-                self._last_keep_warm_ts = now
+            if loop_now - self._last_keep_warm_ts >= 20.0:
+                self._last_keep_warm_ts = loop_now
                 try:
                     await self.session.head(order_url())
                 except Exception:
                     pass
 
-        # 1. Fetch missing limits concurrently and cache valid responses
-        missing_keys = [k for k in distinct_keys if k not in self._limits_cache]
+        # 1. Fetch missing or stale limits concurrently and cache valid responses.
+        # A cached limit is refetched once it is older than max_poll_age_s so
+        # price bands, broker maximums and instrument state never freeze forever.
+        limits_now = self.clock()
+        ttl = self.settings.max_poll_age_s
+        missing_keys = [
+            k for k in distinct_keys
+            if k not in self._limits_cache
+            or (limits_now - self._limits_cache[k][1]) > ttl
+        ]
         if missing_keys:
             async def _fetch_limit(k: WatchKey):
                 try:
@@ -219,7 +230,7 @@ class Watcher:
             lim_results = await asyncio.gather(*[_fetch_limit(k) for k in missing_keys])
             for k, lim in lim_results:
                 if lim is not None:
-                    self._limits_cache[k] = lim
+                    self._limits_cache[k] = (lim, limits_now)
 
         # 2. Fetch books concurrently, tracking source per fetch
         async def _fetch_book(k: WatchKey):
@@ -240,12 +251,17 @@ class Watcher:
             sources[k] = src
             errors[k] = err
 
+        # Fresh clock sampled after all awaited fetches so freshness, token
+        # validity and trade authorization are not decided on a stale value.
+        now = self.clock()
+
         # 3. Step engines and dispatch events
         for w in armed_watches:
             k = WatchKey(w.isin, w.ins_code)
             b = books.get(k)
             err = errors.get(k)
-            lim = self._limits_cache.get(k)
+            cached = self._limits_cache.get(k)
+            lim = cached[0] if cached else None
             current_source = sources.get(k, "")
 
             engine = self._engines[w.id]

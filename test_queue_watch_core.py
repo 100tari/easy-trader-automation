@@ -274,7 +274,7 @@ class TestWatcherCore(unittest.IsolatedAsyncioTestCase):
         # Cycle 3: feed limits broken, but cache satisfies it
         feed.limits_dict["ISIN1"] = FeedError("limits down again")
         await watcher.cycle()
-        self.assertEqual(watcher._limits_cache[WatchKey("ISIN1", "INS1")], self.lim)
+        self.assertEqual(watcher._limits_cache[WatchKey("ISIN1", "INS1")][0], self.lim)
 
     async def test_unarmed_watches_ignored(self):
         w_unarmed = self._make_watch(wid="w1", isin="ISIN1", ins="INS1", armed=False)
