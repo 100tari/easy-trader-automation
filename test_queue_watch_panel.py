@@ -154,6 +154,29 @@ class TestQueueWatchPanel(unittest.TestCase):
                 self.assertTrue(w.armed)
                 self.assertGreater(w.arm_id, 0)
 
+    def test_arm_trade_watch_rejected_when_token_invalid_or_expired(self):
+        # GUI-15: Arming a live trade watch must verify that the target account
+        # has a valid session token, rejecting arming if the token is missing or expired.
+        from unittest import mock
+        with tempfile.TemporaryDirectory() as td:
+            non_existent = Path(td) / "missing_state.json"
+            panel = QueueWatchPanel(state_path=str(non_existent))
+            w = WatchSettings("w1", "خزامیا", "IRO1ZMYD0001", "123", "زامیاد",
+                              queue_side="sell", action="sell", qty_mode="shares",
+                              qty_value=50_000, holding=50_000, max_order=50_000,
+                              account=2, armed=False)
+            panel.watches = [w]
+            panel.render_table()
+
+            # Mock token validation returning False (expired / missing)
+            with mock.patch("gui.panels.queue_watch_panel.token_valid_for", return_value=False), \
+                 mock.patch("PyQt6.QtWidgets.QMessageBox.warning") as mock_warn:
+                cb = panel.get_arm_checkbox(0)
+                cb.setChecked(True)
+                mock_warn.assert_called_once()
+                self.assertFalse(w.armed, "watch must not be armed with invalid token")
+                self.assertFalse(cb.isChecked(), "checkbox must be unchecked")
+
     def test_arm_toggle_alarm_action_needs_no_dialog(self):
         from unittest import mock
         with tempfile.TemporaryDirectory() as td:

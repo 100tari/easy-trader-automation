@@ -30,6 +30,7 @@ from PyQt6.QtWidgets import (
 from gui.panels.orders_panel import resolve_tse_ticker_cancellable
 from gui.paths import default_queue_events_path, default_queue_state_path
 from gui.watcher_runner import WatcherRunner
+from queue_watch.tokens import read_token, token_valid_for
 from queue_watch.config import (
     GlobalSettings,
     WatchSettings,
@@ -415,6 +416,21 @@ class QueueWatchPanel(QWidget):
                 return
 
             if w.action in ("sell", "buy"):
+                tok = read_token(w.account)
+                if not token_valid_for(tok, seconds=60.0, now=time.time()):
+                    QMessageBox.warning(
+                        self,
+                        "Authentication Required",
+                        f"Account #{w.account} has no valid session token (missing or expires in <60s).\n\n"
+                        f"Please log in to Account #{w.account} on the Accounts tab before arming a trade watch.",
+                    )
+                    cb = self.get_arm_checkbox(row)
+                    if cb:
+                        cb.blockSignals(True)
+                        cb.setChecked(False)
+                        cb.blockSignals(False)
+                    return
+
                 if not self._confirm_arm_trade(w):
                     cb = self.get_arm_checkbox(row)
                     if cb:
