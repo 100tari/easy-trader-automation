@@ -1,7 +1,7 @@
 import os
 import sys
 
-from gui.paths import SCRIPT_NAME, resource_path, trading_script_args
+from gui.paths import SCRIPT_NAME, resource_path, trading_script_args, watcher_script_args
 
 
 def run_trading_script(extra_args: list[str]) -> None:
@@ -24,6 +24,13 @@ def main():
     script_args = trading_script_args(sys.argv)
     if script_args is not None:
         run_trading_script(script_args)
+        return
+
+    watcher_args = watcher_script_args(sys.argv)
+    if watcher_args is not None:
+        from queue_watch.watcher import main as watcher_main
+
+        sys.exit(watcher_main(watcher_args))
         return
 
     from PyQt6.QtWidgets import QApplication

@@ -7,6 +7,7 @@ from pathlib import Path
 from PyQt6.QtCore import QObject, QProcess, QTimer, pyqtSignal
 
 from gui.log_parsing import read_complete_lines
+from gui.paths import RUN_WATCHER_FLAG, is_frozen
 
 
 class WatcherRunner(QObject):
@@ -56,15 +57,24 @@ class WatcherRunner(QObject):
         events_path: str,
         extra_args: list[str] | None = None,
     ) -> bool:
-        """Start watcher process with state and events paths."""
-        args = [
-            "-m",
-            "queue_watch.watcher",
-            "--state",
-            state_path,
-            "--events",
-            events_path,
-        ]
+        """Start watcher process with state and events paths.
+
+        From a frozen (PyInstaller) build there is no separate interpreter or
+        importable ``queue_watch.watcher`` module on disk, so the executable
+        re-invokes itself with ``--run-watcher`` and gui.main runs the watcher
+        in-process in the child process.
+        """
+        if is_frozen():
+            args = [RUN_WATCHER_FLAG, "--state", state_path, "--events", events_path]
+        else:
+            args = [
+                "-m",
+                "queue_watch.watcher",
+                "--state",
+                state_path,
+                "--events",
+                events_path,
+            ]
         if extra_args:
             args.extend(extra_args)
         return self.start_command(args, events_path)
