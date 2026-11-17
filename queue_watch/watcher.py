@@ -182,11 +182,16 @@ class Watcher:
             return self.settings.step_interval_s
         return self.settings.poll_interval_s
 
-    def _emit(self, ev: Event) -> None:
+    def _emit(self, ev: Event) -> bool:
+        """Emit an event. Returns True if the callback accepted it, False if
+        the sink failed (disk full, permissions, etc.). Callers must check the
+        return value before proceeding with actions that depend on the event
+        being recorded (e.g. live trade after 'fired')."""
         try:
             self.on_event(ev)
+            return True
         except Exception:
-            pass
+            return False
 
     async def cycle(self) -> None:
         """One round of concurrent book polling, engine stepping, and event dispatch."""
@@ -309,7 +314,10 @@ class Watcher:
                     fired_ev = ev
                     self._armed[w.id] = False
                     w.armed = False
-                    self._emit(Event(
+                    # If the event sink failed (disk full, permissions), do
+                    # not proceed to live trade — there would be no audit
+                    # trail (CORE-13).
+                    fired_emitted = self._emit(Event(
                         ts=now,
                         event="fired",
                         watch_id=w.id,
@@ -323,7 +331,7 @@ class Watcher:
                         symbol=w.symbol,
                         payload={"reasons": ev.data.get("reasons", [])},
                     ))
-                    if w.action in ("sell", "buy"):
+                    if w.action in ("sell", "buy") and fired_emitted:
                         if not ev.data.get("trade_allowed", True):
                             self._emit(Event(
                                 ts=now,

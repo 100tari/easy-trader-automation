@@ -346,6 +346,43 @@ class TestWatcherTrade(unittest.IsolatedAsyncioTestCase):
         executed_qties = sorted(s.payload["executed_qty"] for s in statuses)
         self.assertEqual(executed_qties, [50_000, 50_000])
 
+    async def test_event_emission_failure_blocks_live_trade(self):
+        # CORE-13: if the event sink fails (disk full, permissions), live
+        # trade must not proceed — orders must not be sent without an audit
+        # trail.
+        emission_errors = []
+
+        def failing_on_event(ev):
+            emission_errors.append(ev)
+            raise OSError("disk full")
+
+        w = self._make_sell_watch(account=1)
+        session = _FakeSession(response_body={"isSuccessful": True, "id": "ord-1"})
+        feed = _FakeFeed(self.book_queue, self.lim)
+        valid_jwt = make_test_jwt(self.now + 3600)
+
+        current_time = [self.now]
+        settings = GlobalSettings(dry_run=False, session_start="00:00:00", session_end="23:59:59")
+        watcher = Watcher(
+            settings, [w], feed, on_event=failing_on_event,
+            session=session, token_reader=lambda acc: valid_jwt,
+            clock=lambda: current_time[0],
+            sleep=lambda d: asyncio.sleep(0),
+        )
+
+        with contextlib.redirect_stdout(io.StringIO()):
+            await watcher.cycle()
+            current_time[0] += 1.0
+            feed.b = self.book_collapsed
+            await watcher.cycle()
+        await watcher.drain_trade_tasks()
+
+        # The fired/alarm events were attempted (emission failed), but no
+        # order_plan or order_result should be emitted because live trade
+        # was blocked by the event-sink failure.
+        self.assertEqual(session.sent, 0, "no orders sent when event sink fails")
+        self.assertGreater(len(emission_errors), 0, "event emission was attempted and failed")
+
     async def test_fill_report_skipped_on_dry_run(self):
         w = self._make_sell_watch()
         session = _FakeSession()
