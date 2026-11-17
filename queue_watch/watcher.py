@@ -587,24 +587,28 @@ async def run_replay(
     speed: float = 0.0,
     sleep: Callable[[float], Any] = asyncio.sleep,
 ) -> int:
-    """Run replay or synthetic feed stepping until all keys exhausted, then one final cycle."""
-    while not all(feed.exhausted(k) for k in keys):
-        if not any(watcher.is_armed(w.id) for w in watcher.watches):
-            break
+    """Run replay or synthetic feed stepping until all armed keys are exhausted, then one final cycle."""
+    def _active_unexhausted():
+        return [
+            WatchKey(w.isin, w.ins_code)
+            for w in watcher.watches
+            if watcher.is_armed(w.id) and not feed.exhausted(WatchKey(w.isin, w.ins_code))
+        ]
 
+    while _active_unexhausted():
         await watcher.cycle()
 
-        if all(feed.exhausted(k) for k in keys):
+        active = _active_unexhausted()
+        if not active:
             break
 
         if speed > 0:
             next_ts_candidates = []
-            for k in keys:
-                if not feed.exhausted(k):
-                    idx = feed._indices.get(k.isin, 0)
-                    series = feed.series.get(k.isin, [])
-                    if idx < len(series):
-                        next_ts_candidates.append(series[idx].ts)
+            for k in active:
+                idx = feed._indices.get(k.isin, 0)
+                series = feed.series.get(k.isin, [])
+                if idx < len(series):
+                    next_ts_candidates.append(series[idx].ts)
 
             if next_ts_candidates:
                 next_ts = min(next_ts_candidates)

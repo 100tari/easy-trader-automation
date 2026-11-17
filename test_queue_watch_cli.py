@@ -136,3 +136,54 @@ class TestRunReplay(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(ret, 0)
         self.assertEqual(len(sleep_calls), 1)
         self.assertAlmostEqual(sleep_calls[0], 1.0, places=5)
+
+    async def test_run_replay_terminates_when_one_watch_fires_and_other_exhausts(self):
+        # CORE-6: When watch 1 collapses and fires early, watch 2 continues to EOF.
+        # Once watch 2's history is exhausted, run_replay must terminate cleanly,
+        # not loop forever on watch 2's final book.
+        lim1 = Limits(90.0, 110.0, "A")
+        lim2 = Limits(90.0, 110.0, "A")
+
+        # Watch 1: queue of 100, then drops to 20 -> fires (and disarms) at book 2
+        w1_b1 = Book(10.0, (Level(110.0, 100, 1),), ())
+        w1_b2 = Book(11.0, (Level(110.0, 20, 1),), ())
+        w1_b3 = Book(12.0, (Level(110.0, 10, 1),), ())
+
+        # Watch 2: stays at 100 throughout -> never fires, exhausts at book 3
+        w2_b1 = Book(10.0, (Level(110.0, 100, 1),), ())
+        w2_b2 = Book(11.0, (Level(110.0, 100, 1),), ())
+        w2_b3 = Book(12.0, (Level(110.0, 100, 1),), ())
+
+        key1 = WatchKey("ISIN1", "123")
+        key2 = WatchKey("ISIN2", "456")
+
+        feed = ReplayFeed(
+            {"ISIN1": [w1_b1, w1_b2, w1_b3], "ISIN2": [w2_b1, w2_b2, w2_b3]},
+            {"ISIN1": lim1, "ISIN2": lim2},
+        )
+        w1 = WatchSettings(
+            id="w1", symbol="S1", isin="ISIN1", ins_code="123",
+            queue_side="buy", action="alarm",
+            signals=SignalConfig(drop_from_peak_pct=50.0, confirm_polls=1),
+            armed=True,
+        )
+        w2 = WatchSettings(
+            id="w2", symbol="S2", isin="ISIN2", ins_code="456",
+            queue_side="buy", action="alarm",
+            signals=SignalConfig(drop_from_peak_pct=50.0, confirm_polls=1),
+            armed=True,
+        )
+        watcher = Watcher(
+            GlobalSettings(session_start="00:00:00", session_end="23:59:59"),
+            [w1, w2], feed, on_event=lambda e: None, clock=lambda: feed.now,
+        )
+
+        # Must finish within 0.5s, not hang forever in while loop
+        ret = await asyncio.wait_for(
+            run_replay(watcher, feed, [key1, key2], speed=0.0),
+            timeout=0.5,
+        )
+        self.assertEqual(ret, 0)
+        self.assertFalse(watcher.is_armed("w1"), "w1 should have fired and disarmed")
+        self.assertTrue(watcher.is_armed("w2"), "w2 never fired, remains armed")
+        self.assertTrue(feed.exhausted(key2), "w2 reached EOF")
