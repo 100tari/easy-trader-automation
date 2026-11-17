@@ -128,7 +128,14 @@ class WatchEngine:
         events: list[Event] = []
 
         # Feed health: no book or no limits means nothing can be evaluated.
+        # Honor the session boundary even during a feed outage so an armed
+        # queue does not carry across sessions (CORE-5).
         if book is None or limits is None:
+            if not self._in_session(now):
+                self._healthy(now, events)
+                if self._state is WatchState.ARMED_ON_QUEUE:
+                    self._to_waiting()
+                return events
             return self._unhealthy(now, events)
 
         if not self._in_session(now):
