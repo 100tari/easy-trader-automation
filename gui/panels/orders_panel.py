@@ -129,6 +129,11 @@ def _fetch_tse_ticker(sym: str, cancel_event: threading.Event | None = None) -> 
                             isin = matched_isin
                             title = matched_title
 
+                        if normalize_symbol(matched_sym) != sym:
+                            # Search returned a substring / similarly-named /
+                            # historical instrument: do not adopt its identity.
+                            continue
+
                         return {
                             "symbol": matched_sym or sym,
                             "symbolIsin": isin,
@@ -336,7 +341,13 @@ class OrdersPanel(QWidget):
         if not symbol:
             self._cancel_resolver_for_row(row_id)
             self._last_requested.pop(row_id, None)
+            self._clear_instrument_identity(row_id)
             return
+
+        # New symbol being resolved: clear the previously resolved ISIN/name
+        # and price limits so a mismatched instrument is never exported while
+        # the lookup is in progress or fails.
+        self._clear_instrument_identity(row_id)
 
         normalized = normalize_symbol(symbol)
         if not force and self._last_requested.get(row_id) == normalized:
@@ -401,6 +412,9 @@ class OrdersPanel(QWidget):
     def _on_symbol_failed(self, row_id: int, symbol: str, error_msg: str) -> None:
         self._active_resolvers.pop(row_id, None)
         self._last_requested.pop(row_id, None)  # allow a retry on next blur/edit
+        # A failed lookup must not leave a stale ISIN/price band attached to
+        # the (now changed) symbol.
+        self._clear_instrument_identity(row_id)
         target_row = self._find_row_by_row_id(row_id)
         if target_row < 0:
             return
@@ -409,6 +423,29 @@ class OrdersPanel(QWidget):
         if isinstance(name_w, QLineEdit):
             name_w.setPlaceholderText("Company Name")
             name_w.setToolTip(f"TSE lookup: {error_msg}")
+
+    def _clear_instrument_identity(self, row_id: int) -> None:
+        """Clear the resolved name, ISIN and price limits for a row.
+
+        Called when the symbol is changed or a lookup fails, so get_orders()
+        never exports a symbol paired with a stale (different instrument's)
+        ISIN or price band.
+        """
+        row = self._find_row_by_row_id(row_id)
+        if row < 0:
+            return
+        name_w = self.table.cellWidget(row, 1)
+        if isinstance(name_w, QLineEdit):
+            name_w.setText("")
+            name_w.setPlaceholderText("Company Name")
+            name_w.setToolTip("")
+        isin_w = self.table.cellWidget(row, 2)
+        if isinstance(isin_w, QLineEdit):
+            isin_w.setText("")
+            isin_w.setToolTip("")
+        pw = self.table.cellWidget(row, 3)
+        if isinstance(pw, PriceWidget):
+            pw.set_range(None, None, auto_fill_side=self._get_row_side(row))
 
     def _on_switch_side_changed(self, switch: BuySellSwitch, side: int) -> None:
         row = self._find_row_for_widget(switch)
