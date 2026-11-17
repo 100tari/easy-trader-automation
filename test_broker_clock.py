@@ -21,8 +21,9 @@ class TestParseHttpDate(unittest.TestCase):
 
 
 class TestSntpUnpacking(unittest.TestCase):
+    @patch("socket.gethostbyname", return_value="1.2.3.4")
     @patch("socket.socket")
-    def test_query_sntp_mock_packet(self, mock_socket_cls):
+    def test_query_sntp_mock_packet(self, mock_socket_cls, mock_gethostbyname):
         mock_sock = MagicMock()
         mock_socket_cls.return_value = mock_sock
 
@@ -43,6 +44,27 @@ class TestSntpUnpacking(unittest.TestCase):
 
         self.assertAlmostEqual(offset, 0.49, places=2)
         self.assertAlmostEqual(rtt, 0.02, places=3)
+
+    @patch("socket.gethostbyname", return_value="192.0.2.1")
+    @patch("socket.socket")
+    def test_query_sntp_resolves_hostname_before_send(self, mock_socket_cls, mock_gethostbyname):
+        # SCHED-4: DNS resolution must happen before recording the send time
+        # so DNS lookup latency is not misattributed to clock offset.
+        mock_sock = MagicMock()
+        mock_socket_cls.return_value = mock_sock
+
+        epoch_ts = 1700000000.5
+        secs = int(epoch_ts) + broker_clock.NTP_DELTA
+        pkt = bytearray(48)
+        pkt[0] = 0x1C
+        pkt[1] = 1
+        pkt[40:48] = struct.pack("!II", secs, 0)
+        mock_sock.recvfrom.return_value = (bytes(pkt), ("192.0.2.1", 123))
+
+        broker_clock.query_sntp("time.google.com")
+        mock_gethostbyname.assert_called_once_with("time.google.com")
+        dest_addr = mock_sock.sendto.call_args[0][1]
+        self.assertEqual(dest_addr, ("192.0.2.1", 123))
 
 
 class TestQueryNtpPools(unittest.TestCase):

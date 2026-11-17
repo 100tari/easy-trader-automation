@@ -24,12 +24,15 @@ def query_sntp(host: str, port: int = 123, timeout: float = 1.5) -> tuple[float,
     """
     client = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
     client.settimeout(timeout)
+    # Resolve host IP before timing the UDP round trip so DNS resolution
+    # latency is not misattributed to clock offset (SCHED-4).
+    ip = socket.gethostbyname(host)
     # 48-byte request packet: LI=0, VN=3, Mode=3 (client) -> 0x1b, rest 0
     pkt = b"\x1b" + 47 * b"\0"
     t0 = time.time()
     t0_perf = time.perf_counter()
     try:
-        client.sendto(pkt, (host, port))
+        client.sendto(pkt, (ip, port))
         resp, _ = client.recvfrom(1024)
         rtt = time.perf_counter() - t0_perf
         t1 = t0 + rtt
