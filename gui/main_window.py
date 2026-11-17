@@ -16,7 +16,13 @@ from gui.panels.run_panel import RunPanel
 from gui.profiles import list_profiles, load_profile, save_profile, delete_profile
 from gui.runner import TradingRunner
 from gui.validation import validate_orders, validate_timing
-from queue_watch.config import globals_from_dict, globals_to_dict, watch_from_dict, watch_to_dict
+from queue_watch.config import (
+    GlobalSettings,
+    globals_from_dict,
+    globals_to_dict,
+    watch_from_dict,
+    watch_to_dict,
+)
 
 ENV_PATH = ".env"
 
@@ -144,12 +150,14 @@ class MainWindow(QMainWindow):
         qw_data = profile.get("queue_watch")
         if qw_data:
             g = globals_from_dict(qw_data.get("globals", {}))
+            self.queue_watch_panel._globals = g
             self.queue_watch_panel.dry_run_cb.setChecked(g.dry_run)
             self.queue_watch_panel.session_start_edit.setTime(QTime.fromString(g.session_start, "HH:mm:ss"))
             self.queue_watch_panel.session_end_edit.setTime(QTime.fromString(g.session_end, "HH:mm:ss"))
             self.queue_watch_panel.watches = [watch_from_dict(w) for w in qw_data.get("watches", [])]
             self.queue_watch_panel.render_table()
         else:
+            self.queue_watch_panel._globals = GlobalSettings()
             self.queue_watch_panel.watches = []
             self.queue_watch_panel.render_table()
 

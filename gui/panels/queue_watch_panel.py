@@ -234,6 +234,7 @@ class QueueWatchPanel(QWidget):
         self.events_path = events_path or default_queue_events_path()
         self.watches: list[WatchSettings] = []
         self._arm_checkboxes: dict[str, QCheckBox] = {}
+        self._globals: GlobalSettings = GlobalSettings()
 
         self.runner = WatcherRunner(self)
         self.runner.process_started.connect(self._on_process_started)
@@ -314,11 +315,11 @@ class QueueWatchPanel(QWidget):
         self._update_start_button_state()
 
     def get_globals(self) -> GlobalSettings:
-        return GlobalSettings(
-            dry_run=self.dry_run_cb.isChecked(),
-            session_start=self.session_start_edit.time().toString("HH:mm:ss"),
-            session_end=self.session_end_edit.time().toString("HH:mm:ss"),
-        )
+        g = copy.deepcopy(self._globals)
+        g.dry_run = self.dry_run_cb.isChecked()
+        g.session_start = self.session_start_edit.time().toString("HH:mm:ss")
+        g.session_end = self.session_end_edit.time().toString("HH:mm:ss")
+        return g
 
     def _update_start_button_state(self) -> None:
         g = self.get_globals()
@@ -500,6 +501,7 @@ class QueueWatchPanel(QWidget):
         """Load state from file, filling defaults if missing."""
         target_path = Path(path or self.state_path)
         if not target_path.is_file():
+            self._globals = GlobalSettings()
             self.dry_run_cb.setChecked(True)
             self.session_start_edit.setTime(QTime(9, 0, 0))
             self.session_end_edit.setTime(QTime(12, 30, 0))
@@ -512,6 +514,7 @@ class QueueWatchPanel(QWidget):
             # Arm state does not survive app restarts; require manual re-arm.
             raw = strip_runtime(raw)
             g = globals_from_dict(raw.get("globals", {}))
+            self._globals = g
             self.dry_run_cb.setChecked(g.dry_run)
             self.session_start_edit.setTime(QTime.fromString(g.session_start, "HH:mm:ss"))
             self.session_end_edit.setTime(QTime.fromString(g.session_end, "HH:mm:ss"))

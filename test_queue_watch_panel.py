@@ -52,6 +52,38 @@ class TestQueueWatchPanel(unittest.TestCase):
             self.assertFalse(panel.dry_run_cb.isChecked())
             self.assertEqual(panel.session_start_edit.time(), QTime(9, 15, 0))
 
+    def test_panel_preserves_nondefault_global_settings(self):
+        # GUI-11: Loading and saving state/profile must not discard non-default
+        # polling, freshness, or chunk-gap settings (max_poll_age_s,
+        # step_interval_s, poll_interval_s, chunk_gap_s).
+        with tempfile.TemporaryDirectory() as td:
+            state_file = Path(td) / "state.json"
+            initial_data = {
+                "globals": {
+                    "dry_run": True,
+                    "session_start": "09:00:00",
+                    "session_end": "12:30:00",
+                    "max_poll_age_s": 1.5,
+                    "step_interval_s": 0.1,
+                    "poll_interval_s": 2.0,
+                    "chunk_gap_s": 0.2,
+                },
+                "watches": [],
+            }
+            state_file.write_text(json.dumps(initial_data), encoding="utf-8")
+
+            panel = QueueWatchPanel(state_path=str(state_file))
+            panel.reload_state()
+
+            # Save state without touching those non-UI fields
+            panel.save_state()
+
+            saved = json.loads(state_file.read_text(encoding="utf-8"))["globals"]
+            self.assertEqual(saved["max_poll_age_s"], 1.5)
+            self.assertEqual(saved["step_interval_s"], 0.1)
+            self.assertEqual(saved["poll_interval_s"], 2.0)
+            self.assertEqual(saved["chunk_gap_s"], 0.2)
+
     def test_panel_start_button_disabled_when_invalid(self):
         with tempfile.TemporaryDirectory() as td:
             non_existent = Path(td) / "missing_state.json"
