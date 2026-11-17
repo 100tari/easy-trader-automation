@@ -5,7 +5,7 @@ import unittest
 
 from gui.paths import TRADING_MODULE, build_command, resource_path, trading_script_args
 
-REPO = os.path.dirname(os.path.abspath(__file__))
+REPO = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 
 
 class TestBuildCommand(unittest.TestCase):

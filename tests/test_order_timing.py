@@ -81,7 +81,7 @@ class TestTokenHorizon(unittest.TestCase):
         )
 
     def test_token_covers_run(self):
-        from test_auth_helper import make_jwt
+        from tests.test_broker_auth import make_jwt
         now = time.time()
         # run ends (target + tail) 1 h from now
         self.assertTrue(token_covers_run(make_jwt(7200), now + 3600, now=now, tail_min_s=1.0))
