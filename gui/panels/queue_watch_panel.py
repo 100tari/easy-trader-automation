@@ -446,7 +446,15 @@ class QueueWatchPanel(QWidget):
         if 0 <= row < len(self.watches):
             dlg = WatchEditDialog(watch=self.watches[row], parent=self)
             if dlg.exec() == QDialog.DialogCode.Accepted:
-                self.watches[row] = dlg.watch
+                edited = dlg.watch
+                # Editing an armed trade watch must not silently convert an
+                # alarm into a live trade, nor change a live trade without
+                # re-confirmation (binding plan requires a fresh arm per edit).
+                if edited.armed and edited.action in ("sell", "buy"):
+                    if not self._confirm_arm_trade(edited):
+                        edited.armed = False
+                        edited.arm_id = 0
+                self.watches[row] = edited
                 self.render_table()
                 self.save_state()
 
