@@ -95,3 +95,14 @@ class TestMainWindowTabs(unittest.TestCase):
             win.closeEvent(ev)
             mock_q.assert_not_called()
             self.assertTrue(ev.isAccepted())
+
+    def test_apply_profile_stops_running_watcher_and_saves_state(self):
+        # GUI-13: Switching or applying a profile while the watcher is running
+        # must stop the watcher runner and save the newly applied state to disk.
+        win = MainWindow(env_path=self.env_path)
+        with mock.patch.object(win.queue_watch_panel.runner, "is_running", return_value=True), \
+             mock.patch.object(win.queue_watch_panel.runner, "stop") as mock_stop, \
+             mock.patch.object(win.queue_watch_panel, "save_state") as mock_save:
+            win._apply_profile({})
+            mock_stop.assert_called_once()
+            mock_save.assert_called_once()

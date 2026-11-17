@@ -136,6 +136,9 @@ class MainWindow(QMainWindow):
         write_env(self._current_env_updates(), self.env_path)
 
     def _apply_profile(self, profile: dict) -> None:
+        if hasattr(self, "queue_watch_panel") and self.queue_watch_panel.runner.is_running():
+            self.queue_watch_panel.runner.stop()
+
         self.orders_panel.set_orders(profile.get("orders", []))
         self.run_panel.set_timing_config(profile.get("timing", {}))
         qw_data = profile.get("queue_watch")
@@ -149,6 +152,9 @@ class MainWindow(QMainWindow):
         else:
             self.queue_watch_panel.watches = []
             self.queue_watch_panel.render_table()
+
+        if hasattr(self, "queue_watch_panel"):
+            self.queue_watch_panel.save_state()
 
     def _on_profile_selected(self, name: str) -> None:
         if not name:
