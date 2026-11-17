@@ -93,6 +93,9 @@ class Watcher:
         self._unhealthy_since: dict[str, float | None] = {}
         self._stale_emitted: dict[str, bool] = {}
         self._last_keep_warm_ts: float = 0.0
+        # In-flight background trade tasks; kept referenced so they are not
+        # garbage-collected, and discarded on completion.
+        self._trade_tasks: set = set()
 
         for w in self.watches:
             side = Side.BUY if w.queue_side.lower() == "buy" else Side.SELL
@@ -330,7 +333,12 @@ class Watcher:
                                 payload={"reason": ev.data.get("block_reason", "disallowed")},
                             ))
                         else:
-                            await self._execute_trade(w, lim, now)
+                            # Fire the trade in the background so one slow
+                            # order/fill round-trip cannot block polling of
+                            # every other watch (CORE-4).
+                            task = asyncio.create_task(self._execute_trade(w, lim, now))
+                            self._trade_tasks.add(task)
+                            task.add_done_callback(self._trade_tasks.discard)
                 elif ev.kind in ("queue_formed", "recovered", "state_unknown"):
                     self._emit(Event(
                         ts=now,
@@ -533,6 +541,16 @@ class Watcher:
                     symbol=w.symbol,
                     payload={"error": str(e)},
                 ))
+
+    async def drain_trade_tasks(self) -> None:
+        """Wait for in-flight background trade tasks.
+
+        Used by tests that assert on trade events immediately after a cycle;
+        in production the tasks run detached so one slow trade never blocks
+        polling of other watches (CORE-4).
+        """
+        if self._trade_tasks:
+            await asyncio.gather(*self._trade_tasks)
 
     async def run(self, stop_event: asyncio.Event) -> None:
         while not stop_event.is_set():

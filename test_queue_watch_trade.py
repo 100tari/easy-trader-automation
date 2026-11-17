@@ -133,6 +133,7 @@ class TestWatcherTrade(unittest.IsolatedAsyncioTestCase):
         feed.b = self.book_collapsed
         with contextlib.redirect_stdout(io.StringIO()):
             await watcher.cycle()
+        await watcher.drain_trade_tasks()
 
         plans = [e for e in events if e.event == "order_plan"]
         self.assertEqual(len(plans), 1)
@@ -198,6 +199,7 @@ class TestWatcherTrade(unittest.IsolatedAsyncioTestCase):
         current_time[0] += 1.0
         feed.b = self.book_collapsed
         await watcher.cycle()
+        await watcher.drain_trade_tasks()
 
         warns = [e for e in events if e.event == "token_warning"]
         self.assertEqual(len(warns), 1)
@@ -224,6 +226,7 @@ class TestWatcherTrade(unittest.IsolatedAsyncioTestCase):
         current_time[0] += 1.0
         feed.b = self.book_collapsed
         await watcher.cycle()
+        await watcher.drain_trade_tasks()
 
         plans = [e for e in events if e.event == "order_plan"]
         self.assertEqual(len(plans), 1)
@@ -261,6 +264,7 @@ class TestWatcherTrade(unittest.IsolatedAsyncioTestCase):
             current_time[0] += 1.0
             feed.b = self.book_collapsed
             await watcher.cycle()
+        await watcher.drain_trade_tasks()
 
         statuses = [e for e in events if e.event == "order_status"]
         self.assertEqual(len(statuses), 1)
@@ -338,6 +342,7 @@ class TestWatcherTrade(unittest.IsolatedAsyncioTestCase):
             current_time[0] += 1.0
             feed.b = self.book_collapsed
             await watcher.cycle()
+        await watcher.drain_trade_tasks()
         self.assertEqual(len([e for e in events if e.event == "fired"]), 1)
         self.assertFalse(watcher.is_armed("w1"))
 
@@ -376,6 +381,7 @@ class TestWatcherTrade(unittest.IsolatedAsyncioTestCase):
             current_time[0] += 1.0
             feed.b = book_buy_collapsed
             await watcher.cycle()
+        await watcher.drain_trade_tasks()
 
         plans = [e for e in events if e.event == "order_plan"]
         self.assertEqual(len(plans), 1)
@@ -404,6 +410,7 @@ class TestWatcherTrade(unittest.IsolatedAsyncioTestCase):
             current_time[0] += 1.0
             feed.b = self.book_collapsed
             await watcher.cycle()
+        await watcher.drain_trade_tasks()
 
         plans = [e for e in events if e.event == "order_plan"]
         self.assertEqual(len(plans), 1)
@@ -432,6 +439,7 @@ class TestWatcherTrade(unittest.IsolatedAsyncioTestCase):
             current_time[0] += 1.0
             feed.b = self.book_collapsed
             await watcher.cycle()
+        await watcher.drain_trade_tasks()
 
         blocked = [e for e in events if e.event == "trade_blocked"]
         self.assertEqual(len(blocked), 1)
