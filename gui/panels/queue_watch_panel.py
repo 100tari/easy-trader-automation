@@ -572,6 +572,7 @@ class QueueWatchPanel(QWidget):
                         cb.blockSignals(True)
                         cb.setChecked(False)
                         cb.blockSignals(False)
+                    self.save_state()
 
         self.event_received.emit(event_data)
 

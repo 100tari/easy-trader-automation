@@ -97,3 +97,30 @@ class TestWatcherRunner(unittest.TestCase):
             elapsed = time.time() - t0
             self.assertFalse(runner.is_running())
             self.assertLess(elapsed, 2.0)
+
+    def test_tail_file_from_end_ignores_preexisting_content(self):
+        # GUI-6: Starting the runner on an existing daily event log must not
+        # replay historical events from prior runs (e.g. an old fired event).
+        with tempfile.TemporaryDirectory() as td:
+            events_file = Path(td) / "events.jsonl"
+            # Write a historical event from a prior run
+            old_ev = {"ts": 100.0, "event": "fired", "watch_id": "w1"}
+            events_file.write_text(json.dumps(old_ev) + "\n", encoding="utf-8")
+
+            runner = WatcherRunner()
+            received = []
+            runner.event_received.connect(received.append)
+
+            # Tail from end (what start_command does)
+            runner.tail_file(str(events_file), from_end=True)
+            runner._poll_events()
+            self.assertEqual(len(received), 0, "pre-existing events must not be replayed")
+
+            # Newly appended event MUST be received
+            new_ev = {"ts": 200.0, "event": "status", "watch_id": "w1"}
+            with events_file.open("a", encoding="utf-8") as f:
+                f.write(json.dumps(new_ev) + "\n")
+
+            runner._poll_events()
+            self.assertEqual(len(received), 1)
+            self.assertEqual(received[0]["ts"], 200.0)

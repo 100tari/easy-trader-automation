@@ -28,17 +28,27 @@ class WatcherRunner(QObject):
         self._poll_timer.setInterval(100)
         self._poll_timer.timeout.connect(self._poll_events)
 
-    def tail_file(self, events_path: str) -> None:
-        """Point file tailing at events_path and reset offset."""
+    def tail_file(self, events_path: str, from_end: bool = False) -> None:
+        """Point file tailing at events_path.
+
+        If from_end is True and the file already exists, start offset at EOF
+        so historical events from earlier runs are not replayed (GUI-6).
+        """
         self._events_path = events_path
-        self._offset = 0
+        if from_end and os.path.isfile(events_path):
+            try:
+                self._offset = os.path.getsize(events_path)
+            except OSError:
+                self._offset = 0
+        else:
+            self._offset = 0
 
     def start_command(self, args: list[str], events_path: str) -> bool:
         """Launch Python executable with args and tail events_path."""
         if self.is_running():
             self.stop()
 
-        self.tail_file(events_path)
+        self.tail_file(events_path, from_end=True)
 
         self._process = QProcess(self)
         self._process.started.connect(self.process_started)
