@@ -4,6 +4,18 @@ import json
 import base64
 import asyncio
 
+
+def _write_env_file(path: str, content: str) -> None:
+    """Write .env content with owner-only permissions (0600).
+
+    Bearer tokens and session cookies are secrets; the file must not be
+    world- or group-readable (POSIX open would otherwise yield 0644 under a
+    0022 umask).
+    """
+    fd = os.open(path, os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600)
+    with os.fdopen(fd, "w", encoding="utf-8") as f:
+        f.write(content)
+
 def load_env():
     """Loads environment variables from .env file into os.environ if they are not already set."""
     if os.path.exists(".env"):
@@ -78,11 +90,33 @@ def save_token_to_env(token, account_idx=1):
             env_lines.append("# EasyTrader Environment Configuration\n")
         env_lines.append(f"{key_name}={token}\n")
         
-    with open(".env", "w") as f:
-        f.writelines(env_lines)
-    
+    _persist_env_lines(env_lines)
+
     # Update current process environment as well
     os.environ[key_name] = token
+
+
+def _persist_env_lines(env_lines: list[str]) -> None:
+    _write_env_file(".env", "".join(env_lines))
+
+
+def _cookie_matches_host(domain: str, host: str) -> bool:
+    """True if a cookie scoped to `domain` would be sent to `host`.
+
+    A host-only cookie (e.g. d.easytrader.ir) is NOT sent to a different
+    subdomain (e.g. ls.easytrader.ir). A domain-scoped cookie (e.g.
+    .easytrader.ir) IS sent to all subdomains. This prevents replaying
+    portal-only cookies to the Lightstreamer origin (FEED-7).
+    """
+    domain = (domain or "").strip(".")
+    host = (host or "").strip(".")
+    if not domain or not host:
+        return False
+    if domain == host:
+        return True
+    return host.endswith("." + domain)
+
+
 
 
 def save_cookie_to_env(cookie_str, account_idx=1):
@@ -101,8 +135,7 @@ def save_cookie_to_env(cookie_str, account_idx=1):
                     env_lines.append(line)
     if not has_cookie:
         env_lines.append(f"{key_name}={val}\n")
-    with open(".env", "w") as f:
-        f.writelines(env_lines)
+    _persist_env_lines(env_lines)
     os.environ[key_name] = cookie_str
 
 async def get_token_via_browser(account_idx=1):
@@ -171,7 +204,14 @@ async def get_token_via_browser(account_idx=1):
             print(f"[{account_idx}] Successfully intercepted a valid OIDC Bearer token!")
             save_token_to_env(token, account_idx)
             if cookies:
-                et_cookies = [c for c in cookies if "easytrader.ir" in c.get("domain", "")]
+                # Only persist cookies that the Lightstreamer host would
+                # actually receive. Host-only cookies for d.easytrader.ir or
+                # other subdomains must not be replayed to ls.easytrader.ir.
+                ls_host = "ls.easytrader.ir"
+                et_cookies = [
+                    c for c in cookies
+                    if _cookie_matches_host(c.get("domain", ""), ls_host)
+                ]
                 if et_cookies:
                     cookie_str = "; ".join(f"{c['name']}={c['value']}" for c in et_cookies)
                     save_cookie_to_env(cookie_str, account_idx)
