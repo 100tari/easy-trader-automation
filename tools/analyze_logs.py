@@ -1,8 +1,8 @@
 """
 Offline calibration tool. Run standalone after a real trading day:
 
-    python3 analyze_logs.py
-    python3 analyze_logs.py logs/run-2026-08-06.jsonl   # a specific file
+    python -m tools.analyze_logs
+    python -m tools.analyze_logs logs/run-2026-08-06.jsonl   # a specific file
 
 Reads every logs/run-*.jsonl file (or the files given on the command line),
 and reports:
@@ -17,11 +17,10 @@ and reports:
      TAIL_MIN_SECONDS and WARMUP_LEAD_SECONDS.
   3. Every distinct "unknown" response body seen, with counts -- this is
      the marker-mining step: fold real recurring text into
-     NOT_YET_OPEN_MARKERS / REAL_FAILURE_MARKERS in 4-concurrent-test.py
+     NOT_YET_OPEN_MARKERS / REAL_FAILURE_MARKERS in broker/orders.py
      once you know what each one means.
 
-Does not import 4-concurrent-test.py (avoids pulling in auth_helper/
-aiohttp just to read some JSON lines) -- it only depends on the stdlib.
+Stdlib-only (avoids pulling in broker.auth/aiohttp just to read JSONL).
 """
 
 import glob
@@ -165,7 +164,7 @@ def analyze(paths):
         for body, count in sorted(unknown_bodies.items(), key=lambda kv: -kv[1]):
             print(f"  x{count:<4} {body}")
         print("\n  -> Fold recurring ones into NOT_YET_OPEN_MARKERS or")
-        print("     REAL_FAILURE_MARKERS in 4-concurrent-test.py once you know")
+        print("     REAL_FAILURE_MARKERS in broker/orders.py once you know")
         print("     which one each is. Match on the actual field text (e.g.")
         print("     the 'message' value), not the whole dict, to avoid the")
         print("     repr()-escaping issue noted in classify_response.")
