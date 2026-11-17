@@ -1,5 +1,6 @@
 import threading
 import time
+import urllib.parse
 import requests
 
 from PyQt6.QtCore import Qt, QTimer
@@ -61,93 +62,86 @@ def resolve_tse_ticker_cancellable(symbol: str, cancel_event: threading.Event | 
 
 def _fetch_tse_ticker(sym: str, cancel_event: threading.Event | None = None) -> dict | None:
     """
-    Robustly resolves ticker metadata (ISIN, title, daily min/max limits)
-    using pytse_client with an online TSETMC search fallback for all stocks/funds (including بتیس).
-
-    If cancel_event is set (checked once, between the pytse_client attempt
-    and the HTTP fallback loop below), returns None early without starting
-    the second blocking network call.
+    Resolves ticker metadata (ISIN, title, insCode, daily allowed price band)
+    using TSETMC public JSON endpoints (GetInstrumentSearch + GetInstrumentInfo)
+    with a 4-second timeout and no proxy, checking cancel_event before each call.
+    Only accepts an exact normalized symbol match.
     """
-    # 1. Try pytse_client Ticker directly
+    if cancel_event is not None and cancel_event.is_set():
+        return None
+
+    norm_sym = normalize_symbol(sym)
+    if not norm_sym:
+        return None
+
+    headers = {"User-Agent": "Mozilla/5.0"}
+    no_proxy = {"http": None, "https": None}
+
     try:
-        import pytse_client as tse
-        t = tse.Ticker(sym)
-        isin = getattr(t, "instrument_id", "") or ""
-        title = getattr(t, "title", "") or sym
-        inscode = getattr(t, "index", "") or ""
-        sta_min = getattr(t, "sta_min", None)
-        sta_max = getattr(t, "sta_max", None)
-        yesterday = getattr(t, "yesterday_price", None)
-        last_p = getattr(t, "last_price", None)
-        if isin or title:
-            return {
-                "symbol": sym,
-                "symbolIsin": isin,
-                "symbolName": title,
-                "insCode": str(inscode) if inscode else "",
-                "sta_min": float(sta_min) if sta_min is not None and sta_min > 0 else None,
-                "sta_max": float(sta_max) if sta_max is not None and sta_max > 0 else None,
-                "yesterday_price": float(yesterday) if yesterday is not None else None,
-                "last_price": float(last_p) if last_p is not None else None,
-            }
+        search_url = (
+            "https://cdn.tsetmc.com/api/Instrument/GetInstrumentSearch/"
+            + urllib.parse.quote(norm_sym)
+        )
+        resp = requests.get(search_url, headers=headers, timeout=4, proxies=no_proxy)
+        if resp.status_code != 200:
+            return None
+        rows = (resp.json() or {}).get("instrumentSearch") or []
     except Exception:
-        pass
+        return None
+
+    exact = [
+        r for r in rows
+        if isinstance(r, dict)
+        and normalize_symbol(str(r.get("lVal18AFC") or "")) == norm_sym
+        and r.get("insCode")
+    ]
+    if not exact:
+        return None
+
+    # Prefer active instrument (lastDate == 1) when multiple exact matches exist.
+    exact.sort(key=lambda r: 0 if r.get("lastDate") == 1 else 1)
+    chosen = exact[0]
+    inscode = str(chosen["insCode"]).strip()
+    matched_title = normalize_symbol(str(chosen.get("lVal30") or ""))
+    matched_isin = str(chosen.get("instrumentID") or "").strip()
 
     if cancel_event is not None and cancel_event.is_set():
         return None
 
-    # 2. Try online TSETMC search fallback for funds, new listings, or alternate spellings
-    for q in [sym, sym.replace("ی", "ي").replace("ک", "ك")]:
-        try:
-            url = f"https://old.tsetmc.com/tsev2/data/search.aspx?skey={q}"
-            resp = requests.get(url, headers={"User-Agent": "Mozilla/5.0"}, timeout=4)
-            if resp.status_code == 200 and resp.text:
-                for item in resp.text.strip().split(";"):
-                    if not item:
-                        continue
-                    tokens = item.split(",")
-                    if len(tokens) >= 3:
-                        inscode = tokens[2]
-                        matched_sym = tokens[0].replace("ي", "ی").replace("ك", "ک").strip()
-                        matched_title = tokens[1].replace("ي", "ی").replace("ك", "ک").strip()
-                        matched_isin = tokens[3] if len(tokens) > 3 else ""
+    sta_min = None
+    sta_max = None
+    isin = matched_isin
+    title = matched_title
 
-                        try:
-                            import pytse_client as tse
-                            t = tse.Ticker("", index=inscode)
-                            sta_min = getattr(t, "sta_min", None)
-                            sta_max = getattr(t, "sta_max", None)
-                            yesterday = getattr(t, "yesterday_price", None)
-                            last_p = getattr(t, "last_price", None)
-                            isin = getattr(t, "instrument_id", "") or matched_isin
-                            title = getattr(t, "title", "") or matched_title
-                        except Exception:
-                            sta_min = None
-                            sta_max = None
-                            yesterday = None
-                            last_p = None
-                            isin = matched_isin
-                            title = matched_title
+    try:
+        info_url = f"https://cdn.tsetmc.com/api/Instrument/GetInstrumentInfo/{inscode}"
+        info_resp = requests.get(info_url, headers=headers, timeout=4, proxies=no_proxy)
+        if info_resp.status_code == 200:
+            info = (info_resp.json() or {}).get("instrumentInfo") or {}
+            isin = str(info.get("instrumentID") or "").strip() or isin
+            info_title = normalize_symbol(str(info.get("lVal30") or ""))
+            if info_title:
+                title = info_title
+            thresh = info.get("staticThreshold") or {}
+            raw_min = thresh.get("psGelStaMin")
+            raw_max = thresh.get("psGelStaMax")
+            if raw_min is not None and float(raw_min) > 0:
+                sta_min = float(raw_min)
+            if raw_max is not None and float(raw_max) > 0:
+                sta_max = float(raw_max)
+    except Exception:
+        pass
 
-                        if normalize_symbol(matched_sym) != sym:
-                            # Search returned a substring / similarly-named /
-                            # historical instrument: do not adopt its identity.
-                            continue
-
-                        return {
-                            "symbol": matched_sym or sym,
-                            "symbolIsin": isin,
-                            "symbolName": title,
-                            "insCode": str(inscode),
-                            "sta_min": float(sta_min) if sta_min is not None and sta_min > 0 else None,
-                            "sta_max": float(sta_max) if sta_max is not None and sta_max > 0 else None,
-                            "yesterday_price": float(yesterday) if yesterday is not None else None,
-                            "last_price": float(last_p) if last_p is not None else None,
-                        }
-        except Exception:
-            pass
-
-    return None
+    return {
+        "symbol": norm_sym,
+        "symbolIsin": isin,
+        "symbolName": title or norm_sym,
+        "insCode": inscode,
+        "sta_min": sta_min,
+        "sta_max": sta_max,
+        "yesterday_price": None,
+        "last_price": None,
+    }
 
 
 def resolve_tse_ticker(symbol: str) -> dict | None:
@@ -306,7 +300,9 @@ class OrdersPanel(QWidget):
         debounce_timer.setInterval(300)
         debounce_timer.timeout.connect(lambda inp=sym_input: self._trigger_symbol_resolution_for_input(inp))
         sym_input._debounce_timer = debounce_timer
-        sym_input.textChanged.connect(lambda _: debounce_timer.start())
+        sym_input.textChanged.connect(
+            lambda _, rid=row_id, tmr=debounce_timer: self._on_symbol_text_changed(rid, tmr)
+        )
         sym_input.editingFinished.connect(lambda inp=sym_input: self._trigger_symbol_resolution_for_input(inp))
 
         # If symbol is present initially, trigger background lookup
@@ -328,6 +324,11 @@ class OrdersPanel(QWidget):
                     return r
         return -1
 
+    def _on_symbol_text_changed(self, row_id: int, debounce_timer: QTimer) -> None:
+        """Immediately clear resolved identity on any symbol edit (Task 25 / GUI-1)."""
+        self._clear_instrument_identity(row_id)
+        debounce_timer.start()
+
     def _trigger_symbol_resolution_for_input(self, sym_input: QLineEdit, force: bool = False) -> None:
         row_id = sym_input.property("row_id")
         if not row_id:
@@ -343,11 +344,6 @@ class OrdersPanel(QWidget):
             self._last_requested.pop(row_id, None)
             self._clear_instrument_identity(row_id)
             return
-
-        # New symbol being resolved: clear the previously resolved ISIN/name
-        # and price limits so a mismatched instrument is never exported while
-        # the lookup is in progress or fails.
-        self._clear_instrument_identity(row_id)
 
         normalized = normalize_symbol(symbol)
         if not force and self._last_requested.get(row_id) == normalized:
