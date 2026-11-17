@@ -194,11 +194,15 @@ class WatchEditDialog(QDialog):
 
         drop_peak = self.drop_peak_edit.value()
         drop_rate = self.drop_rate_edit.value()
-        self.watch.signals = SignalConfig(
-            drop_from_peak_pct=drop_peak if drop_peak > 0 else None,
-            drop_rate_pct=drop_rate if drop_rate > 0 else None,
-            confirm_polls=self.confirm_polls_edit.value(),
-        )
+        # Preserve signal fields not represented in the editor
+        # (floor_shares, floor_rials, order_count_drop_pct, mode,
+        # drop_rate_window_s, min_queue_shares, reference_size) so saving
+        # does not silently reset them (GUI-10).
+        sig = self.watch.signals
+        sig.drop_from_peak_pct = drop_peak if drop_peak > 0 else None
+        sig.drop_rate_pct = drop_rate if drop_rate > 0 else None
+        sig.confirm_polls = self.confirm_polls_edit.value()
+        self.watch.signals = sig
 
         self.watch.qty_mode = self.qty_mode_combo.currentText()
         self.watch.qty_value = self.qty_value_edit.value()

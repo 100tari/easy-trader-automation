@@ -206,3 +206,47 @@ class TestQueueWatchPanel(unittest.TestCase):
         self.assertEqual(dlg.ins_code_edit.text(), "")
         self.assertEqual(dlg.name_edit.text(), "")
 
+    def test_edit_dialog_save_preserves_all_signal_fields(self):
+        # GUI-10: saving must not drop signal fields that are not represented
+        # in the editor (floor_shares, floor_rials, order_count_drop_pct,
+        # mode, drop_rate_window_s, min_queue_shares, reference_size).
+        from gui.panels.queue_watch_panel import WatchEditDialog
+        from queue_watch.config import WatchSettings
+        from queue_watch.signals import SignalConfig
+
+        full_signals = SignalConfig(
+            drop_from_peak_pct=30.0,
+            drop_rate_pct=10.0,
+            drop_rate_window_s=60.0,
+            floor_shares=500,
+            floor_rials=1_000_000,
+            order_count_drop_pct=25.0,
+            mode="all",
+            confirm_polls=3,
+            min_queue_shares=100,
+            reference_size=10_000,
+        )
+        w = WatchSettings(
+            "w1", "خزامیا", "IRO1ZMYD0001", "123", "زامیاد",
+            queue_side="sell", action="alarm",
+            signals=full_signals,
+            qty_mode="shares", qty_value=50_000, holding=100_000, max_order=50_000, account=1,
+            armed=False,
+        )
+        dlg = WatchEditDialog(watch=w)
+
+        # Simulate user clicking Save without touching signal fields
+        dlg._on_save()
+
+        saved = dlg.watch.signals
+        self.assertEqual(saved.drop_from_peak_pct, 30.0)
+        self.assertEqual(saved.drop_rate_pct, 10.0)
+        self.assertEqual(saved.drop_rate_window_s, 60.0)
+        self.assertEqual(saved.floor_shares, 500)
+        self.assertEqual(saved.floor_rials, 1_000_000)
+        self.assertEqual(saved.order_count_drop_pct, 25.0)
+        self.assertEqual(saved.mode, "all")
+        self.assertEqual(saved.confirm_polls, 3)
+        self.assertEqual(saved.min_queue_shares, 100)
+        self.assertEqual(saved.reference_size, 10_000)
+
