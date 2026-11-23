@@ -38,7 +38,7 @@ def parse_jsonl_file(path: str) -> dict:
     if not os.path.exists(path):
         return result
 
-    with open(path, "r") as f:
+    with open(path, "r", encoding="utf-8") as f:
         for line in f:
             line = line.strip()
             if not line:

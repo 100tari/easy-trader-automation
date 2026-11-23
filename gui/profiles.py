@@ -14,7 +14,7 @@ def list_profiles(dir: str = "profiles") -> list:
 
 def load_profile(name: str, dir: str = "profiles") -> dict:
     path = os.path.join(dir, f"{name}.json")
-    with open(path, "r") as f:
+    with open(path, "r", encoding="utf-8") as f:
         return json.load(f)
 
 

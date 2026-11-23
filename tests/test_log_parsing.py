@@ -2,8 +2,10 @@ import json
 import os
 import tempfile
 import unittest
+from unittest import mock
 
 from gui.log_parsing import parse_jsonl_file
+from tests import cp1252_open
 
 
 class TestParseJsonlFile(unittest.TestCase):
@@ -59,6 +61,20 @@ class TestParseJsonlFile(unittest.TestCase):
         self._write_lines([{"label": "acc#1-req#1", "classification": "accepted"}])
         result = parse_jsonl_file(self.path)
         self.assertIsNone(result["run_meta"])
+
+    def test_persian_entries_read_under_cp1252_locale_default(self):
+        # Run logs are written UTF-8 (ensure_ascii=False). Reading them with
+        # the Windows locale default (cp1252) crashed on Persian responses.
+        entry = {
+            "label": "acc#1-req#1",
+            "classification": "accepted",
+            "response": {"message": "سفارش ثبت شد"},
+        }
+        with open(self.path, "w", encoding="utf-8") as f:
+            f.write(json.dumps(entry, ensure_ascii=False) + "\n")
+        with mock.patch("builtins.open", side_effect=cp1252_open):
+            result = parse_jsonl_file(self.path)
+        self.assertEqual(result["accounts"], {1: {"sent": 1, "accepted": 1}})
 
 
 if __name__ == "__main__":

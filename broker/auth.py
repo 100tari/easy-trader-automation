@@ -19,7 +19,7 @@ def _write_env_file(path: str, content: str) -> None:
 def load_env():
     """Loads environment variables from .env file into os.environ if they are not already set."""
     if os.path.exists(".env"):
-        with open(".env", "r") as f:
+        with open(".env", "r", encoding="utf-8") as f:
             for line in f:
                 line = line.strip()
                 if line and not line.startswith("#") and "=" in line:
@@ -76,7 +76,7 @@ def save_token_to_env(token, account_idx=1):
         token = f"Bearer {token}"
 
     if os.path.exists(".env"):
-        with open(".env", "r") as f:
+        with open(".env", "r", encoding="utf-8") as f:
             for line in f:
                 if line.strip().startswith(f"{key_name}="):
                     env_lines.append(f"{key_name}={token}\n")
@@ -126,7 +126,7 @@ def save_cookie_to_env(cookie_str, account_idx=1):
     key_name = f"EASYTRADER_LS_COOKIE_{account_idx}"
     val = f'"{cookie_str}"'
     if os.path.exists(".env"):
-        with open(".env", "r") as f:
+        with open(".env", "r", encoding="utf-8") as f:
             for line in f:
                 if line.strip().startswith(f"{key_name}="):
                     env_lines.append(f"{key_name}={val}\n")

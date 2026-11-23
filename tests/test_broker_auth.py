@@ -8,6 +8,7 @@ import unittest
 from unittest import mock
 
 from broker import auth as auth_helper
+from tests import cp1252_open
 
 
 def make_jwt(seconds_left: float) -> str:
@@ -67,6 +68,45 @@ class TestGetValidTokenHorizon(unittest.TestCase):
     def test_default_horizon_unchanged(self):
         _, browser, _ = self._get(1800)
         browser.assert_not_called()
+
+
+class TestEnvFileEncoding(unittest.TestCase):
+    """.env is written UTF-8 and may carry Persian comments; reading it back
+    must not depend on the Windows locale default (cp1252)."""
+
+    def setUp(self):
+        self._cwd = os.getcwd()
+        self._tmp = tempfile.TemporaryDirectory()
+        os.chdir(self._tmp.name)
+        self._saved = os.environ.get("EASYTRADER_BEARER_TOKEN_1")
+
+    def tearDown(self):
+        os.chdir(self._cwd)
+        self._tmp.cleanup()
+        if self._saved is None:
+            os.environ.pop("EASYTRADER_BEARER_TOKEN_1", None)
+        else:
+            os.environ["EASYTRADER_BEARER_TOKEN_1"] = self._saved
+
+    def test_load_env_persian_comment_under_cp1252_locale_default(self):
+        with open(".env", "w", encoding="utf-8") as f:
+            f.write("# پیکربندی محیطی کاوان\n")
+            f.write("EASYTRADER_BEARER_TOKEN_1=test-token\n")
+        os.environ.pop("EASYTRADER_BEARER_TOKEN_1", None)
+        with mock.patch("builtins.open", side_effect=cp1252_open):
+            auth_helper.load_env()
+        self.assertEqual(os.environ["EASYTRADER_BEARER_TOKEN_1"], "test-token")
+
+    def test_save_token_preserves_persian_lines_under_cp1252_locale_default(self):
+        with open(".env", "w", encoding="utf-8") as f:
+            f.write("# پیکربندی محیطی کاوان\n")
+            f.write("EASYTRADER_BEARER_TOKEN_1=test-old\n")
+        with mock.patch("builtins.open", side_effect=cp1252_open):
+            auth_helper.save_token_to_env("test-new", account_idx=1)
+        with open(".env", encoding="utf-8") as f:
+            content = f.read()
+        self.assertIn("# پیکربندی محیطی کاوان", content)
+        self.assertIn("EASYTRADER_BEARER_TOKEN_1=Bearer test-new", content)
 
 
 if __name__ == "__main__":
