@@ -4,10 +4,10 @@ import os
 import sys
 from pathlib import Path
 
-from PyQt6.QtCore import QObject, QProcess, QTimer, pyqtSignal
+from PyQt6.QtCore import QObject, QProcess, QProcessEnvironment, QTimer, pyqtSignal
 
 from gui.log_parsing import read_complete_lines
-from gui.paths import RUN_WATCHER_FLAG, is_frozen
+from gui.paths import RUN_WATCHER_FLAG, child_process_env, is_frozen
 
 
 class WatcherRunner(QObject):
@@ -54,6 +54,11 @@ class WatcherRunner(QObject):
         self._process.started.connect(self.process_started)
         self._process.finished.connect(self._on_finished)
         self._process.readyReadStandardError.connect(self._on_stderr)
+
+        env = QProcessEnvironment.systemEnvironment()
+        for key, value in child_process_env().items():
+            env.insert(key, value)
+        self._process.setProcessEnvironment(env)
 
         self._process.start(sys.executable, args)
         started = self._process.waitForStarted(1000)

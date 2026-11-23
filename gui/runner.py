@@ -6,7 +6,7 @@ from datetime import datetime
 from PyQt6.QtCore import QObject, QProcess, QProcessEnvironment, QTimer, pyqtSignal
 
 from gui.log_parsing import read_complete_lines
-from gui.paths import TRADING_MODULE, build_command, is_frozen
+from gui.paths import TRADING_MODULE, build_command, child_process_env, is_frozen
 
 
 class TradingRunner(QObject):
@@ -43,7 +43,8 @@ class TradingRunner(QObject):
         self._run_meta_seen = False
         program, args = build_command(is_frozen(), self.python_bin, self.script_path, self.extra_args)
         env = QProcessEnvironment.systemEnvironment()
-        env.insert("PYTHONUNBUFFERED", "1")  # live log lines instead of block-buffered output
+        for key, value in child_process_env().items():
+            env.insert(key, value)
         self._process.setProcessEnvironment(env)
         self._process.start(program, args)
         self._tail_timer.start()

@@ -46,6 +46,18 @@ def build_command(frozen: bool, executable: str, target: str,
     return executable, ["-m", target, *extra_args]
 
 
+def child_process_env() -> dict[str, str]:
+    """Environment overrides every trading/watcher child process must get.
+
+    PYTHONUTF8 forces UTF-8 for stdio and default file I/O regardless of the
+    host code page: the GUI decodes child output as UTF-8, and on Windows a
+    piped child otherwise inherits the ANSI code page (cp1252), which cannot
+    encode Persian broker text (UnicodeEncodeError mid-run, mojibake logs).
+    PYTHONUNBUFFERED keeps log lines live instead of block-buffered.
+    """
+    return {"PYTHONUNBUFFERED": "1", "PYTHONUTF8": "1"}
+
+
 def trading_script_args(argv: list[str]) -> list[str] | None:
     """Args to pass to the trading script if argv asks for it, else None."""
     if RUN_SCRIPT_FLAG not in argv:
