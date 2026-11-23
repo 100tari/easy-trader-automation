@@ -52,6 +52,20 @@ def make_order_payload(order_spec):
     return payload
 
 
+def _safe_log(message: str) -> None:
+    """print() that cannot raise on console encoding failures.
+
+    Windows gives piped stdout the ANSI code page (e.g. cp1252), which cannot
+    encode the Persian text in broker responses. A UnicodeEncodeError here
+    must never mask the HTTP verdict send_order already received, so fall
+    back to an ASCII-escaped rendering (encodable on every console).
+    """
+    try:
+        print(message)
+    except UnicodeEncodeError:
+        print(message.encode("ascii", "backslashreplace").decode("ascii"))
+
+
 async def send_order(session, order_spec, headers, label="", url=None):
     t0 = time.perf_counter()
     try:
@@ -66,10 +80,10 @@ async def send_order(session, order_spec, headers, label="", url=None):
                 # exception message.
                 data = await resp.text()
             elapsed = time.perf_counter() - t0
-            print(f"[{label}] t+{elapsed*1000:.1f}ms HTTP {resp.status} -> {data}")
+            _safe_log(f"[{label}] t+{elapsed*1000:.1f}ms HTTP {resp.status} -> {data}")
             return resp.status, data
     except Exception as e:
-        print(f"[{label}] ERROR: {e}")
+        _safe_log(f"[{label}] ERROR: {e}")
         return None, str(e)
 
 

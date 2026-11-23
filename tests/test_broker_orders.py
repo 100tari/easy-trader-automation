@@ -1,9 +1,21 @@
 import asyncio
+import builtins
 import os
 import unittest
+from unittest import mock
 
 from broker import orders as order_core
 from race_to_open import runner as race_runner
+
+_real_print = builtins.print
+
+
+def _cp1252_print(*args, **kwargs):
+    """Simulate Windows piped stdout: the ANSI code page (cp1252) encodes the
+    text before it is written, raising UnicodeEncodeError on Persian."""
+    text = " ".join(str(a) for a in args)
+    text.encode("cp1252")
+    _real_print(*args, **kwargs)
 
 
 class _FakeResponse:
@@ -83,6 +95,42 @@ class OrderCoreTests(unittest.TestCase):
         # 1700000000 -> 2023-11-14T...
         formatted = order_core.format_validity_date(1700000000)
         self.assertRegex(formatted, r"^\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}$")
+
+
+class TestSendOrderConsoleEncoding(unittest.TestCase):
+    """Windows regression: piped stdout uses the ANSI code page (cp1252).
+    Printing the broker's Persian response raised UnicodeEncodeError inside
+    send_order's try block, and the blanket except turned an already-received
+    HTTP verdict into (None, error) -> network_error, hiding a possibly
+    accepted live order."""
+
+    SPEC = {
+        "price": 37150,
+        "quantity": 1,
+        "symbolIsin": "IRO1KVAN0001",
+        "symbolName": "مس کاوان نماد",
+    }
+
+    def test_persian_response_verdict_survives_cp1252_console(self):
+        body = {"isSuccessful": True, "id": "o1", "message": "سفارش ثبت شد", "omsError": None}
+        session = _FakeSession(body)
+        with mock.patch("builtins.print", side_effect=_cp1252_print):
+            result = asyncio.run(
+                order_core.send_order(session, self.SPEC, {}, label="acc#1-req#1")
+            )
+        self.assertEqual(result, (200, body))
+
+    def test_persian_error_message_still_returns_network_error(self):
+        class _BoomSession:
+            def post(self, *a, **k):
+                raise RuntimeError("خطا در اتصال به کارگزار")
+
+        with mock.patch("builtins.print", side_effect=_cp1252_print):
+            result = asyncio.run(
+                order_core.send_order(_BoomSession(), self.SPEC, {}, label="acc#1-req#1")
+            )
+        self.assertIsNone(result[0])
+        self.assertIn("خطا", result[1])
 
 
 if __name__ == "__main__":
