@@ -44,6 +44,7 @@ a = Analysis(
     hiddenimports=[
         "aiohttp",
         "pytse_client",
+        "stdio",
         "broker",
         "broker.auth",
         "broker.clock",

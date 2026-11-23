@@ -21,6 +21,7 @@ from queue_watch.recorder import Recorder, default_path
 from queue_watch.synthetic import collapse_series
 from queue_watch.tokens import customer_isin, read_ls_cookie, read_token, token_valid_for
 from queue_watch.watcher import Event, Watcher
+from stdio import ensure_utf8_stdio
 
 
 async def run_replay(
@@ -73,6 +74,7 @@ def _make_synthetic_jwt(exp: float) -> str:
 
 
 def main(argv: list[str] | None = None) -> int:
+    ensure_utf8_stdio()
     parser = argparse.ArgumentParser(description="Queue Watcher daemon process")
     parser.add_argument("--state", default="logs/queue-watch-state.json", help="Path to state JSON file")
     parser.add_argument(

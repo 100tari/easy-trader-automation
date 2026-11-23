@@ -18,6 +18,7 @@ from race_to_open.scheduling import (
     token_covers_run,
     token_required_seconds,
 )
+from stdio import ensure_utf8_stdio
 
 
 async def acquire_tokens(config: RunConfig, horizon_epoch: float) -> list[str]:
@@ -145,4 +146,5 @@ async def main(argv: list[str] | None = None) -> None:
 
 
 def run_cli(argv: list[str] | None = None) -> None:
+    ensure_utf8_stdio()
     asyncio.run(main(argv))

@@ -2,16 +2,16 @@ import os
 import sys
 
 from gui.paths import trading_script_args, watcher_script_args
+from stdio import ensure_utf8_stdio
 
 
 def run_trading_script(extra_args: list[str]) -> None:
     """Execute the race-to-open runner in-process (used by frozen builds)."""
     from race_to_open.cli import run_cli
 
-    # The GUI reads this process's stdout through a pipe: unbuffered so log
-    # lines show up as they happen, not when a block buffer fills.
-    if sys.stdout is not None:
-        sys.stdout.reconfigure(line_buffering=True)
+    # The GUI reads this process's stdout through a pipe: UTF-8 so Persian
+    # broker text survives, unbuffered so log lines show up as they happen.
+    ensure_utf8_stdio()
     run_cli(extra_args)
 
 
