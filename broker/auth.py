@@ -6,15 +6,19 @@ import asyncio
 
 
 def _write_env_file(path: str, content: str) -> None:
-    """Write .env content with owner-only permissions (0600).
+    """Write .env content atomically with owner-only permissions (0600).
 
     Bearer tokens and session cookies are secrets; the file must not be
     world- or group-readable (POSIX open would otherwise yield 0644 under a
-    0022 umask).
+    0022 umask). A tmp-file + os.replace prevents concurrent readers (the
+    watcher process re-parses .env on every request) from seeing a truncated
+    file, and a crash mid-write never corrupts the real file.
     """
-    fd = os.open(path, os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600)
+    tmp = path + ".tmp"
+    fd = os.open(tmp, os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600)
     with os.fdopen(fd, "w", encoding="utf-8") as f:
         f.write(content)
+    os.replace(tmp, path)
 
 def load_env():
     """Loads environment variables from .env file into os.environ if they are not already set."""

@@ -8,6 +8,11 @@ import sys
 import time
 from typing import Any, Callable
 
+# Sentinel: created by the GUI runner to request a graceful stop without a
+# signal (Windows lacks SIGTERM support in asyncio's Proactor event loop).
+# The watcher checks for this file each cycle and exits cleanly.
+STOP_MARKER = ".watcher-stop"
+
 from broker.orders import order_url
 from queue_watch.composite import CompositeFeed
 from queue_watch.config import (
@@ -415,6 +420,12 @@ class Watcher:
     async def run(self, stop_event: asyncio.Event) -> None:
         try:
             while not stop_event.is_set():
+                # Platform-independent stop check: the GUI runner creates this
+                # marker before waiting for the child to exit, so the watcher
+                # can drain trade tasks before the process is killed.
+                if Path(STOP_MARKER).is_file():
+                    stop_event.set()
+                    break
                 try:
                     await self.cycle()
                 except Exception as e:

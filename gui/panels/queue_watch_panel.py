@@ -277,7 +277,7 @@ class QueueWatchPanel(QWidget):
                     return
 
             w.armed = True
-            w.arm_id = int(time.time())
+            w.arm_id = int(time.time() * 1000)
         else:
             w.armed = False
             w.arm_id = 0

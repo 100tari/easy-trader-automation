@@ -41,8 +41,10 @@ def write_env(updates: dict[str, str], path: str = ".env") -> None:
         if key not in seen:
             lines.append(f"{key}={val}\n")
 
-    with open(path, "w", encoding="utf-8") as f:
+    tmp = path + ".tmp"
+    with open(tmp, "w", encoding="utf-8") as f:
         f.writelines(lines)
+    os.replace(tmp, path)
 
 
 def load_orders(env: dict) -> list:

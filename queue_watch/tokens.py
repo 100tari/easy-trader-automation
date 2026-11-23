@@ -16,7 +16,7 @@ def _parse_env_file(env_path: str) -> dict[str, str]:
     res = {}
     try:
         content = path.read_text(encoding="utf-8")
-    except OSError:
+    except (OSError, UnicodeDecodeError):
         return {}
     for line in content.splitlines():
         line = line.strip()

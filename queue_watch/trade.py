@@ -35,7 +35,19 @@ async def execute_watch_trade(
         emit("trade_blocked", watch.id, watch.symbol, {"reason": f"invalid_quantity: {e}"}, now)
         return
 
-    tok = token_reader(watch.account) if token_reader else read_token(watch.account)
+    tok = None
+    try:
+        tok = token_reader(watch.account) if token_reader else read_token(watch.account)
+    except Exception:
+        emit(
+            "token_warning",
+            watch.id,
+            watch.symbol,
+            {"account": watch.account, "reason": "read_token_exception"},
+            now,
+        )
+        return
+
     if not token_valid_for(tok, seconds=60.0, now=now):
         emit(
             "token_warning",

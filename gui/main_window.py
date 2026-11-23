@@ -296,6 +296,17 @@ class MainWindow(QMainWindow):
         self._runner.start()
 
     def closeEvent(self, event) -> None:
+        if self._runner is not None and self._runner.is_running():
+            res = QMessageBox.question(
+                self,
+                "Trading Runner Running",
+                "A trading burst is in progress. Closing the window will kill the running orders. Proceed?",
+                QMessageBox.StandardButton.Yes | QMessageBox.StandardButton.No,
+            )
+            if res != QMessageBox.StandardButton.Yes:
+                event.ignore()
+                return
+
         has_armed_trade = any(
             w.action in ("sell", "buy") and w.armed
             for w in getattr(self.queue_watch_panel, "watches", [])

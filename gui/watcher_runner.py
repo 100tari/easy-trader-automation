@@ -8,6 +8,7 @@ from PyQt6.QtCore import QObject, QProcess, QProcessEnvironment, QTimer, pyqtSig
 
 from gui.log_parsing import read_complete_lines
 from gui.paths import RUN_WATCHER_FLAG, child_process_env, is_frozen
+from queue_watch.watcher import STOP_MARKER
 
 
 class WatcherRunner(QObject):
@@ -98,12 +99,22 @@ class WatcherRunner(QObject):
         """Terminate process cleanly, killing if timeout expires."""
         self._poll_timer.stop()
 
-        if self._process is not None:
-            if self._process.state() != QProcess.ProcessState.NotRunning:
-                self._process.terminate()
-                if not self._process.waitForFinished(timeout_ms):
-                    self._process.kill()
-                    self._process.waitForFinished(1000)
+        if self._process is not None and self._process.state() != QProcess.ProcessState.NotRunning:
+            # Create the stop marker so the child can exit gracefully and
+            # drain in-flight trade tasks (BUG-1, Windows-only degrades to
+            # kill/timeout if the marker is checked between cycles).
+            try:
+                Path(STOP_MARKER).touch()
+            except OSError:
+                pass
+            self._process.terminate()
+            if not self._process.waitForFinished(timeout_ms):
+                self._process.kill()
+                self._process.waitForFinished(1000)
+            try:
+                Path(STOP_MARKER).unlink(missing_ok=True)
+            except OSError:
+                pass
 
         # Final drain of remaining complete lines
         self._poll_events()

@@ -30,6 +30,8 @@ import statistics
 import sys
 from datetime import datetime
 
+from stdio import ensure_utf8_stdio
+
 LABEL_RE = re.compile(r"acc#(\d+)-req#\d+")
 
 
@@ -174,6 +176,7 @@ def analyze(paths):
 
 
 if __name__ == "__main__":
+    ensure_utf8_stdio()
     paths = sys.argv[1:] if len(sys.argv) > 1 else sorted(glob.glob("logs/run-*.jsonl"))
     if not paths:
         print("No logs/run-*.jsonl files found (and none given on the command line).")

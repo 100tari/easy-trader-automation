@@ -13,6 +13,8 @@ import time
 
 import aiohttp
 
+from stdio import ensure_utf8_stdio
+
 if __package__ in (None, ""):
     sys.path.insert(0, str(Path(__file__).resolve().parent.parent))
 
@@ -111,4 +113,5 @@ async def main():
 
 
 if __name__ == "__main__":
+    ensure_utf8_stdio()
     asyncio.run(main())

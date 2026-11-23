@@ -18,6 +18,7 @@ from broker import auth as auth_helper
 from broker.orders import build_headers
 from queue_watch.broker_stream import BOOK_FIELDS, SYMBOL_FIELDS, StreamAuth
 from queue_watch.tokens import customer_isin, read_ls_cookie, read_token
+from stdio import ensure_utf8_stdio
 
 
 async def probe_rest(account: int, isin: str, seconds: int) -> int:
@@ -197,4 +198,5 @@ def main(argv: list[str] | None = None) -> int:
 
 
 if __name__ == "__main__":
+    ensure_utf8_stdio()
     sys.exit(main())

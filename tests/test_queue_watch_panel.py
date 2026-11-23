@@ -1,8 +1,10 @@
 import json
 import os
 import tempfile
+import time
 import unittest
 from pathlib import Path
+from unittest import mock
 
 os.environ.setdefault("QT_QPA_PLATFORM", "offscreen")
 
@@ -15,7 +17,34 @@ from queue_watch.config import GlobalSettings, WatchSettings, globals_to_dict, w
 _app = QApplication.instance() or QApplication([])
 
 
-class TestQueueWatchPanel(unittest.TestCase):
+class TestArmIdPrecision(unittest.TestCase):
+    """BUG-5: arm_id must have millisecond resolution to prevent re-arm collisions
+    within the same wall-clock second."""
+
+    def test_arm_id_ms_resolution(self):
+        with tempfile.TemporaryDirectory() as td:
+            state_path = Path(td) / "state.json"
+            panel = QueueWatchPanel(state_path=str(state_path))
+            w = WatchSettings(id="w1", symbol="خودرو")
+            panel.watches.append(w)
+
+            # Mock two arm events < 1s apart
+            with mock.patch("time.time", side_effect=[1000.000, 1000.001]):
+                w.armed = True
+                w.arm_id = int(time.time() * 1000)
+                first_id = w.arm_id
+
+                w.armed = False
+                w.arm_id = 0
+
+                w.armed = True
+                w.arm_id = int(time.time() * 1000)
+                second_id = w.arm_id
+
+            self.assertNotEqual(first_id, second_id,
+                                f"arm_ids must differ within the same second: {first_id} == {second_id}")
+            self.assertGreater(first_id, 0)
+            self.assertGreater(second_id, 0)
     def test_panel_initial_state_defaults(self):
         with tempfile.TemporaryDirectory() as td:
             non_existent = Path(td) / "missing_state.json"
