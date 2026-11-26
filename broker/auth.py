@@ -3,9 +3,11 @@ import time
 import json
 import base64
 import asyncio
+import tempfile
+from pathlib import Path
 
 
-def _write_env_file(path: str, content: str) -> None:
+def write_env_file(path: str, content: str) -> None:
     """Write .env content atomically with owner-only permissions (0600).
 
     Bearer tokens and session cookies are secrets; the file must not be
@@ -14,11 +16,17 @@ def _write_env_file(path: str, content: str) -> None:
     watcher process re-parses .env on every request) from seeing a truncated
     file, and a crash mid-write never corrupts the real file.
     """
-    tmp = path + ".tmp"
-    fd = os.open(tmp, os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600)
-    with os.fdopen(fd, "w", encoding="utf-8") as f:
-        f.write(content)
-    os.replace(tmp, path)
+    tmp = tempfile.NamedTemporaryFile(
+        mode="w", encoding="utf-8", dir=Path(path).parent, prefix=".env-", delete=False,
+    )
+    try:
+        with tmp:
+            if os.name == "posix":
+                os.fchmod(tmp.fileno(), 0o600)
+            tmp.write(content)
+        os.replace(tmp.name, path)
+    finally:
+        Path(tmp.name).unlink(missing_ok=True)
 
 def load_env():
     """Loads environment variables from .env file into os.environ if they are not already set."""
@@ -101,7 +109,7 @@ def save_token_to_env(token, account_idx=1):
 
 
 def _persist_env_lines(env_lines: list[str]) -> None:
-    _write_env_file(".env", "".join(env_lines))
+    write_env_file(".env", "".join(env_lines))
 
 
 def _cookie_matches_host(domain: str, host: str) -> bool:
@@ -260,5 +268,4 @@ if __name__ == "__main__":
         print(f"Success! Token expires at: {get_token_expiry(token)}")
     else:
         print("Failed to get token.")
-
 

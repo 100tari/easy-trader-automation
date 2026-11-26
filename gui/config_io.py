@@ -1,6 +1,8 @@
 import json
 import os
 
+from broker.auth import write_env_file
+
 
 def read_env(path: str = ".env") -> dict[str, str]:
     """Parses a .env-style file into a flat dict. Missing file returns {}."""
@@ -41,10 +43,7 @@ def write_env(updates: dict[str, str], path: str = ".env") -> None:
         if key not in seen:
             lines.append(f"{key}={val}\n")
 
-    tmp = path + ".tmp"
-    with open(tmp, "w", encoding="utf-8") as f:
-        f.writelines(lines)
-    os.replace(tmp, path)
+    write_env_file(path, "".join(lines))
 
 
 def load_orders(env: dict) -> list:

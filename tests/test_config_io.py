@@ -1,6 +1,8 @@
 import os
+import stat
 import tempfile
 import unittest
+from unittest import mock
 
 from gui.config_io import read_env, write_env, load_orders, dump_orders
 
@@ -77,6 +79,31 @@ class TestWriteEnv(unittest.TestCase):
             content = f.read()
         self.assertIn("# keep me", content)
         self.assertIn("UNRELATED=1", content)
+
+    @unittest.skipUnless(os.name == "posix", "requires POSIX file modes")
+    def test_rewrite_keeps_env_private_without_reusing_stale_temp(self):
+        write_env({"TOKEN": "test-secret"}, self.path)
+        os.chmod(self.path, 0o600)
+        stale = self.path + ".tmp"
+        with open(stale, "w", encoding="utf-8") as f:
+            f.write("stale")
+        os.chmod(stale, 0o644)
+
+        write_env({"ORDER_CAP": "8"}, self.path)
+
+        self.assertEqual(stat.S_IMODE(os.stat(self.path).st_mode), 0o600)
+        self.assertEqual(read_env(self.path), {"TOKEN": "test-secret", "ORDER_CAP": "8"})
+        with open(stale, encoding="utf-8") as f:
+            self.assertEqual(f.read(), "stale")
+
+    def test_failed_replace_preserves_old_env_and_cleans_temp(self):
+        write_env({"TOKEN": "test-old"}, self.path)
+        with mock.patch("os.replace", side_effect=OSError("simulated replace failure")):
+            with self.assertRaisesRegex(OSError, "simulated replace failure"):
+                write_env({"TOKEN": "test-new"}, self.path)
+
+        self.assertEqual(read_env(self.path), {"TOKEN": "test-old"})
+        self.assertEqual(os.listdir(self.tmpdir.name), [".env"])
 
 
 class TestOrdersRoundTrip(unittest.TestCase):
