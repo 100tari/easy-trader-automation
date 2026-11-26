@@ -129,7 +129,7 @@ class TestRunScriptEntrypoint(unittest.TestCase):
             cwd=REPO, env=env, capture_output=True, text=True, timeout=60,
         )
         self.assertEqual(res.returncode, 0, res.stderr)
-        self.assertIn("EasyTrader High-Precision Trading Automation", res.stdout)
+        self.assertIn("Paced EasyTrader opening-window order submission", res.stdout)
         self.assertIn("--now", res.stdout)
 
 

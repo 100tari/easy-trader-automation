@@ -10,7 +10,7 @@ from broker.auth import get_valid_token
 from broker.clock import get_clock_offset
 from broker.orders import build_headers
 from race_to_open.config import RunConfig, resolve_orders
-from race_to_open.runner import log_run_meta, run_open_window, warm_up_connections
+from race_to_open.runner import MIN_DISPATCH_GAP_SECONDS, log_run_meta, run_open_window, warm_up_connections
 from race_to_open.scheduling import (
     parse_time_today,
     resolve_run_epochs,
@@ -37,11 +37,11 @@ async def acquire_tokens(config: RunConfig, horizon_epoch: float) -> list[str]:
 
 
 async def main(argv: list[str] | None = None) -> None:
-    parser = argparse.ArgumentParser(description="EasyTrader High-Precision Trading Automation")
+    parser = argparse.ArgumentParser(description="Paced EasyTrader opening-window order submission")
     parser.add_argument(
         "--now",
         action="store_true",
-        help="Execute order burst immediately without waiting for start time.",
+        help="Submit live orders after warm-up instead of waiting for the configured target.",
     )
     args = parser.parse_args(argv)
 
@@ -49,6 +49,8 @@ async def main(argv: list[str] | None = None) -> None:
     orders = resolve_orders(cfg.orders_to_place)
 
     clock_offset = 0.0
+    clock_source = "local"
+    clock_rtt = None
     if args.now:
         horizon_epoch = time.time()
     else:
@@ -91,11 +93,8 @@ async def main(argv: list[str] | None = None) -> None:
     )
     async with aiohttp.ClientSession(connector=connector) as session:
         if args.now:
-            ramp_epoch = time.time()
-            target_epoch = time.time()
-            print("Bypassing sleep wait and executing order burst immediately (--now mode)...")
-            print("Warming up connections...")
-            await warm_up_connections(session, headers_list, cfg.url)
+            print("--now mode submits live orders after warm-up.")
+            warmup_budget = 2.0
         else:
             if cfg.auto_clock_sync:
                 now = time.time()
@@ -103,14 +102,21 @@ async def main(argv: list[str] | None = None) -> None:
                 max_sync_s = min(2.0, max(0.0, warmup_target - now))
                 if max_sync_s > 0.1:
                     try:
-                        clock_offset, clk_rtt, clk_src = await asyncio.wait_for(
+                        measured_offset, clock_rtt, clk_src = await asyncio.wait_for(
                             get_clock_offset(session, cfg.url), timeout=max_sync_s
                         )
-                        print(f"[clock] Sync via {clk_src}: offset={clock_offset*1000:+.1f}ms, rtt={clk_rtt*1000:.1f}ms")
-                        ramp_epoch -= clock_offset
-                        target_epoch -= clock_offset
-                        if cfg.send_end_epoch:
-                            cfg.send_end_epoch -= clock_offset
+                        if clk_src.startswith("ntp:"):
+                            clock_source = clk_src
+                            clock_offset = measured_offset
+                            ramp_epoch -= clock_offset
+                            target_epoch -= clock_offset
+                            if cfg.send_end_epoch is not None:
+                                cfg.send_end_epoch -= clock_offset
+                            print(f"[clock] Sync via {clock_source}: offset={clock_offset*1000:+.1f}ms, "
+                                  f"rtt={clock_rtt*1000:.1f}ms")
+                        else:
+                            clock_source = "http-date"
+                            print("[clock] HTTP Date too coarse for dispatch; using unadjusted local clock.")
                     except Exception as e:
                         print(f"[clock] Sync skipped ({e}); using unadjusted local clock.")
                 else:
@@ -121,19 +127,26 @@ async def main(argv: list[str] | None = None) -> None:
                 print(f"Waiting until warm-up time (~{cfg.warmup_lead_seconds:.1f}s before ramp start)...")
                 sleep_until(warmup_epoch)
 
-            print("Warming up connections...")
-            await warm_up_connections(session, headers_list, cfg.url)
+            warmup_budget = min(2.0, max(0.0, max(ramp_epoch, target_epoch) - time.time()))
 
-            print(f"Waiting until ramp start {cfg.ramp_start_time} (epoch {ramp_epoch:.3f})...")
-            sleep_until(ramp_epoch)
+        if warmup_budget > 0:
+            print("Warming up connections...")
+            try:
+                await asyncio.wait_for(
+                    warm_up_connections(session, headers_list, cfg.url), timeout=warmup_budget,
+                )
+            except TimeoutError:
+                print("[warmup] Deadline reached; warm connection not confirmed.")
+        if args.now:
+            ramp_epoch = target_epoch = time.time()
 
         print(
-            f"Sending for {cfg.num_accounts} accounts, rate-shaped "
-            f"{cfg.base_rate_per_sec}->{cfg.peak_rate_per_sec}/s, "
-            "not waiting on responses between sends..."
+            f"Arming {cfg.num_accounts} account(s) with a shared "
+            f"{MIN_DISPATCH_GAP_SECONDS * 1000:.0f} ms minimum dispatch gap."
         )
         try:
-            log_run_meta(ramp_epoch, target_epoch, cfg, clock_offset=clock_offset)
+            log_run_meta(ramp_epoch, target_epoch, cfg, clock_offset=clock_offset,
+                         clock_source=clock_source, clock_rtt=clock_rtt)
         except Exception as e:
             print(f"log_run_meta failed (non-fatal): {e}")
         _, accepted_counts = await run_open_window(

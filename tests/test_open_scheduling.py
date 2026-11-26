@@ -91,7 +91,7 @@ class _CountingSend:
 
     async def __call__(self, session, order_spec, headers, label):
         self.calls.append((label, order_spec["quantity"], asyncio.get_event_loop().time()))
-        return 200, {"isSuccessful": False, "id": "", "message": "x"}
+        return 200, {"isSuccessful": False, "omsError": [{"code": 11000}]}
 
 
 class TestRunOpenWindowLimits(unittest.TestCase):
@@ -118,12 +118,12 @@ class TestRunOpenWindowLimits(unittest.TestCase):
 
     def test_stagger_spreads_accounts_within_tick(self):
         fake = _CountingSend()
-        cfg = RunConfig(max_sends=1, account_stagger_seconds=0.05)
+        cfg = RunConfig(max_sends=1, account_stagger_seconds=0.40, tail_min_seconds=1.5)
         self._run(cfg, fake, accounts=3)
         times = sorted(c[2] for c in fake.calls)
         self.assertEqual(len(times), 3)
-        self.assertGreaterEqual(times[1] - times[0], 0.04)
-        self.assertGreaterEqual(times[2] - times[1], 0.04)
+        self.assertGreaterEqual(times[1] - times[0], 0.39)
+        self.assertGreaterEqual(times[2] - times[1], 0.39)
 
     def test_end_epoch_in_past_sends_nothing(self):
         fake = _CountingSend()

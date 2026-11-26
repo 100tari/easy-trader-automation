@@ -1,6 +1,6 @@
 # EasyTrader High-Precision Trading Automation
 
-A high-precision, rate-capped, race-to-open automated order submission tool for Mofid Brokerage's **EasyTrader (ایزی‌تریدر)** platform. The system uses browser automation to automatically handle the multi-factor authentication (MFA/OTP) login gateway for multiple accounts, intercept OIDC bearer tokens, and execute orders concurrently for all users exactly at the market open with sub-millisecond pacing.
+A paced opening-window order submission tool for Mofid Brokerage's **EasyTrader (ایزی‌تریدر)** platform. It prepares authenticated sessions before the configured target and dispatches serially. Client timing does not determine broker eligibility or exchange queue position.
 
 ---
 
@@ -44,12 +44,11 @@ sequenceDiagram
         end
     end
     Script->>Script: Parse ORDERS_TO_PLACE from .env
-    Script->>Script: High-precision sleep until RAMP_START_TIME
-    loop Concurrent Burst per interval (SAFE_RATE_PER_SEC)
-        note over Script, Broker: Sends batch requests concurrently for ALL active accounts in parallel
-        Script->>Broker: POST orders (Account 1 token)
-        Script->>Broker: POST orders (Account 2 token)
-        Broker-->>Script: Batch Responses
+    Script->>Script: Warm connections, then wait for target
+    loop Until cutoff or stop condition
+        Script->>Broker: POST one order
+        Broker-->>Script: Verdict
+        Script->>Script: Respect shared dispatch gap before next order
     end
     Script->>Script: Log attempts to logs/run-<date>.jsonl
 ```
@@ -93,18 +92,18 @@ Configure your parameters inside `.env`:
 | Parameter | Example Value | Description |
 |---|---|---|
 | `URL` | `https://api-mts.orbis.easytrader.ir/core/api/v2/order` | EasyTrader broker order endpoint. |
-| `RAMP_START_TIME` | `08:44:57.500` | The exact wall-clock time to begin retry order submissions. |
-| `TARGET_OPEN_TIME` | `08:45:00.000` | The server's true market opening time. |
-| `SAFE_RATE_PER_SEC` | `30` | Number of concurrent requests to fire per second. |
+| `RAMP_START_TIME` | `08:44:57.500` | Preparation reference for token refresh and connection warm-up. Not a pre-target order trigger. |
+| `TARGET_OPEN_TIME` | `08:45:00.000` | Earliest configured submission time. Does not guarantee the symbol is eligible. |
+| `SAFE_RATE_PER_SEC` | `30` | Default requested tick rate. Cannot override serial submission or the run-wide 350 ms client dispatch floor. |
 | `ORDER_CAP` | `8` | Maximum number of orders that must be accepted before stopping. |
 | `MAX_CONSECUTIVE_REAL_FAILURES` | `5` | Circuit breaker to abort execution if the API returns repeated real errors. |
-| `TAIL_MIN_SECONDS` | `1.0` | Floor for the post-open grace window. |
+| `TAIL_MIN_SECONDS` | `1.0` | Window for starting submissions after the target. In-flight responses may arrive after it. |
 | `TOKEN_MARGIN_SECONDS` | `120` | A saved token must stay valid until `TARGET_OPEN_TIME` + tail + this margin, otherwise it is replaced via browser login before the run. |
 | `TOKEN_REFRESH_LEAD_SECONDS` | `300` | Tokens are re-checked this long before warm-up (time for an interactive re-login if one expired while waiting). The run aborts before sending if a token still can't cover it. |
-| `SKIP_MISSED_SLOTS` | `1` | `1`: a send slot the loop missed (event-loop stall) is dropped instead of being made up in a burst above the rate cap. `0` restores the old catch-up behavior. |
+| `SKIP_MISSED_SLOTS` | `1` | Skip missed scheduled ticks. Either setting still respects the minimum dispatch gap and cutoff. |
 | `SEND_END_TIME` | _(empty)_ | Optional hard stop for new sends (`HH:MM:SS[.fff]`, same day as `TARGET_OPEN_TIME`, must be after it). Empty = only the tail window ends the run. |
 | `MAX_SENDS` | `0` | Stop scheduling after this many send ticks. `0` = off. |
-| `ACCOUNT_STAGGER_MS` | `0` | Delay between accounts inside one tick (account *k* waits *k* × this). `0` = all at the same instant. |
+| `ACCOUNT_STAGGER_MS` | `0` | Extra lower bound for an account's start within a tick (zero-based index × value). `0` removes this bound, not shared pacing. |
 | `VOLUME_STEP` | `0` | Lower the quantity by this much each tick (floor 1, never above the order quantity) so repeated orders differ. **Untested against the broker.** `0` = off. |
 | `VOLUME_STEP_RESET` | `0` | Return to full quantity every N ticks. `0` = never. |
 | `NUM_ACCOUNTS` | `2` | Number of trading accounts to login and submit orders for. |
@@ -137,13 +136,13 @@ Run the race-to-open module 5–10 minutes before the market opens:
 .venv/bin/python -m race_to_open
 ```
 
-To run immediately without waiting for `RAMP_START_TIME` (useful for testing or out-of-hours dry runs), pass the `--now` flag:
+`--now` submits **live orders** after warm-up. It is not a dry run:
 ```bash
 .venv/bin/python -m race_to_open --now
 ```
 
 ### Offline Log Calibration (`tools/analyze_logs.py`)
-After a trading session, summarize acceptance offset, RTT distribution, and unclassified responses:
+After a trading session, replay broker verdicts, summarize client timing, and compare reclassified results against historical labels without printing broker payloads:
 ```bash
 .venv/bin/python -m tools.analyze_logs
 ```
@@ -152,9 +151,9 @@ After a trading session, summarize acceptance offset, RTT distribution, and uncl
 1. **Multi-User Token Check:** The script validates your existing Bearer tokens (`EASYTRADER_BEARER_TOKEN_1`, `EASYTRADER_BEARER_TOKEN_2`, etc.) based on `NUM_ACCOUNTS`.
 2. **Sequential Browser Login Prompts:** For any accounts with missing or expired tokens, a headed Chromium browser window pops up using a distinct local user profile (e.g. `./.playwright_session_1`, `./.playwright_session_2`). Log in and enter OTP.
 3. **Session Interception:** Once logged in, the script intercepts the token, saves it to `.env` under the correct index, closes the browser, and proceeds to check the next account.
-4. **Precision Sleep:** Once all accounts are authenticated, the terminal goes to sleep, waiting precisely for `RAMP_START_TIME`.
-5. **High-Speed Batch Burst:** The script schedules and fires requests for **all active accounts in parallel** using `asyncio.gather` on each rate-capped interval.
-6. **Per-Account Circuit Breakers:** `ORDER_CAP` and `MAX_CONSECUTIVE_REAL_FAILURES` are tracked independently per account. If Account 1 completes its cap or fails, it is disabled while Account 2 continues running.
+4. **Prepare:** Connections warm up with a bounded read-only request. New orders wait until the target.
+5. **Dispatch:** One order at a time. Starts are at least 350 ms apart across accounts in this process. This local safety margin is not a statement of broker policy.
+6. **Stop:** Each account has an acceptance cap and failure limit. An interval or hours rejection stops the run. A transport failure or ambiguous verdict stops submissions and requires checking order status at the broker before running again.
 7. **Logging:** Detailed JSON logs are written to `logs/run-YYYY-MM-DD.jsonl`.
  
 ---
@@ -310,19 +309,9 @@ async def handle_request(request):
 
 ---
 
-## 2. Paced Parallel Batch Loops
+## 2. Opening-window scheduler
 
-The `run_open_window()` scheduler runs concurrent tasks in batches using `asyncio.gather`. At each interval, it snapshots the list of active account indexes and maps order requests:
-
-```python
-tasks = []
-current_batch = list(active_accounts)
-for idx in current_batch:
-    label = f"acc#{idx+1}-req#{sent_count + 1}"
-    tasks.append(send_order(session, order_spec, headers_list[idx], label))
-
-results = await asyncio.gather(*tasks)
-```
+`run_open_window()` maps the target and cutoff onto a monotonic clock. It checks admission immediately before each dispatch, waits for the response, and counts only explicit broker acknowledgements. Use one opening runner at a time; this gap is not coordinated across separate processes or Queue Watch.
 
 ---
 
@@ -333,3 +322,27 @@ results = await asyncio.gather(*tasks)
 .venv/bin/python -m unittest discover -p "test_*.py"
 ```
 `broker/auth.py` parses `.env` without overriding values already defined in `os.environ`, allowing tests under `tests/` to run completely offline with mocked sessions and tokens.
+
+### Simulated broker
+
+Run the real transport and scheduler against an ephemeral loopback server, without login or `.env`:
+
+```bash
+.venv/bin/python -m unittest tests.integration_simulated_broker
+```
+
+Start a standalone simulation for manual testing:
+
+```bash
+.venv/bin/python -m tools.simulated_broker --port 8008 --session-after 5 --open-after 15
+```
+
+From a second terminal, submit a fake order:
+
+```bash
+curl --noproxy '*' http://127.0.0.1:8008/core/api/v2/order \
+  -H 'Content-Type: application/json' \
+  -d '{"order":{"symbolIsin":"SIM","quantity":1,"price":100}}'
+```
+
+The simulator binds only to `127.0.0.1`, uses no credentials, and does not forward requests. It models a global 300 ms interval before hours, symbol-state, and price checks; allowed prices are 90–110. Those are simulation choices, not verified OMS rules. `GET /health` and `HEAD` on the order path do not consume an order slot. Use `--min-gap-ms` to change the model, not the production dispatch floor.

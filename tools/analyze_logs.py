@@ -1,26 +1,11 @@
 """
-Offline calibration tool. Run standalone after a real trading day:
+Offline verdict replay. Run after a trading day:
 
     python -m tools.analyze_logs
     python -m tools.analyze_logs logs/run-2026-08-06.jsonl   # a specific file
 
-Reads every logs/run-*.jsonl file (or the files given on the command line),
-and reports:
-  1. Per-account "acceptance offset" = first confirmed-accepted wall_time
-     minus that run's TARGET_OPEN_TIME, aggregated as mean/stdev/min/max
-     across every run found. This is the number to use for tuning
-     RAMP_START_TIME / PEAK_HOLD_SECONDS / RATE_TAPER_SECONDS -- e.g. if the
-     mean offset is +0.6s with a stdev of 0.2s, TARGET_OPEN_TIME is
-     consistently ~0.6s early and the peak-rate window should be centered
-     there, not directly on TARGET_OPEN_TIME.
-  2. RTT distribution (min/median/mean/max), useful for sizing
-     TAIL_MIN_SECONDS and WARMUP_LEAD_SECONDS.
-  3. Every distinct "unknown" response body seen, with counts -- this is
-     the marker-mining step: fold real recurring text into
-     NOT_YET_OPEN_MARKERS / REAL_FAILURE_MARKERS in broker/orders.py
-     once you know what each one means.
-
-Stdlib-only (avoids pulling in broker.auth/aiohttp just to read JSONL).
+Reports client timestamps for explicitly acknowledged orders, elapsed times,
+and verdict counts. Never prints response bodies.
 """
 
 import glob
@@ -29,7 +14,9 @@ import re
 import statistics
 import sys
 from datetime import datetime
+from collections import Counter
 
+from race_to_open.verdict import classify_open_attempt, order_error_codes
 from stdio import ensure_utf8_stdio
 
 LABEL_RE = re.compile(r"acc#(\d+)-req#\d+")
@@ -56,7 +43,9 @@ def load_entries(paths):
                     if not line:
                         continue
                     try:
-                        entries.append((path, line_no, json.loads(line)))
+                        entry = json.loads(line)
+                        if isinstance(entry, dict):
+                            entries.append((path, line_no, entry))
                     except json.JSONDecodeError as e:
                         print(f"  ! {path}:{line_no} - skipping unparseable line: {e}")
         except OSError as e:
@@ -73,7 +62,9 @@ def analyze(paths):
     runs = []          # list of dicts: {target_epoch, ramp_epoch, attempts: [...]}
     current_run = None
     current_path = None
-    unknown_bodies = {}  # response fingerprint -> count
+    verdict_counts = Counter()
+    error_counts = Counter()
+    label_changes = Counter()
     all_rtts = []
 
     for path, line_no, e in entries:
@@ -82,8 +73,6 @@ def analyze(paths):
             # merge its bare attempt entries into a run bucket from a
             # different file/session.
             current_path = path
-            if current_run is not None and current_run.get("target_epoch") is None and not current_run["attempts"]:
-                pass  # empty placeholder from a previous file, safe to replace
             current_run = None
         if e.get("type") == "run_meta":
             current_run = {
@@ -96,7 +85,7 @@ def analyze(paths):
             continue
 
         # Regular attempt entry
-        if "classification" not in e:
+        if "classification" not in e and "status" not in e:
             continue
 
         if current_run is None:
@@ -107,14 +96,18 @@ def analyze(paths):
             current_run = {"target_epoch": None, "ramp_epoch": None, "attempts": [], "source": f"{path} (no run_meta)"}
             runs.append(current_run)
 
-        current_run["attempts"].append(e)
+        data = e.get("response")
+        verdict = classify_open_attempt(e.get("status"), data) if "status" in e else "unverified"
+        current_run["attempts"].append((e, verdict))
+        verdict_counts[verdict] += 1
+        if verdict != "accepted":
+            error_counts.update(order_error_codes(data))
+        historical = e.get("classification")
+        if historical and historical != verdict:
+            label_changes[(historical, verdict)] += 1
 
         if e.get("rtt_ms") is not None:
             all_rtts.append(e["rtt_ms"])
-
-        if e["classification"] == "unknown":
-            body = json.dumps(e.get("response"), ensure_ascii=False, sort_keys=True)
-            unknown_bodies[body] = unknown_bodies.get(body, 0) + 1
 
     # --- Acceptance offset ---
     offsets = []
@@ -122,8 +115,8 @@ def analyze(paths):
         if run["target_epoch"] is None:
             continue
         first_accept_by_account = {}
-        for a in run["attempts"]:
-            if a["classification"] != "accepted":
+        for a, verdict in run["attempts"]:
+            if verdict != "accepted" or not a.get("wall_time"):
                 continue
             acc = account_from_label(a.get("label"))
             t = parse_iso(a["wall_time"])
@@ -134,7 +127,7 @@ def analyze(paths):
 
     print(f"Parsed {len(entries)} log lines across {len(paths)} file(s), {len(runs)} run(s) identified.\n")
 
-    print("--- Acceptance offset (first accepted wall_time - TARGET_OPEN_TIME) ---")
+    print("--- Client start offset for first acknowledged order vs. TARGET_OPEN_TIME ---")
     if offsets:
         print(f"  samples: {len(offsets)}")
         print(f"  mean:   {statistics.mean(offsets)*1000:+.1f} ms")
@@ -142,9 +135,6 @@ def analyze(paths):
             print(f"  stdev:  {statistics.stdev(offsets)*1000:.1f} ms")
         print(f"  min:    {min(offsets)*1000:+.1f} ms")
         print(f"  max:    {max(offsets)*1000:+.1f} ms")
-        print("  -> use the mean to shift where PEAK_RATE_PER_SEC is centered,")
-        print("     and the spread (max-min, or a few stdevs) to size")
-        print("     PEAK_HOLD_SECONDS / RATE_TAPER_SECONDS / TAIL_MIN_SECONDS.")
     else:
         print("  No accepted attempts with a known run_meta target found yet.")
         print("  (Expected until a run captures a real market-open acceptance.)")
@@ -161,18 +151,15 @@ def analyze(paths):
         print("  No RTT samples found.")
     print()
 
-    print("--- Unrecognized ('unknown') response bodies seen ---")
-    if unknown_bodies:
-        for body, count in sorted(unknown_bodies.items(), key=lambda kv: -kv[1]):
-            print(f"  x{count:<4} {body}")
-        print("\n  -> Fold recurring ones into NOT_YET_OPEN_MARKERS or")
-        print("     REAL_FAILURE_MARKERS in broker/orders.py once you know")
-        print("     which one each is. Match on the actual field text (e.g.")
-        print("     the 'message' value), not the whole dict, to avoid the")
-        print("     repr()-escaping issue noted in classify_response.")
-    else:
-        print("  None -- every response classified as accepted/not_yet_open/")
-        print("  real_failure/network_error.")
+    print("--- Replayed verdicts ---")
+    for verdict, count in sorted(verdict_counts.items()):
+        print(f"  {verdict}: {count}")
+    print("--- Broker rejection codes ---")
+    for code, count in sorted(error_counts.items()):
+        print(f"  {code}: {count}")
+    print("--- Changed historical labels ---")
+    for (old, new), count in sorted(label_changes.items()):
+        print(f"  {old} -> {new}: {count}")
 
 
 if __name__ == "__main__":
