@@ -1,26 +1,6 @@
 """Order verdicts specific to the EasyTrader opening-window policy."""
-import re
 
-from broker.orders import classify_response
-
-_CODE_PREFIX = re.compile(r"^\s*(\d{4,6}):")
-
-
-def order_error_codes(data) -> tuple[int, ...]:
-    if not isinstance(data, dict):
-        return ()
-    codes = set()
-    errors = data.get("omsError")
-    if isinstance(errors, list):
-        for error in errors:
-            if isinstance(error, dict):
-                code = str(error.get("code", ""))
-                if re.fullmatch(r"[0-9]{4,6}", code):
-                    codes.add(int(code))
-    message = data.get("message")
-    if isinstance(message, str) and (match := _CODE_PREFIX.match(message)):
-        codes.add(int(match[1]))
-    return tuple(sorted(codes))
+from broker.orders import classify_response, order_error_codes
 
 
 def classify_open_attempt(status, data) -> str:

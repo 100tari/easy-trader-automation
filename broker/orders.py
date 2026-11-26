@@ -5,6 +5,7 @@ reuse the exact same payload shape, headers and classification rules.
 """
 import json
 import os
+import re
 import time
 from datetime import datetime
 
@@ -88,6 +89,7 @@ async def send_order(session, order_spec, headers, label="", url=None):
 
 
 ACCEPT_ID_FIELDS = ("id", "orderId", "order_id")
+_CODE_PREFIX = re.compile(r"^\s*(\d{4,6}):")
 
 # CONFIRMED 2026-08-03 (see logs/run-2026-08-03.jsonl): every attempt sent
 # outside the valid submission window returns HTTP 200 with a body shaped
@@ -101,15 +103,49 @@ ACCEPT_ID_FIELDS = ("id", "orderId", "order_id")
 # it and never matched anything as a result.
 NOT_YET_OPEN_MARKERS = (
     "محدوده زمانی سفارش معتبر نمی\u200cباشد",
+    "محدوده زمانی سفارش معتبر نمیباشد",
+    "وضعیت گروه اجازه فعالیت نمی\u200cدهد",
+    "وضعیت گروه اجازه فعالیت نمیدهد",
+    "groupstatenotallowerror",
 )
 
-# No confirmed hard-rejection (bad price tick, insufficient funds, invalid
-# symbol, etc.) message text yet. Deliberately left empty: an unmatched
-# failure falls into "unknown" (see classify_response), not real_failure,
-# so the circuit breaker can't be tripped by a message we haven't actually
-# seen and verified. Populate this once a genuine hard rejection is
-# captured during real market hours.
-REAL_FAILURE_MARKERS = ()
+# Confirmed hard-rejection messages (bad price tick, rate interval, etc.)
+REAL_FAILURE_MARKERS = (
+    "قیمت خارج از محدوده مجاز",
+    "ارسال سفارش با فاصله کمتراز",
+    "priceisnotinrangeerror",
+    "orderintervalerror",
+)
+
+
+def order_response_id(data):
+    """Return the first truthy broker ID, even on a rejected response."""
+    if isinstance(data, dict):
+        for field in ACCEPT_ID_FIELDS:
+            value = data.get(field)
+            if value:
+                return value
+    return None
+
+
+def _oms_error_entries(data):
+    errors = data.get("omsError")
+    if isinstance(errors, list):
+        yield from (error for error in errors if isinstance(error, dict))
+
+
+def order_error_codes(data) -> tuple[int, ...]:
+    if not isinstance(data, dict):
+        return ()
+    codes = set()
+    for error in _oms_error_entries(data):
+        code = str(error.get("code", ""))
+        if re.fullmatch(r"[0-9]{4,6}", code):
+            codes.add(int(code))
+    message = data.get("message")
+    if isinstance(message, str) and (match := _CODE_PREFIX.match(message)):
+        codes.add(int(match[1]))
+    return tuple(sorted(codes))
 
 
 def classify_response(status, data):
@@ -120,10 +156,9 @@ def classify_response(status, data):
       buckets below — the broker never got to render a verdict.
     - "accepted": broker confirmed the order. Checked via isSuccessful is
       True (the confirmed schema field) with a defensive fallback onto a
-      truthy id/orderId/order_id for endpoints/brokers that signal success
-      differently. Truthy, not just "key present" — an empty string id is
-      NOT an accept (this exact case caused the 209/209 false-accept bug
-      in the 2026-08-03 log).
+      truthy id/orderId/order_id ONLY when isSuccessful is not explicitly False.
+      An explicit isSuccessful=False is never accepted, even if the broker
+      attaches a tracking ID to the error payload.
     - "not_yet_open" / "real_failure": matched against confirmed marker
       text (see comments above). Anything else falls to "unknown" rather
       than being guessed at, since guessing wrong here has previously
@@ -135,7 +170,7 @@ def classify_response(status, data):
     if 200 <= status < 300 and isinstance(data, dict):
         if data.get("isSuccessful") is True:
             return "accepted"
-        if any(data.get(field) for field in ACCEPT_ID_FIELDS):
+        if data.get("isSuccessful") is not False and order_response_id(data) is not None:
             return "accepted"
 
     # IMPORTANT: don't build this via str(data) when data is a dict. str()
@@ -147,7 +182,10 @@ def classify_response(status, data):
     # kind of text these markers need to match. Pull the actual string
     # fields out directly instead.
     if isinstance(data, dict):
-        text = " ".join(str(v) for v in data.values() if isinstance(v, str)).lower()
+        parts = [str(v) for v in data.values() if isinstance(v, (str, int, float))]
+        for error in _oms_error_entries(data):
+            parts.extend(str(v) for v in error.values() if isinstance(v, (str, int, float)))
+        text = " ".join(parts).lower()
     else:
         text = str(data).lower() if data is not None else ""
     if any(marker.lower() in text for marker in REAL_FAILURE_MARKERS):

@@ -72,6 +72,53 @@ class TestClassifyResponse(unittest.TestCase):
             "unknown",
         )
 
+    def test_failed_response_with_tracking_id_is_not_accepted(self):
+        # Confirmed 2026 EasyTrader bug: broker returns tracking id even on failure
+        resp = {
+            "isSuccessful": False,
+            "id": "1121BX6ce3gw;oDF",
+            "message": "some unknown error",
+            "omsError": None,
+        }
+        self.assertNotEqual(classify_response(200, resp), "accepted")
+
+    def test_price_not_in_range_is_real_failure(self):
+        resp = {
+            "isSuccessful": False,
+            "id": "1121BX6ce3gw;oDF",
+            "message": "7003: قیمت خارج از محدوده مجاز می\u200cباشد",
+            "omsError": [{"name": "PriceIsNotInRangeError", "error": "قیمت خارج از محدوده مجاز می\u200cباشد", "code": 7003}],
+        }
+        self.assertEqual(classify_response(200, resp), "real_failure")
+
+    def test_order_interval_error_is_real_failure(self):
+        resp = {
+            "isSuccessful": False,
+            "id": "1121BX6ce3s{DcmS",
+            "message": "13021: ارسال سفارش با فاصله کمتراز 300 میلی\u200cثانیه مجاز نمی\u200cباشد",
+            "omsError": [{"name": "OrderIntervalError", "error": "ارسال سفارش با فاصله کمتراز 300 میلی\u200cثانیه مجاز نمی\u200cباشد", "code": 13021}],
+        }
+        self.assertEqual(classify_response(200, resp), "real_failure")
+
+    def test_group_state_not_allow_is_not_yet_open(self):
+        # Confirmed 2026 EasyTrader pre-open response: group state not open yet
+        resp = {
+            "isSuccessful": False,
+            "id": "1121Cm9gRd3aQ1:c",
+            "message": "11000: وضعیت گروه اجازه فعالیت نمی\u200cدهد",
+            "omsError": [{"name": "GroupStateNotAllowError", "error": "وضعیت گروه اجازه فعالیت نمی\u200cدهد", "code": 11000}],
+        }
+        self.assertEqual(classify_response(200, resp), "not_yet_open")
+
+    def test_group_state_not_allow_without_zwnj_is_not_yet_open(self):
+        resp = {
+            "isSuccessful": False,
+            "id": "1121Cm9gRd3aQ1:c",
+            "message": "11000: وضعیت گروه اجازه فعالیت نمیدهد",
+            "omsError": None,
+        }
+        self.assertEqual(classify_response(200, resp), "not_yet_open")
+
 
 if __name__ == "__main__":
     unittest.main()
