@@ -1,10 +1,13 @@
 """Opening-window order submission, connection warm-up, and JSONL logging."""
 import asyncio
+from contextlib import contextmanager
 from datetime import datetime
 from functools import partial
 import json
 import os
+from pathlib import Path
 import time
+from uuid import uuid4
 
 from broker.orders import send_order
 from race_to_open.config import RunConfig
@@ -19,6 +22,74 @@ from race_to_open.verdict import classify_open_attempt
 # The observed broker minimum was 300 ms. Neither its scope nor its arrival
 # clock is established, so use a conservative run-wide client dispatch floor.
 MIN_DISPATCH_GAP_SECONDS = 0.350
+
+
+class OpeningStateError(RuntimeError):
+    pass
+
+
+def opening_state_path() -> Path:
+    return Path("logs/opening-unresolved.json").resolve()
+
+
+@contextmanager
+def opening_run_lock(state_path: Path):
+    """Keep another opening runner or reconciliation out until this process exits."""
+    state_path.parent.mkdir(parents=True, exist_ok=True)
+    with state_path.with_suffix(".lock").open("a+b") as lock:
+        try:
+            if os.name == "nt":
+                import msvcrt
+
+                lock.seek(0)
+                msvcrt.locking(lock.fileno(), msvcrt.LK_NBLCK, 1)
+            else:
+                import fcntl
+
+                fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
+        except OSError as exc:
+            raise OpeningStateError("An opening run is active or its lock is unavailable.") from exc
+        yield
+
+
+def read_unresolved_opening_run(state_path: Path) -> str | None:
+    try:
+        return state_path.read_text(encoding="utf-8", errors="replace")
+    except FileNotFoundError:
+        return None
+
+
+def reconcile_opening_run(state_path: Path, *, reviewed: str | None = None) -> bool:
+    with opening_run_lock(state_path):
+        current = read_unresolved_opening_run(state_path)
+        if reviewed is not None and reviewed != current:
+            raise OpeningStateError("The opening run changed; review its broker orders again.")
+        if current is None:
+            return False
+        state_path.unlink()
+        return True
+
+
+def persist_opening_run(state_path: Path, config: RunConfig, orders: list[dict], target_epoch: float | None) -> None:
+    with state_path.open("x", encoding="utf-8") as state:
+        json.dump({
+            "run_id": uuid4().hex,
+            "started_at": datetime.now().astimezone().isoformat(timespec="seconds"),
+            "target": "Now" if target_epoch is None else datetime.fromtimestamp(target_epoch).astimezone().isoformat(),
+            "configured_accounts": list(range(1, config.num_accounts + 1)),
+            "orders": [
+                {key: order[key] for key in ("symbol", "symbolIsin", "side", "price", "quantity") if key in order}
+                for order in orders
+            ],
+        }, state, ensure_ascii=False, indent=2)
+        state.flush()
+        os.fsync(state.fileno())
+    if os.name == "posix":
+        directory = os.open(state_path.parent, os.O_RDONLY | os.O_DIRECTORY)
+        try:
+            os.fsync(directory)
+        finally:
+            os.close(directory)
 
 
 async def warm_up_connections(session, headers_list: list[dict], url: str) -> None:
@@ -100,6 +171,8 @@ async def run_open_window(
     *,
     send_fn=None,
     log_fn=None,
+    raise_on_uncertain: bool = False,
+    before_first_dispatch=None,
 ) -> tuple[int, list[int]]:
     """Dispatch serially from the target until the monotonic cutoff."""
     cfg = config if config is not None else RunConfig()
@@ -145,6 +218,11 @@ async def run_open_window(
             slot = max(next_dispatch, tick_start + idx * cfg.account_stagger_seconds)
             if not await wait_for_slot(slot):
                 return sent_count, accepted_counts
+            if before_first_dispatch is not None:
+                before_first_dispatch()
+                before_first_dispatch = None
+                if time.perf_counter() >= cutoff:
+                    return sent_count, accepted_counts
             if not tick_counted:
                 sent_count += 1
                 tick_counted = True
@@ -164,8 +242,11 @@ async def run_open_window(
                 print(f"[{label}] log_attempt failed: {e}")
 
             if classification in ("network_error", "unknown"):
-                print(f"[{label}] Outcome uncertain ({classification}). "
-                      "Reconcile this order with the broker before running again.")
+                message = (f"[{label}] Outcome uncertain ({classification}). "
+                           "Reconcile this order with the broker before running again.")
+                if raise_on_uncertain:
+                    raise OpeningStateError(message)
+                print(message)
                 return sent_count, accepted_counts
             if classification in ("order_interval", "submission_hours"):
                 print(f"[{label}] Broker rejected submission ({classification}); stopping this run.")

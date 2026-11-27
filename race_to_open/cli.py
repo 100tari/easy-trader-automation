@@ -2,6 +2,8 @@
 import argparse
 import asyncio
 from datetime import datetime
+from functools import partial
+from pathlib import Path
 import time
 
 import aiohttp
@@ -10,7 +12,18 @@ from broker.auth import get_valid_token
 from broker.clock import get_clock_offset
 from broker.orders import build_headers
 from race_to_open.config import RunConfig, resolve_orders
-from race_to_open.runner import MIN_DISPATCH_GAP_SECONDS, log_run_meta, run_open_window, warm_up_connections
+from race_to_open.runner import (
+    MIN_DISPATCH_GAP_SECONDS,
+    OpeningStateError,
+    log_run_meta,
+    opening_run_lock,
+    opening_state_path,
+    persist_opening_run,
+    read_unresolved_opening_run,
+    reconcile_opening_run,
+    run_open_window,
+    warm_up_connections,
+)
 from race_to_open.scheduling import (
     parse_time_today,
     resolve_run_epochs,
@@ -36,48 +49,88 @@ async def acquire_tokens(config: RunConfig, horizon_epoch: float) -> list[str]:
     return tokens
 
 
-async def main(argv: list[str] | None = None) -> None:
+def resolve_opening_schedule(config: RunConfig) -> tuple[float, float, float | None]:
+    ramp, target = resolve_run_epochs(
+        config.ramp_start_time, config.target_open_time,
+        lead_sends=config.ramp_lead_sends, base_rate=config.base_rate_per_sec,
+    )
+    if ramp > target:
+        raise ValueError("Ramp start time must be before target open time.")
+    end = None
+    if config.send_end_time:
+        end = parse_time_today(config.send_end_time, datetime.fromtimestamp(target)).timestamp()
+        if end <= target:
+            raise ValueError("SEND_END_TIME must be after TARGET_OPEN_TIME.")
+    return ramp, target, end
+
+
+async def main(argv: list[str] | None = None, *, state_path: Path | None = None) -> None:
     parser = argparse.ArgumentParser(description="Paced EasyTrader opening-window order submission")
-    parser.add_argument(
+    action = parser.add_mutually_exclusive_group()
+    action.add_argument(
         "--now",
         action="store_true",
         help="Submit live orders after warm-up instead of waiting for the configured target.",
     )
+    action.add_argument(
+        "--reconcile",
+        action="store_true",
+        help="Clear an unresolved opening run only after reviewing its orders in every configured broker account.",
+    )
+    parser.add_argument("--confirmed-target-epoch", type=float, help=argparse.SUPPRESS)
     args = parser.parse_args(argv)
+    if args.confirmed_target_epoch is not None and (args.now or args.reconcile):
+        parser.error("--confirmed-target-epoch is only for scheduled runs")
+    state_path = state_path if state_path is not None else opening_state_path()
+    try:
+        if args.reconcile:
+            cleared = reconcile_opening_run(state_path)
+            print("Opening run marked reconciled." if cleared else "No unresolved opening run.")
+            return
+        with opening_run_lock(state_path):
+            if read_unresolved_opening_run(state_path) is not None:
+                raise OpeningStateError(
+                    f"Unresolved opening run: {state_path}. Reconcile its broker orders before rerunning; "
+                    "use --reconcile only after reviewing them."
+                )
+            await _run_live(args.now, state_path, args.confirmed_target_epoch)
+            state_path.unlink(missing_ok=True)
+    except (OpeningStateError, OSError, ValueError) as exc:
+        raise SystemExit(f"Error: {exc}") from None
 
-    cfg = RunConfig.from_env()
-    orders = resolve_orders(cfg.orders_to_place)
+
+async def _run_live(now_mode: bool, state_path: Path, confirmed_target: float | None) -> None:
+    cfg = RunConfig.from_env(now_mode=now_mode)
+    if cfg.num_accounts < 1:
+        raise SystemExit("Error: Configure at least one account.")
 
     clock_offset = 0.0
     clock_source = "local"
     clock_rtt = None
-    if args.now:
+    if now_mode:
         horizon_epoch = time.time()
     else:
-        ramp_epoch, target_epoch = resolve_run_epochs(
-            cfg.ramp_start_time,
-            cfg.target_open_time,
-            lead_sends=cfg.ramp_lead_sends,
-            base_rate=cfg.base_rate_per_sec,
-        )
+        ramp_epoch, target_epoch, cfg.send_end_epoch = resolve_opening_schedule(cfg)
+        if confirmed_target is not None and confirmed_target != target_epoch:
+            raise ValueError("The scheduled target changed; confirm the opening run again.")
         horizon_epoch = target_epoch
-        if cfg.send_end_time:
-            cfg.send_end_epoch = parse_time_today(
-                cfg.send_end_time, datetime.fromtimestamp(target_epoch)
-            ).timestamp()
-            if cfg.send_end_epoch <= target_epoch:
-                raise SystemExit(
-                    f"Error: SEND_END_TIME {cfg.send_end_time} is not after "
-                    f"TARGET_OPEN_TIME {cfg.target_open_time}."
-                )
 
+    orders = resolve_orders(cfg.orders_to_place) if now_mode else None
     tokens = await acquire_tokens(cfg, horizon_epoch)
-    if not args.now:
+    if not now_mode:
         refresh_epoch = ramp_epoch - cfg.warmup_lead_seconds - cfg.token_refresh_lead_seconds
         if refresh_epoch > time.time():
             print(f"Waiting until token re-check (~{cfg.token_refresh_lead_seconds:.0f}s before warm-up)...")
             sleep_until(refresh_epoch)
         tokens = await acquire_tokens(cfg, horizon_epoch)
+
+    if orders is None:
+        target_midnight = datetime.fromtimestamp(horizon_epoch).replace(
+            hour=0, minute=0, second=0, microsecond=0,
+        ).timestamp()
+        if target_midnight > time.time():
+            sleep_until(target_midnight)
+        orders = resolve_orders(cfg.orders_to_place)
 
     for i, token in enumerate(tokens, 1):
         if not token_covers_run(token, horizon_epoch, tail_min_s=cfg.tail_min_seconds):
@@ -92,7 +145,7 @@ async def main(argv: list[str] | None = None) -> None:
         keepalive_timeout=cfg.connector_keepalive_seconds,
     )
     async with aiohttp.ClientSession(connector=connector) as session:
-        if args.now:
+        if now_mode:
             print("--now mode submits live orders after warm-up.")
             warmup_budget = 2.0
         else:
@@ -137,7 +190,7 @@ async def main(argv: list[str] | None = None) -> None:
                 )
             except TimeoutError:
                 print("[warmup] Deadline reached; warm connection not confirmed.")
-        if args.now:
+        if now_mode:
             ramp_epoch = target_epoch = time.time()
 
         print(
@@ -150,7 +203,9 @@ async def main(argv: list[str] | None = None) -> None:
         except Exception as e:
             print(f"log_run_meta failed (non-fatal): {e}")
         _, accepted_counts = await run_open_window(
-            session, ramp_epoch, target_epoch, orders, headers_list, config=cfg
+            session, ramp_epoch, target_epoch, orders, headers_list, config=cfg, raise_on_uncertain=True,
+            before_first_dispatch=partial(persist_opening_run, state_path, cfg, orders,
+                                          None if now_mode else horizon_epoch),
         )
 
         print("Done.")
