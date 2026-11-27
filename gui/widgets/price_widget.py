@@ -80,8 +80,7 @@ class PriceWidget(QWidget):
             self.price_input.setText(str(price))
         self._validate_range()
 
-    def set_range(self, sta_min: float | int | None, sta_max: float | int | None,
-                  auto_fill_side: int | None = None) -> None:
+    def set_range(self, sta_min: float | int | None, sta_max: float | int | None) -> None:
         self._sta_min = float(sta_min) if sta_min is not None and sta_min > 0 else None
         self._sta_max = float(sta_max) if sta_max is not None and sta_max > 0 else None
 
@@ -100,14 +99,6 @@ class PriceWidget(QWidget):
         else:
             self.max_chip.setText("Max: —")
             self.max_chip.setEnabled(False)
-
-        # Auto-fill if price is empty / 0 and side is given
-        current_p = self.get_price()
-        if current_p == 0 and auto_fill_side is not None:
-            if auto_fill_side == 0 and self._sta_max is not None:
-                self.set_price(self._sta_max)
-            elif auto_fill_side == 1 and self._sta_min is not None:
-                self.set_price(self._sta_min)
 
         self._validate_range()
 

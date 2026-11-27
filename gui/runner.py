@@ -17,13 +17,15 @@ class TradingRunner(QObject):
 
     def __init__(self, python_bin: str | None = None,
                  script_path: str | None = None,
-                 extra_args: list | None = None, parent=None):
+                 extra_args: list | None = None, parent=None, *,
+                 env_overrides: dict[str, str] | None = None):
         super().__init__(parent)
         # sys.executable is the interpreter running the GUI (the venv's, in a
         # source checkout) or the frozen exe itself; see gui.paths.
         self.python_bin = python_bin or sys.executable
         self.script_path = script_path or TRADING_MODULE
         self.extra_args = extra_args or []
+        self.env_overrides = env_overrides or {}
         self._process = QProcess(self)
         self._process.readyReadStandardOutput.connect(self._on_stdout)
         self._process.readyReadStandardError.connect(self._on_stderr)
@@ -43,7 +45,7 @@ class TradingRunner(QObject):
         self._run_meta_seen = False
         program, args = build_command(is_frozen(), self.python_bin, self.script_path, self.extra_args)
         env = QProcessEnvironment.systemEnvironment()
-        for key, value in child_process_env().items():
+        for key, value in {**child_process_env(), **self.env_overrides}.items():
             env.insert(key, value)
         self._process.setProcessEnvironment(env)
         self._process.start(program, args)
@@ -54,7 +56,8 @@ class TradingRunner(QObject):
 
     def stop(self) -> None:
         if self.is_running():
-            self._process.terminate()
+            # A console-only process on Windows need not respond to terminate().
+            self._process.kill()
 
     def _on_error(self, error) -> None:
         # finished() is never emitted when the process fails to start, which

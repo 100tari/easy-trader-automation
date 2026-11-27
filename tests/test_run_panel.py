@@ -3,7 +3,8 @@ import unittest
 
 os.environ.setdefault("QT_QPA_PLATFORM", "offscreen")
 
-from PyQt6.QtWidgets import QApplication
+from PyQt6.QtCore import Qt
+from PyQt6.QtWidgets import QApplication, QFormLayout
 
 from gui.panels.run_panel import RunPanel
 
@@ -28,6 +29,9 @@ class TestRunPanelState(unittest.TestCase):
         self.assertFalse(self.panel.run_button.isEnabled())
         self.assertFalse(self.panel.run_now_button.isEnabled())
         self.assertTrue(self.panel.stop_button.isEnabled())
+        self.assertEqual(self.panel.stop_button.text(), "Stop sending")
+        self.assertEqual(self.panel.stop_button.property("role"), "primary")
+        self.assertIn("cannot cancel", self.panel.stop_button.toolTip())
         self.panel.set_running(False)
         self.assertTrue(self.panel.run_button.isEnabled())
         self.assertFalse(self.panel.stop_button.isEnabled())
@@ -38,6 +42,20 @@ class TestRunPanelState(unittest.TestCase):
         self.panel.set_running(True)
         self.panel.stop_button.click()
         self.assertEqual(hits, [1])
+
+    def test_unresolved_state_disables_both_start_actions(self):
+        self.panel.set_reconciliation_required(True)
+        self.assertFalse(self.panel.run_button.isEnabled())
+        self.assertFalse(self.panel.run_now_button.isEnabled())
+        self.assertTrue(self.panel.reconcile_button.isEnabled())
+        self.panel.set_reconciliation_required(False)
+        self.assertTrue(self.panel.run_button.isEnabled())
+
+    def test_time_inputs_keep_full_timestamp_in_ltr(self):
+        self.assertEqual(self.panel.form.rowWrapPolicy(), QFormLayout.RowWrapPolicy.WrapLongRows)
+        for field in (self.panel.ramp_field, self.panel.target_field):
+            self.assertEqual(field.layoutDirection(), Qt.LayoutDirection.LeftToRight)
+            self.assertGreater(field.minimumWidth(), field.fontMetrics().horizontalAdvance("08:45:00.000"))
 
     def test_finished_returns_to_idle(self):
         self.panel.set_running(True)

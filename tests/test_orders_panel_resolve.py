@@ -13,6 +13,35 @@ from gui.panels.orders_panel import OrdersPanel
 _app = QApplication.instance() or QApplication([])
 
 
+class TestOrderReviewFields(unittest.TestCase):
+    def test_compact_table_keeps_symbol_and_side_visible(self):
+        panel = OrdersPanel([{"quantity": 100, "price": 100}])
+        panel.resize(480, 450)
+        panel.show()
+        self.addCleanup(panel.hide)
+        _app.processEvents()
+        header = panel.table.horizontalHeader()
+        self.assertTrue(panel.table.isColumnHidden(2))
+        self.assertGreaterEqual(header.sectionSize(0), 85)
+        self.assertLessEqual(header.length(), panel.table.viewport().width())
+
+    def test_lookup_and_side_changes_do_not_choose_a_price(self):
+        with mock.patch.object(orders_panel.POOL, "start"):
+            panel = OrdersPanel([{"symbol": "SIM", "quantity": 10}])
+        symbol = panel.table.cellWidget(0, 0)
+        panel._on_symbol_resolved(symbol.property("row_id"), "SIM", {
+            "symbolIsin": "SIM123", "symbolName": "Simulated",
+            "sta_min": 90, "sta_max": 110,
+        })
+        price = panel.table.cellWidget(0, 3)
+        self.assertEqual(price.get_price(), 0)
+        price.max_chip.click()
+        self.assertEqual(price.get_price(), 110)
+        switch = panel.table.cellWidget(0, 5).findChild(orders_panel.BuySellSwitch)
+        switch.set_side(1, animated=False)
+        self.assertEqual(price.get_price(), 110)
+
+
 class _FakePool:
     def __init__(self):
         self.tasks = []
@@ -195,7 +224,7 @@ class TestTask25BoundedResolverAndIdentity(unittest.TestCase):
                 "side": 0,
             }])
             pw = panel.table.cellWidget(0, 3)
-            pw.set_range(1400.0, 1600.0, auto_fill_side=0)
+            pw.set_range(1400.0, 1600.0)
             sym = panel.table.cellWidget(0, 0)
 
             # Edit symbol WITHOUT firing debounce timer

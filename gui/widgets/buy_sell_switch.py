@@ -130,13 +130,16 @@ class BuySellSwitch(QWidget):
         right_rect = QRectF(margin + thumb_w, margin, thumb_w, thumb_h)
 
         # Left label ("BUY") color: white when active, muted green when inactive
+        from gui.i18n import tr
+        buy_text = tr("BUY")
+        sell_text = tr("SELL")
         buy_text_color = QColor("#ffffff") if self._thumb_pos < 0.3 else QColor("#496655")
         painter.setPen(QPen(buy_text_color))
-        painter.drawText(left_rect, Qt.AlignmentFlag.AlignCenter, "BUY")
+        painter.drawText(left_rect, Qt.AlignmentFlag.AlignCenter, buy_text)
 
         # Right label ("SELL") color: white when active, muted red when inactive
         sell_text_color = QColor("#ffffff") if self._thumb_pos > 0.7 else QColor("#854f4a")
         painter.setPen(QPen(sell_text_color))
-        painter.drawText(right_rect, Qt.AlignmentFlag.AlignCenter, "SELL")
+        painter.drawText(right_rect, Qt.AlignmentFlag.AlignCenter, sell_text)
 
         painter.end()

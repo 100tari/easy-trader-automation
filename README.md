@@ -109,14 +109,14 @@ Configure your parameters inside `.env`:
 | `NUM_ACCOUNTS` | `2` | Number of trading accounts to login and submit orders for. |
 | `EASYTRADER_BEARER_TOKEN_1` | `Bearer ey...` | Auth token for Account 1 (automatically populated by helper). |
 | `EASYTRADER_BEARER_TOKEN_2` | `Bearer ey...` | Auth token for Account 2 (automatically populated by helper). |
-| `ORDERS_TO_PLACE` | `[{"symbol": "وبملت", "quantity": 100000, "side": 0}]` | JSON array of target order details (fully resolved at startup). |
+| `ORDERS_TO_PLACE` | `[{"symbol": "وبملت", "price": "max_limit", "quantity": 100000, "side": 0}]` | JSON array of target orders. Choose a fixed price or explicitly opt in to a daily limit. |
 
-- **`symbol`**: The Persian ticker symbol name (e.g. `"وبملت"` or `"بتیس"`). If specified, the script automatically resolves its standard 12-character ISIN (`symbolIsin`) and full title (`symbolName`) at startup using `pytse-client`.
+- **`symbol`**: The Persian ticker symbol (e.g. `"وبملت"` or `"بتیس"`). If specified, the script verifies the instrument and daily price band before submitting.
 - **`side`**: `0` or `"buy"` for Buy orders, `1` or `"sell"` for Sell orders.
-- **`price`**: Target price in Rials. If omitted, or set to `"max_limit"` / `"min_limit"`, the script automatically fetches and uses the stock's daily price ceiling (for buys) or floor (for sells) from the Tehran Stock Exchange.
+- **`price`**: Required fixed price in Rials, unless you explicitly select `"max_limit"` for a buy or `"min_limit"` for a sell. An out-of-band fixed price stops the run; it is never replaced with another price. The desktop price chips copy the displayed price into the order as a fixed limit.
 - **`quantity`**: Quantity of shares.
 
-*Note: You can still use the legacy explicit format containing `"symbolIsin"` and `"symbolName"` directly if you want to bypass the TSETMC network query at startup.*
+*With `"symbolIsin"` and `"symbolName"` but no ticker, only fixed prices are supported and there is no TSETMC band check.*
 
 ---
 
@@ -139,6 +139,12 @@ Run the race-to-open module 5–10 minutes before the market opens:
 `--now` submits **live orders** after warm-up. It is not a dry run:
 ```bash
 .venv/bin/python -m race_to_open --now
+```
+
+If an opening attempt has an uncertain outcome, the next run is blocked. Check the order history for every affected account at the broker before clearing the block. **Stop sending does not cancel orders already sent.**
+
+```bash
+.venv/bin/python -m race_to_open --reconcile
 ```
 
 ### Offline Log Calibration (`tools/analyze_logs.py`)
@@ -197,13 +203,13 @@ A few things to expect:
 Queue Watch monitors Tehran Stock Exchange (TSE) buy and sell queues through the authenticated EasyTrader session and TSETMC public data. When a queue collapses (falls sharply from its peak, drops rapidly, or breaks), it fires an audio alarm or executes an automated sell or buy order.
 
 ### Features & Safety Controls
-- **Dry-run by default:** `dry_run` is always ON by default. Real orders can only be submitted when explicitly disabled and each watch is confirmed.
+- **Dry-run by default:** New state starts in Dry-run. While the worker runs, its mode is shown and cannot be changed. Stop first, switch modes, then re-arm trade watches with fresh confirmation.
 - **Alarm vs Trade actions:** Watches can be configured as pure `alarm` (sound and desktop notification) or automated `sell` / `buy`.
 - **Three-tier market data feed:**
   1. EasyTrader Lightstreamer push stream (`https://ls.easytrader.ir/`)
   2. EasyTrader REST market sheet (`/ms/api/MarketSheet/all/{isin}`)
   3. Public TSETMC polling fallback (`https://cdn.tsetmc.com/api/BestLimits/{insCode}`)
-- **Price limits & Sizing:** Exchange price limits from TSETMC (`psGelStaMin`/`psGelStaMax`) define the queue. Order price takes the tighter of exchange and broker limits. Chunk sizes are clamped to the broker's per-order maximum.
+- **Price limits & Sizing:** Exchange price limits define the queue. Expired limits cannot trigger a trade, even if order-book updates still arrive. Order price takes the tighter of exchange and broker limits. Chunk sizes are clamped to the broker's per-order maximum.
 - **Safe arming:** Arming a trade watch requires explicit confirmation dialog showing the resolved share count and limits snapshot. Closing the GUI with armed trade watches prompts before stopping.
 
 ### Usage & Offline Modes

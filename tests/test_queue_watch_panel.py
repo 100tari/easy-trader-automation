@@ -9,12 +9,101 @@ from unittest import mock
 os.environ.setdefault("QT_QPA_PLATFORM", "offscreen")
 
 from PyQt6.QtCore import QCoreApplication, QTime
-from PyQt6.QtWidgets import QApplication
+from PyQt6.QtWidgets import QApplication, QPushButton
 
 from gui.panels.queue_watch_panel import QueueWatchPanel
 from queue_watch.config import GlobalSettings, WatchSettings, globals_to_dict, watch_to_dict
 
 _app = QApplication.instance() or QApplication([])
+
+
+class TestWatchModeSafety(unittest.TestCase):
+    def setUp(self):
+        tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(tmp.cleanup)
+        self.state = Path(tmp.name) / "state.json"
+        self.panel = QueueWatchPanel(state_path=str(self.state))
+        self.panel.watches = [
+            WatchSettings(id="trade", symbol="SIM", isin="SIM", ins_code="1",
+                          action="buy", qty_value=5, max_order=5, armed=True, arm_id=42),
+            WatchSettings(id="alarm", symbol="SIM", isin="SIM", ins_code="1",
+                          armed=True, arm_id=43),
+        ]
+        self.panel.render_table()
+        self.panel.save_state()
+
+    def test_running_mode_and_reload_are_locked(self):
+        panel = self.panel
+        with mock.patch.object(panel.runner, "is_running", return_value=True):
+            panel.runner.process_started.emit()
+            self.assertFalse(panel.reload_btn.isEnabled())
+            self.assertFalse(panel.dry_run_cb.isEnabled())
+            panel.reload_state()
+            self.assertTrue(panel.get_arm_checkbox(0).isChecked())
+            panel.dry_run_cb.setChecked(False)
+            panel.save_state()
+        saved = json.loads(self.state.read_text(encoding="utf-8"))
+        self.assertTrue(saved["globals"]["dry_run"])
+        self.assertTrue(saved["watches"][0]["armed"])
+        self.assertIn("Dry-run", panel.status_label.text())
+
+    def test_mode_change_requires_fresh_trade_arm(self):
+        self.panel.dry_run_cb.setChecked(False)
+        self.panel.save_state()
+        saved = json.loads(self.state.read_text(encoding="utf-8"))
+        self.assertFalse(saved["globals"]["dry_run"])
+        self.assertFalse(saved["watches"][0]["armed"])
+        self.assertEqual(saved["watches"][0]["arm_id"], 0)
+        self.assertTrue(saved["watches"][1]["armed"])
+        self.assertFalse(self.panel.get_arm_checkbox(0).isChecked())
+
+    def test_language_change_preserves_latest_watch_telemetry(self):
+        from gui.i18n import get_language, set_language
+
+        self.addCleanup(set_language, get_language())
+        self.panel.runner.event_received.emit({
+            "event": "status", "watch_id": "trade",
+            "payload": {"state": "armed_on_queue", "queue_volume": 1234567, "source": "stream"},
+        })
+        set_language("fa")
+        self.panel.retranslate_ui()
+        self.assertEqual(self.panel.table.item(0, 7).text(), "armed_on_queue")
+        self.assertEqual(self.panel.table.item(0, 8).text(), "1,234,567")
+        self.assertEqual(self.panel.table.item(0, 9).text(), "stream")
+
+    def test_persian_labels_do_not_change_stored_watch_values(self):
+        from gui.i18n import get_language, set_language
+        from gui.panels.watch_edit_dialog import WatchEditDialog
+
+        self.addCleanup(set_language, get_language())
+        set_language("fa")
+        self.panel.retranslate_ui()
+        self.assertNotEqual(self.panel.table.item(0, 3).text(), "buy")
+        dialog = WatchEditDialog(watch=self.panel.watches[0])
+        self.assertNotEqual(dialog.action_combo.currentText(), "buy")
+        self.assertNotEqual(dialog.qty_mode_combo.currentText(), "shares")
+        dialog.save_btn.click()
+        self.assertEqual(dialog.watch.action, "buy")
+        self.assertEqual(dialog.watch.qty_mode, "shares")
+
+    def test_watch_row_fits_its_action_buttons(self):
+        from gui.i18n import get_language, set_language
+
+        original_style = _app.styleSheet()
+        self.addCleanup(_app.setStyleSheet, original_style)
+        self.addCleanup(set_language, get_language())
+        style = Path(__file__).resolve().parents[1] / "gui" / "theme.qss"
+        _app.setStyleSheet(style.read_text(encoding="utf-8"))
+        self.panel.render_table()
+        self.panel.resize(1200, 700)
+        self.panel.show()
+        self.addCleanup(self.panel.hide)
+        set_language("fa")
+        self.panel.retranslate_ui()
+        _app.processEvents()
+        actions = self.panel.table.cellWidget(0, 11)
+        for button in actions.findChildren(QPushButton):
+            self.assertGreaterEqual(button.height(), button.sizeHint().height(), button.text())
 
 
 class TestArmIdPrecision(unittest.TestCase):
@@ -351,4 +440,3 @@ class TestArmIdPrecision(unittest.TestCase):
             task = mock_start.call_args[0][0]
             self.assertIsInstance(task, SymbolResolveTask)
             self.assertEqual(task.symbol, "فولاد")
-

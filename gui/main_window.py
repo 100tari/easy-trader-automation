@@ -1,7 +1,8 @@
 import asyncio
+from datetime import datetime
 import os
 
-from PyQt6.QtCore import QThread, QTime, pyqtSignal
+from PyQt6.QtCore import Qt, QThread, QTime, pyqtSignal
 from PyQt6.QtWidgets import (
     QMainWindow, QWidget, QHBoxLayout, QVBoxLayout, QPushButton,
     QComboBox, QInputDialog, QMessageBox, QTabWidget,
@@ -9,6 +10,7 @@ from PyQt6.QtWidgets import (
 
 from gui.alerts import AlertManager
 from gui.config_io import read_env, write_env, load_orders, dump_orders
+from gui.i18n import I18nManager, tr, get_language, set_language
 from gui.panels.accounts_panel import AccountsPanel
 from gui.panels.orders_panel import OrdersPanel
 from gui.panels.queue_watch_panel import QueueWatchPanel
@@ -16,6 +18,11 @@ from gui.panels.run_panel import RunPanel
 from gui.profiles import list_profiles, load_profile, save_profile, delete_profile
 from gui.runner import TradingRunner
 from gui.validation import validate_orders, validate_timing
+from race_to_open.cli import resolve_opening_schedule
+from race_to_open.config import RunConfig, order_price_intent, positive_whole
+from race_to_open.runner import (
+    OpeningStateError, opening_state_path, read_unresolved_opening_run, reconcile_opening_run,
+)
 from queue_watch.config import (
     GlobalSettings,
     globals_from_dict,
@@ -60,6 +67,18 @@ class MainWindow(QMainWindow):
         central = QWidget()
         self.setCentralWidget(central)
         outer = QVBoxLayout(central)
+
+        # Top Header Bar: Language Switcher
+        top_bar = QWidget()
+        top_layout = QHBoxLayout(top_bar)
+        top_layout.setContentsMargins(0, 0, 0, 4)
+        top_layout.addStretch(1)
+        self.lang_button = QPushButton("🌐 فارسی" if get_language() == "en" else "🌐 English")
+        self.lang_button.setProperty("role", "lang-btn")
+        self.lang_button.setCursor(Qt.CursorShape.PointingHandCursor)
+        self.lang_button.clicked.connect(self._toggle_language)
+        top_layout.addWidget(self.lang_button)
+        outer.addWidget(top_bar)
 
         self.tab_widget = QTabWidget(central)
 
@@ -120,6 +139,8 @@ class MainWindow(QMainWindow):
         self.run_panel.run_requested.connect(self._on_run_clicked)
         self.run_panel.run_now_requested.connect(self._on_run_now_clicked)
         self.run_panel.stop_requested.connect(self._on_stop_clicked)
+        self.run_panel.reconcile_requested.connect(self._on_reconcile_clicked)
+        self._refresh_opening_state()
 
         self.profile_combo.currentTextChanged.connect(self._on_profile_selected)
         self.profile_save_button.clicked.connect(self._on_profile_save)
@@ -132,6 +153,43 @@ class MainWindow(QMainWindow):
             if index >= 0:
                 self.profile_combo.setCurrentIndex(index)
                 self._on_profile_selected(last_profile)
+
+        current_lang = env.get("APP_LANGUAGE", "en")
+        if current_lang in ("fa", "en"):
+            self.set_app_language(current_lang)
+
+    def set_app_language(self, lang: str) -> None:
+        set_language(lang)
+        from PyQt6.QtWidgets import QApplication
+        from PyQt6.QtCore import Qt
+        app = QApplication.instance()
+        if app:
+            app.setLayoutDirection(Qt.LayoutDirection.RightToLeft if lang == "fa" else Qt.LayoutDirection.LeftToRight)
+        self.retranslate_ui()
+        write_env({"APP_LANGUAGE": lang}, self.env_path)
+
+    def _toggle_language(self) -> None:
+        new_lang = "fa" if get_language() == "en" else "en"
+        self.set_app_language(new_lang)
+
+    def retranslate_ui(self) -> None:
+        self.setWindowTitle(tr("EasyTrader Race-to-Open"))
+        self.tab_widget.setTabText(0, tr("Race-to-Open"))
+        self.tab_widget.setTabText(1, tr("Queue Watch"))
+        self.profile_save_button.setText(tr("Save Profile"))
+        self.profile_save_as_button.setText(tr("Save As..."))
+        self.profile_delete_button.setText(tr("Delete Profile"))
+        self.save_button.setText(tr("Save"))
+        self.lang_button.setText("🌐 فارسی" if get_language() == "en" else "🌐 English")
+
+        if hasattr(self, "accounts_panel"):
+            self.accounts_panel.retranslate_ui()
+        if hasattr(self, "orders_panel"):
+            self.orders_panel.retranslate_ui()
+        if hasattr(self, "run_panel"):
+            self.run_panel.retranslate_ui()
+        if hasattr(self, "queue_watch_panel"):
+            self.queue_watch_panel.retranslate_ui()
 
     def _current_env_updates(self) -> dict:
         updates = self.run_panel.get_timing_config()
@@ -264,34 +322,110 @@ class MainWindow(QMainWindow):
         self._login_workers.pop(account_idx, None)
 
     def _on_run_clicked(self) -> None:
-        self._launch_runner()  # scheduled run, no separate confirm screen
+        self._launch_runner()
 
     def _on_run_now_clicked(self) -> None:
-        confirm = QMessageBox.question(
-            self, "Run Now",
-            "Run Now skips the ramp/target wait and submits orders immediately. Continue?",
-        )
-        if confirm != QMessageBox.StandardButton.Yes:
-            return
-        self._launch_runner(extra_args=["--now"])
+        self._launch_runner(now_mode=True)
 
     def _on_stop_clicked(self) -> None:
         if self._runner is not None:
             self._runner.stop()
 
-    def _launch_runner(self, extra_args: list | None = None) -> None:
+    def _refresh_opening_state(self) -> None:
+        try:
+            required = read_unresolved_opening_run(opening_state_path()) is not None
+        except OSError:
+            required = True
+        self.run_panel.set_reconciliation_required(required)
+
+    def _on_reconcile_clicked(self) -> None:
+        if self._runner is not None and self._runner.is_running():
+            return
+        state_path = opening_state_path()
+        try:
+            reviewed = read_unresolved_opening_run(state_path)
+            if reviewed is not None and QMessageBox.question(
+                self, tr("Reconcile opening run"),
+                tr("Have you checked orders and fills in every configured broker account and resolved any duplicates?")
+                + "\n\n" + reviewed,
+                QMessageBox.StandardButton.Yes | QMessageBox.StandardButton.No, QMessageBox.StandardButton.No,
+            ) == QMessageBox.StandardButton.Yes:
+                reconcile_opening_run(state_path, reviewed=reviewed)
+        except (OpeningStateError, OSError) as exc:
+            QMessageBox.warning(self, tr("Reconcile opening run"), str(exc))
+        self._refresh_opening_state()
+
+    def _launch_runner(self, *, now_mode: bool = False) -> None:
         if self._runner is not None and self._runner.is_running():
             return  # a second process would double-submit real orders
-        errors = validate_timing(self.run_panel.get_timing_config())
-        errors += validate_orders(self.orders_panel.get_orders())
-        if errors:
-            QMessageBox.warning(self, "Cannot run", "\n".join(errors))
+
+        try:
+            if read_unresolved_opening_run(opening_state_path()) is not None:
+                raise OpeningStateError(tr("Reconcile the previous opening run before starting again."))
+        except (OpeningStateError, OSError) as exc:
+            self._refresh_opening_state()
+            QMessageBox.warning(self, tr("Cannot run"), str(exc))
             return
-        self._on_save()  # implicit save before launch
-        os.makedirs("logs", exist_ok=True)
+
+        timing = self.run_panel.get_timing_config()
+        orders = self.orders_panel.get_orders()
+        errors = validate_timing(timing, now_mode=now_mode) + validate_orders(orders)
+        if errors:
+            QMessageBox.warning(self, tr("Cannot run"), "\n".join(errors))
+            return
+        updates = dict(timing, ORDERS_TO_PLACE=dump_orders(orders))
+        overrides = dict(updates, NUM_ACCOUNTS=str(self._num_accounts))
+        try:
+            config = RunConfig.from_env({**read_env(self.env_path), **os.environ, **overrides}, now_mode=now_mode)
+            if config.num_accounts < 1:
+                raise ValueError(tr("Configure at least one account."))
+            if now_mode:
+                when = tr("Now, after warm-up")
+                extra_args = ["--now"]
+            else:
+                _, target, _ = resolve_opening_schedule(config)
+                when = datetime.fromtimestamp(target).astimezone().isoformat(sep=" ", timespec="milliseconds")
+                extra_args = ["--confirmed-target-epoch", repr(target)]
+        except (ValueError, OSError, SystemExit) as exc:
+            QMessageBox.warning(self, tr("Cannot run"), str(exc))
+            return
+
+        overrides.update(
+            RAMP_LEAD_SENDS=str(config.ramp_lead_sends), BASE_RATE_PER_SEC=str(config.base_rate_per_sec),
+            SEND_END_TIME=config.send_end_time, VOLUME_STEP=str(config.volume_step),
+            VOLUME_STEP_RESET=str(config.volume_step_reset),
+        )
+        accounts = ", ".join(f"#{idx}" for idx in range(1, config.num_accounts + 1))
+        lines = [tr("Live broker orders"), f"{tr('When')}: {when}", f"{tr('Configured accounts')}: {accounts}", ""]
+        for order in orders:
+            side, price = order_price_intent(order)
+            price_text = (
+                f"{price} {tr('Rials')} ({tr('Fixed')})" if price is not None
+                else tr("Daily ceiling" if side == 0 else "Daily floor")
+            )
+            lines.append(
+                f"{order.get('symbol') or order['symbolIsin']} · {tr('Buy' if side == 0 else 'Sell')} · "
+                f"{positive_whole(order['quantity'], 'quantity')} × {price_text}"
+            )
+        if config.volume_step > 0:
+            lines.append(tr("Later submissions may use smaller quantities (configured volume stepping)."))
+        lines.append("\n" + tr("Stop sending cannot cancel broker orders."))
+        if QMessageBox.question(
+            self, tr("Confirm live opening run"), "\n".join(lines),
+            QMessageBox.StandardButton.Yes | QMessageBox.StandardButton.No, QMessageBox.StandardButton.No,
+        ) != QMessageBox.StandardButton.Yes:
+            return
+
+        try:
+            write_env(updates, self.env_path)
+            os.makedirs("logs", exist_ok=True)
+        except OSError as exc:
+            QMessageBox.warning(self, tr("Cannot run"), str(exc))
+            return
         self.run_panel.clear_log()  # avoid stale output from a prior run looking current
-        self._runner = TradingRunner(extra_args=extra_args, parent=self)
+        self._runner = TradingRunner(extra_args=extra_args, parent=self, env_overrides=overrides)
         self.run_panel.attach_runner(self._runner)
+        self._runner.finished.connect(self._refresh_opening_state)
         self.run_panel.set_running(True)
         self._runner.start()
 
@@ -299,9 +433,10 @@ class MainWindow(QMainWindow):
         if self._runner is not None and self._runner.is_running():
             res = QMessageBox.question(
                 self,
-                "Trading Runner Running",
-                "A trading burst is in progress. Closing the window will kill the running orders. Proceed?",
+                tr("Live opening run"),
+                tr("Closing stops new submissions. It cannot cancel orders already sent to the broker. Proceed?"),
                 QMessageBox.StandardButton.Yes | QMessageBox.StandardButton.No,
+                QMessageBox.StandardButton.No,
             )
             if res != QMessageBox.StandardButton.Yes:
                 event.ignore()
@@ -325,6 +460,7 @@ class MainWindow(QMainWindow):
         if hasattr(self, "queue_watch_panel") and self.queue_watch_panel.runner.is_running():
             self.queue_watch_panel.runner.stop()
 
+        self._on_stop_clicked()
         for worker in list(self._login_workers.values()):
             if worker.isRunning():
                 worker.requestInterruption()
