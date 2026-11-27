@@ -9,123 +9,49 @@ and verdict counts. Never prints response bodies.
 """
 
 import glob
-import json
-import re
 import statistics
 import sys
-from datetime import datetime
 from collections import Counter
 
-from race_to_open.verdict import classify_open_attempt, order_error_codes
+from race_to_open.run_records import account_from_label, parse_iso, read_run_records
 from stdio import ensure_utf8_stdio
-
-LABEL_RE = re.compile(r"acc#(\d+)-req#\d+")
-
-
-def account_from_label(label):
-    m = LABEL_RE.match(label or "")
-    if m:
-        return int(m.group(1))
-    return 1  # older single-account runs used bare "req#N" labels
-
-
-def parse_iso(ts):
-    return datetime.fromisoformat(ts).timestamp()
-
-
-def load_entries(paths):
-    entries = []
-    for path in paths:
-        try:
-            with open(path, encoding="utf-8") as f:
-                for line_no, line in enumerate(f, 1):
-                    line = line.strip()
-                    if not line:
-                        continue
-                    try:
-                        entry = json.loads(line)
-                        if isinstance(entry, dict):
-                            entries.append((path, line_no, entry))
-                    except json.JSONDecodeError as e:
-                        print(f"  ! {path}:{line_no} - skipping unparseable line: {e}")
-        except OSError as e:
-            print(f"  ! could not read {path}: {e}")
-    return entries
 
 
 def analyze(paths):
-    entries = load_entries(paths)
-    if not entries:
+    runs = []
+    entry_count = 0
+    for path in paths:
+        file_runs, file_count = read_run_records(path, warn=print)
+        runs.extend(file_runs)
+        entry_count += file_count
+    if not entry_count:
         print("No log entries found.")
         return
 
-    runs = []          # list of dicts: {target_epoch, ramp_epoch, attempts: [...]}
-    current_run = None
-    current_path = None
     verdict_counts = Counter()
     error_counts = Counter()
     label_changes = Counter()
     all_rtts = []
-
-    for path, line_no, e in entries:
-        if path != current_path:
-            # New file with no run_meta seen yet in it -- don't silently
-            # merge its bare attempt entries into a run bucket from a
-            # different file/session.
-            current_path = path
-            current_run = None
-        if e.get("type") == "run_meta":
-            current_run = {
-                "target_epoch": parse_iso(e["target_time"]),
-                "ramp_epoch": parse_iso(e["ramp_time"]),
-                "attempts": [],
-                "source": f"{path}:{line_no}",
-            }
-            runs.append(current_run)
-            continue
-
-        # Regular attempt entry
-        if "classification" not in e and "status" not in e:
-            continue
-
-        if current_run is None:
-            # Attempts logged before any run_meta line (e.g. logs predating
-            # this feature) -- bucket them into a synthetic run with no
-            # known target_epoch so RTT/unknown-body stats still count them,
-            # just not the offset calculation.
-            current_run = {"target_epoch": None, "ramp_epoch": None, "attempts": [], "source": f"{path} (no run_meta)"}
-            runs.append(current_run)
-
-        data = e.get("response")
-        verdict = classify_open_attempt(e.get("status"), data) if "status" in e else "unverified"
-        current_run["attempts"].append((e, verdict))
-        verdict_counts[verdict] += 1
-        if verdict != "accepted":
-            error_counts.update(order_error_codes(data))
-        historical = e.get("classification")
-        if historical and historical != verdict:
-            label_changes[(historical, verdict)] += 1
-
-        if e.get("rtt_ms") is not None:
-            all_rtts.append(e["rtt_ms"])
-
-    # --- Acceptance offset ---
     offsets = []
     for run in runs:
-        if run["target_epoch"] is None:
-            continue
+        target_epoch = parse_iso((run.meta or {}).get("target_time"))
         first_accept_by_account = {}
-        for a, verdict in run["attempts"]:
-            if verdict != "accepted" or not a.get("wall_time"):
-                continue
-            acc = account_from_label(a.get("label"))
-            t = parse_iso(a["wall_time"])
-            if acc not in first_accept_by_account or t < first_accept_by_account[acc]:
-                first_accept_by_account[acc] = t
-        for acc, t in first_accept_by_account.items():
-            offsets.append(t - run["target_epoch"])
+        for attempt in run.attempts:
+            verdict_counts[attempt.verdict] += 1
+            error_counts.update(attempt.error_codes)
+            if attempt.historical and attempt.historical != attempt.verdict:
+                label_changes[(attempt.historical, attempt.verdict)] += 1
+            if attempt.rtt_ms is not None:
+                all_rtts.append(attempt.rtt_ms)
 
-    print(f"Parsed {len(entries)} log lines across {len(paths)} file(s), {len(runs)} run(s) identified.\n")
+            if target_epoch is None or attempt.verdict != "accepted" or attempt.wall_epoch is None:
+                continue
+            acc = attempt.account if attempt.account is not None else 1
+            t = attempt.wall_epoch
+            first_accept_by_account[acc] = min(t, first_accept_by_account.get(acc, t))
+        offsets.extend(t - target_epoch for t in first_accept_by_account.values())
+
+    print(f"Parsed {entry_count} log lines across {len(paths)} file(s), {len(runs)} run(s) identified.\n")
 
     print("--- Client start offset for first acknowledged order vs. TARGET_OPEN_TIME ---")
     if offsets:

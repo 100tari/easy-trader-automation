@@ -7,7 +7,7 @@ from PyQt6.QtWidgets import (
 
 from gui.log_parsing import parse_jsonl_file
 
-COLUMNS = ["Date", "Ramp time", "Target time", "Order cap", "Accounts (sent/accepted)"]
+COLUMNS = ["Date", "Ramp time", "Target time", "Order cap", "Accounts (sent/accepted/unverified)"]
 
 
 class RunHistoryDialog(QDialog):
@@ -22,6 +22,7 @@ class RunHistoryDialog(QDialog):
         self.table = QTableWidget(0, len(COLUMNS))
         self.table.setHorizontalHeaderLabels(COLUMNS)
         self.table.horizontalHeader().setSectionResizeMode(QHeaderView.ResizeMode.Stretch)
+        self.table.horizontalHeader().setSectionResizeMode(len(COLUMNS) - 1, QHeaderView.ResizeMode.ResizeToContents)
         self.table.setEditTriggers(QTableWidget.EditTrigger.NoEditTriggers)
         layout.addWidget(self.table)
 
@@ -30,22 +31,22 @@ class RunHistoryDialog(QDialog):
     def _load_runs(self, logs_dir: str) -> None:
         paths = sorted(glob.glob(os.path.join(logs_dir, "run-*.jsonl")), reverse=True)
         for path in paths:
-            parsed = parse_jsonl_file(path)
             date_str = os.path.basename(path).removeprefix("run-").removesuffix(".jsonl")
-            meta = parsed["run_meta"] or {}
-            accounts_summary = ", ".join(
-                f"#{idx}: {c['sent']}/{c['accepted']}"
-                for idx, c in sorted(parsed["accounts"].items())
-            )
+            for parsed in reversed(parse_jsonl_file(path)):
+                meta = parsed["run_meta"] or {}
+                accounts_summary = ", ".join(
+                    f"#{idx}: {c['sent']}/{c['accepted']}/{c['unverified']}"
+                    for idx, c in sorted(parsed["accounts"].items())
+                )
 
-            row = self.table.rowCount()
-            self.table.insertRow(row)
-            values = [
-                date_str,
-                str(meta.get("ramp_time", "")),
-                str(meta.get("target_time", "")),
-                str(meta.get("order_cap", "")),
-                accounts_summary,
-            ]
-            for col, value in enumerate(values):
-                self.table.setItem(row, col, QTableWidgetItem(value))
+                row = self.table.rowCount()
+                self.table.insertRow(row)
+                values = [
+                    date_str,
+                    str(meta.get("ramp_time", "")),
+                    str(meta.get("target_time", "")),
+                    str(meta.get("order_cap", "")),
+                    accounts_summary,
+                ]
+                for col, value in enumerate(values):
+                    self.table.setItem(row, col, QTableWidgetItem(value))
