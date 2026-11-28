@@ -6,6 +6,7 @@ from typing import Any, Callable
 
 from queue_watch.feed import FeedError
 from queue_watch.models import Book, Limits, WatchKey
+from queue_watch.order_events import ORDER_STREAM_ADAPTER, ORDER_STREAM_SCHEMA, ORDER_STREAM_TOPIC, OrderEvent, parse_order_event
 from queue_watch.parsers import parse_stream_book, parse_stream_limits
 
 BOOK_FIELDS = ["timestamp"] + [
@@ -148,6 +149,9 @@ class BrokerStreamFeed:
             sub_cls = Subscription
 
         self.client.addListener(_ClientStatusListener(self._on_status_change))
+        self._subscription_cls = sub_cls
+        self._order_event_listeners: list[Callable[[OrderEvent], None]] = []
+        self._order_stream_subs: list[Any] = []
 
         # Create two subscriptions per ISIN
         for isin in self.isins:
@@ -166,6 +170,41 @@ class BrokerStreamFeed:
                 _SubListener(isin, SYMBOL_FIELDS, self._symbol_fields[isin], self._record_update, "symbol")
             )
             self.client.subscribe(sym_sub)
+
+    def add_order_event_listener(self, callback: Callable[[OrderEvent], None]) -> None:
+        self._order_event_listeners.append(callback)
+
+    def subscribe_order_stream(self, items: list[str] | None = None) -> None:
+        """SLE_ADAPTER 'order' topic; order events dispatched to listeners."""
+        sub_items = list(items) if items else [""]
+        sub = self._subscription_cls("MERGE", sub_items, list(ORDER_STREAM_SCHEMA))
+        sub.setDataAdapter(ORDER_STREAM_ADAPTER)
+        try:
+            sub.setRequestedSnapshot("no")
+        except Exception:
+            pass
+
+        def _on_update(update: Any) -> None:
+            vals: dict[str, str] = {}
+            for f in ORDER_STREAM_SCHEMA:
+                try:
+                    v = update.getValue(f)
+                except Exception:
+                    v = None
+                if v is not None:
+                    vals[f] = str(v)
+            ev = parse_order_event(vals, ts=self.clock())
+            if ev is not None:
+                for cb in self._order_event_listeners:
+                    cb(ev)
+
+        class _OrderListener:
+            def onItemUpdate(self, update: Any) -> None:
+                _on_update(update)
+
+        sub.addListener(_OrderListener())
+        self.client.subscribe(sub)
+        self._order_stream_subs.append(sub)
 
     def _record_update(self, isin: str, kind: str) -> None:
         now = self.clock()
