@@ -213,3 +213,86 @@ def build_headers(token):
         "referer": "https://d.easytrader.ir/",
         "user-agent": "Mozilla/5.0 (X11; Linux x86_64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/149.0.0.0 Safari/537.36",
     }
+
+# ---------------------------------------------------------------------------
+# F5: pre-flight buying-power + min-order-value checks (GET easy/api/money)
+# ---------------------------------------------------------------------------
+
+# Verified live 2026-11-28 response fields; amounts integer RIAL (unit note parked).
+MONEY_URL_PATH = "/easy/api/money"
+MONEY_T_SELECTIONS = {"T0": "buyPowerT0", "T1": "buyPowerT1", "T2": "buyPowerT2"}
+
+
+class BuyingPowerError(Exception):
+    """Pre-flight buying-power / min-order-value check failed."""
+
+
+def order_cost_rial(order_spec) -> int:
+    """price * quantity for one order; missing fields count as 0."""
+    try:
+        price = order_spec.get("price") or 0
+        quantity = order_spec.get("quantity") or 0
+        return int(price) * int(quantity)
+    except (TypeError, ValueError):
+        return 0
+
+
+async def get_money(session, headers, base_url="https://api-mts.orbis.easytrader.ir", timeout=4.0):
+    """GET easy/api/money -> buying-power snapshot (buyPowerT0/T1/T2, t0/t1/t2, ...)."""
+    url = base_url.rstrip("/") + MONEY_URL_PATH
+    try:
+        async with session.get(url, headers=headers, timeout=timeout) as resp:
+            if resp.status != 200:
+                raise OSError(f"easy/api/money returned HTTP {resp.status}")
+            data = await resp.json()
+    except OSError:
+        raise
+    except Exception as e:
+        raise OSError(f"easy/api/money request failed: {e}") from e
+    if not isinstance(data, dict):
+        raise OSError(f"easy/api/money returned non-object body: {data!r}")
+    return data
+
+
+def check_buying_power(
+    money,
+    orders,
+    t="T2",
+    buffer_pct=0.0,
+    min_order_value_rial=0,
+    side_buy=0,
+):
+    """Raise BuyingPowerError unless buy orders fit buyPower{t}.
+
+    - Only buy-side orders (side == side_buy, default 0=Buy) require buying power.
+    - Sum(price*quantity) * (1 + buffer_pct) <= buyPower{t}.
+    - Optional per-order min-order-value floor (broker 8006; exact source parked).
+    - `money` from get_money(); amounts RIAL (unit parked).
+    """
+    field = MONEY_T_SELECTIONS[t.upper() if isinstance(t, str) else "T2"]
+    buy_orders = [o for o in orders if (o.get("side", side_buy) == side_buy)]
+
+    if min_order_value_rial > 0:
+        for o in buy_orders:
+            cost = order_cost_rial(o)
+            if 0 < cost < min_order_value_rial:
+                raise BuyingPowerError(
+                    f"order value {cost} < minimum {min_order_value_rial} RIAL "
+                    f"for {o.get('symbolIsin') or o.get('symbolName') or '?'}"
+                )
+
+    required = sum(order_cost_rial(o) for o in buy_orders)
+    if required == 0:
+        return
+    required_with_buffer = int(required * (1.0 + float(buffer_pct)))
+    raw = money.get(field) if isinstance(money, dict) else None
+    try:
+        available = int(raw)
+    except (TypeError, ValueError):
+        raise BuyingPowerError(f"missing/invalid {field} in money snapshot: {raw!r}") from None
+    if available < required_with_buffer:
+        raise BuyingPowerError(
+            f"insufficient {field}: available={available} required={required_with_buffer} "
+            f"(base={required}, buffer_pct={buffer_pct})"
+        )
+
