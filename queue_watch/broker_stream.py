@@ -5,7 +5,7 @@ import time
 from typing import Any, Callable
 
 from queue_watch.feed import FeedError
-from queue_watch.models import Book, Limits, WatchKey
+from queue_watch.models import Book, Limits, OrderPlace, WatchKey
 from queue_watch.order_events import ORDER_STREAM_ADAPTER, ORDER_STREAM_SCHEMA, ORDER_STREAM_TOPIC, OrderEvent, parse_order_event
 from queue_watch.parsers import parse_stream_book, parse_stream_limits
 
@@ -152,6 +152,9 @@ class BrokerStreamFeed:
         self._subscription_cls = sub_cls
         self._order_event_listeners: list[Callable[[OrderEvent], None]] = []
         self._order_stream_subs: list[Any] = []
+        self._orderplace: dict[str, OrderPlace] = {}
+        self._orderplace_subs: dict[str, Any] = {}
+        self._orderplace_listeners: list[Callable[[OrderPlace], None]] = []
 
         # Create two subscriptions per ISIN
         for isin in self.isins:
@@ -205,6 +208,70 @@ class BrokerStreamFeed:
         sub.addListener(_OrderListener())
         self.client.subscribe(sub)
         self._order_stream_subs.append(sub)
+
+    def add_orderplace_listener(self, callback: Callable[[OrderPlace], None]) -> None:
+        self._orderplace_listeners.append(callback)
+
+    def order_place(self, order_id: str) -> OrderPlace | None:
+        return self._orderplace.get(order_id)
+
+    def track_order_place(self, order_id: str, isin: str = "") -> None:
+        """Subscribe SLE_ADAPTER orderplace for order_id; re-track replaces."""
+        if order_id in self._orderplace_subs:
+            try:
+                self.client.unsubscribe(self._orderplace_subs[order_id])
+            except Exception:
+                pass
+        sub = self._subscription_cls("MERGE", [order_id], list(ORDERPLACE_SCHEMA))
+        sub.setDataAdapter(ORDERPLACE_ADAPTER)
+        try:
+            sub.setRequestedSnapshot("no")
+        except Exception:
+            pass
+
+        def _on_update(update: Any) -> None:
+            vals: dict[str, str] = {}
+            for f in ORDERPLACE_SCHEMA:
+                try:
+                    v = update.getValue(f)
+                except Exception:
+                    v = None
+                if v is not None:
+                    vals[f] = str(v)
+            try:
+                inst = getattr(update, "inst", order_id) or order_id
+            except Exception:
+                inst = order_id
+            op_isin = vals.get("isin", isin)
+            try:
+                volume_ahead = int(float(vals.get("volume-ahead", "0") or 0))
+            except (TypeError, ValueError):
+                volume_ahead = 0
+            try:
+                order_place = int(float(vals.get("placement", "0") or 0))
+            except (TypeError, ValueError):
+                order_place = 0
+            op = OrderPlace(isin=op_isin, order_id=str(inst), volume_ahead=volume_ahead, order_place=order_place)
+            self._orderplace[str(inst)] = op
+            for cb in self._orderplace_listeners:
+                cb(op)
+
+        class _OrderPlaceListener:
+            def onItemUpdate(self, update: Any) -> None:
+                _on_update(update)
+
+        sub.addListener(_OrderPlaceListener())
+        self.client.subscribe(sub)
+        self._orderplace_subs[order_id] = sub
+
+    def untrack_order_place(self, order_id: str) -> None:
+        sub = self._orderplace_subs.pop(order_id, None)
+        if sub is not None:
+            try:
+                self.client.unsubscribe(sub)
+            except Exception:
+                pass
+        self._orderplace.pop(order_id, None)
 
     def _record_update(self, isin: str, kind: str) -> None:
         now = self.clock()
@@ -265,3 +332,9 @@ class BrokerStreamFeed:
             and (self.clock() - self._last_update_overall <= self.stale_after_s)
         )
         return connected and fresh
+
+ORDERPLACE_ADAPTER = "SLE_ADAPTER"
+ORDERPLACE_TOPIC = "orderplace"
+ORDERPLACE_SCHEMA = ["isin", "volume-ahead", "placement"]
+# verified live field map tr$2: placement->orderPlace, volume-ahead->volumeAhead, isin->isin
+_ORDERPLACE_NUMBER_FIELDS = ("volume-ahead", "placement")
