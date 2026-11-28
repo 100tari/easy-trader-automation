@@ -9,7 +9,7 @@ import time
 import aiohttp
 
 from broker.auth import get_valid_token
-from broker.clock import get_clock_offset
+from broker.clock import get_clock_offset, mts_base_from_order_url
 from broker.orders import build_headers
 from race_to_open.config import RunConfig, resolve_orders
 from race_to_open.runner import (
@@ -115,7 +115,11 @@ async def _run_live(now_mode: bool, state_path: Path, confirmed_target: float | 
             raise ValueError("The scheduled target changed; confirm the opening run again.")
         horizon_epoch = target_epoch
 
-    orders = resolve_orders(cfg.orders_to_place) if now_mode else None
+    order_specs = [
+        dict(o, target_open_time=o.get("target_open_time") or cfg.target_open_time)
+        for o in cfg.orders_to_place
+    ]
+    orders = resolve_orders(order_specs) if now_mode else None
     tokens = await acquire_tokens(cfg, horizon_epoch)
     if not now_mode:
         refresh_epoch = ramp_epoch - cfg.warmup_lead_seconds - cfg.token_refresh_lead_seconds
@@ -130,7 +134,11 @@ async def _run_live(now_mode: bool, state_path: Path, confirmed_target: float | 
         ).timestamp()
         if target_midnight > time.time():
             sleep_until(target_midnight)
-        orders = resolve_orders(cfg.orders_to_place)
+        order_specs = [
+            dict(o, target_open_time=o.get("target_open_time") or cfg.target_open_time)
+            for o in cfg.orders_to_place
+        ]
+        orders = resolve_orders(order_specs)
 
     for i, token in enumerate(tokens, 1):
         if not token_covers_run(token, horizon_epoch, tail_min_s=cfg.tail_min_seconds):
@@ -156,9 +164,14 @@ async def _run_live(now_mode: bool, state_path: Path, confirmed_target: float | 
                 if max_sync_s > 0.1:
                     try:
                         measured_offset, clock_rtt, clk_src = await asyncio.wait_for(
-                            get_clock_offset(session, cfg.url), timeout=max_sync_s
+                            get_clock_offset(
+                                session,
+                                cfg.url,
+                                base_url=mts_base_from_order_url(cfg.url),
+                            ),
+                            timeout=max_sync_s,
                         )
-                        if clk_src.startswith("ntp:"):
+                        if clk_src.startswith(("ntp:", "server-time:")):
                             clock_source = clk_src
                             clock_offset = measured_offset
                             ramp_epoch -= clock_offset
