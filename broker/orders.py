@@ -107,6 +107,8 @@ NOT_YET_OPEN_MARKERS = (
     "وضعیت گروه اجازه فعالیت نمی\u200cدهد",
     "وضعیت گروه اجازه فعالیت نمیدهد",
     "groupstatenotallowerror",
+    "ساعت مجاز ثبت سفارش",
+    "ساعت مجاز معاملات مرحله پایانی",
 )
 
 # Confirmed hard-rejection messages (bad price tick, rate interval, etc.)
@@ -115,6 +117,8 @@ REAL_FAILURE_MARKERS = (
     "ارسال سفارش با فاصله کمتراز",
     "priceisnotinrangeerror",
     "orderintervalerror",
+    "حداقل سفارش خرید",
+    "حداقل ارزش سفارش",
 )
 
 
@@ -149,7 +153,7 @@ def order_error_codes(data) -> tuple[int, ...]:
 
 
 def classify_response(status, data):
-    """Returns "accepted" | "not_yet_open" | "real_failure" | "unknown" | "network_error".
+    """Returns "accepted" | "not_yet_open" | "real_failure" | "rate_limited" | "unknown" | "network_error".
 
     - "network_error": no HTTP response at all (exception in send_order,
       e.g. connection refused/timeout). Categorically different from the
@@ -166,6 +170,11 @@ def classify_response(status, data):
     """
     if status is None:
         return "network_error"
+
+    # F6: broker rate limiting (HTTP 429 or 1000-orders/hour message).
+    from broker.ratelimit import is_rate_limited  # local import avoids cycle
+    if is_rate_limited(status, data):
+        return "rate_limited"
 
     if 200 <= status < 300 and isinstance(data, dict):
         if data.get("isSuccessful") is True:
