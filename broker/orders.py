@@ -11,6 +11,8 @@ from datetime import datetime
 
 import aiohttp
 
+from broker.ratelimit import is_rate_limited
+
 ORDER_URL_DEFAULT = "https://api-mts.orbis.easytrader.ir/core/api/v2/order"
 
 
@@ -46,7 +48,7 @@ def make_order_payload(order_spec):
         "symbolIsin": order_spec["symbolIsin"],
         "symbolName": order_spec["symbolName"],
         "orderModelType": 1,
-        "orderFrom": 34,
+        "orderFrom": ORDER_FROM_DESKTOP,
     }
     if "validityDate" in order_spec and order_spec["validityDate"]:
         payload["validityDate"] = order_spec["validityDate"]
@@ -172,7 +174,6 @@ def classify_response(status, data):
         return "network_error"
 
     # F6: broker rate limiting (HTTP 429 or 1000-orders/hour message).
-    from broker.ratelimit import is_rate_limited  # local import avoids cycle
     if is_rate_limited(status, data):
         return "rate_limited"
 
@@ -387,10 +388,15 @@ async def list_open_orders(session, headers, base_url=CORE_API_DEFAULT, timeout=
     return list(orders or [])
 
 
+# F4 alias
+batch_cancel = batch_cancel_orders
+
+
 async def panic_cancel(session, headers, base_url=CORE_API_DEFAULT, timeout=4.0):
-    """Emergency cancel-all: list open orders, cancel each + attempt batch cancel.
+    """Emergency cancel-all: list open orders and cancel each individually.
 
     Returns {"attempted": N, "ok": bool, "results": [...]}. Best-effort; no raise.
+    (Uses per-order cancel_order; batch_cancel_orders is available for bulk.)
     """
     results = []
     try:
@@ -509,3 +515,4 @@ async def get_order_places(session, order_ids, headers, action_type="get", ms_ur
     places = data.get("orderPlaces")
     return list(places) if isinstance(places, list) else []
 
+cancel_all_open = panic_cancel

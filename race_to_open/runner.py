@@ -10,7 +10,7 @@ import time
 from uuid import uuid4
 
 from broker.orders import send_order
-from broker.drafts import CORE_API_DEFAULT, EASY_API_DEFAULT, batch_create_orders, stage_drafts
+from broker.drafts import batch_create_orders, stage_drafts
 from broker.clock import mts_base_from_order_url
 from race_to_open.config import RunConfig
 from race_to_open.scheduling import (
@@ -294,7 +294,6 @@ async def run_open_window_batch_create(
     *,
     order_from: int = 34,
     remove_draft_after_create: bool = True,
-    stage_first: bool = True,
 ) -> tuple[int, list[dict]]:
     """F2 fast path: stage one draft per (order, account) during warmup, then fire
     ONE core/api/order/batchCreate per account at target_epoch (single network RTT).
@@ -312,8 +311,7 @@ async def run_open_window_batch_create(
 
     # Stage drafts per account (round-robin over orders; one per account per order slot).
     for idx, headers in enumerate(headers_list):
-        acc_orders = list(orders)
-        draft_ids = await stage_drafts(session, acc_orders, headers, easy_url=easy_url)
+        draft_ids = await stage_drafts(session, orders, headers, easy_url=easy_url)
         per_account_drafts[idx] = draft_ids
 
     # Wait until target (re-check loop; no busy-wait beyond 1ms).

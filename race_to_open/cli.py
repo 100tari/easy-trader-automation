@@ -174,6 +174,7 @@ async def _run_live(now_mode: bool, state_path: Path, confirmed_target: float | 
                                 session,
                                 cfg.url,
                                 base_url=mts_base_from_order_url(cfg.url),
+                                token=headers_list[0].get("authorization") if headers_list else None,
                             ),
                             timeout=max_sync_s,
                         )
@@ -238,6 +239,12 @@ async def _run_live(now_mode: bool, state_path: Path, confirmed_target: float | 
                 for r in results:
                     if r["verdict"] != "accepted":
                         print(f"[batch-create] account #{r['account']}: {r['verdict']} {r['data']!r}")
+                # F2 fallback: concurrent N-parallel send when batch produced no accepted orders.
+                if not any(accepted_counts):
+                    print("[batch-create] no accepted batch results; falling back to concurrent send.")
+                    _, accepted_counts = await run_open_window(
+                        session, ramp_epoch, target_epoch, orders, headers_list, config=cfg, raise_on_uncertain=True,
+                    )
         else:
             _, accepted_counts = await run_open_window(
                 session, ramp_epoch, target_epoch, orders, headers_list, config=cfg, raise_on_uncertain=True,

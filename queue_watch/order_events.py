@@ -33,6 +33,7 @@ ORDER_EVENT_MESSAGE_TYPES = (
 )
 
 _CRUD = {ORDER_STREAM_ADD, ORDER_STREAM_UPDATE, ORDER_STREAM_DELETE}
+_CRUD_ALIASES = {"Add": ORDER_STREAM_ADD, "Update": ORDER_STREAM_UPDATE, "Delete": ORDER_STREAM_DELETE}
 
 
 @dataclass(frozen=True)
@@ -45,7 +46,9 @@ class OrderEvent:
 
     @property
     def crud(self) -> str | None:
-        return self.type if self.type in _CRUD else None
+        if self.type in _CRUD:
+            return self.type
+        return _CRUD_ALIASES.get(self.type)
 
     @property
     def order_id(self):

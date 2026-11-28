@@ -183,6 +183,10 @@ class BrokerStreamFeed:
         sub = self._subscription_cls("MERGE", sub_items, list(ORDER_STREAM_SCHEMA))
         sub.setDataAdapter(ORDER_STREAM_ADAPTER)
         try:
+            sub.topic = ORDER_STREAM_TOPIC
+        except Exception:
+            pass
+        try:
             sub.setRequestedSnapshot("no")
         except Exception:
             pass
@@ -224,6 +228,10 @@ class BrokerStreamFeed:
                 pass
         sub = self._subscription_cls("MERGE", [order_id], list(ORDERPLACE_SCHEMA))
         sub.setDataAdapter(ORDERPLACE_ADAPTER)
+        try:
+            sub.topic = ORDERPLACE_TOPIC
+        except Exception:
+            pass
         try:
             sub.setRequestedSnapshot("no")
         except Exception:
@@ -337,4 +345,3 @@ ORDERPLACE_ADAPTER = "SLE_ADAPTER"
 ORDERPLACE_TOPIC = "orderplace"
 ORDERPLACE_SCHEMA = ["isin", "volume-ahead", "placement"]
 # verified live field map tr$2: placement->orderPlace, volume-ahead->volumeAhead, isin->isin
-_ORDERPLACE_NUMBER_FIELDS = ("volume-ahead", "placement")

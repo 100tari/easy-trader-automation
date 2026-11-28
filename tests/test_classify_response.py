@@ -119,6 +119,36 @@ class TestClassifyResponse(unittest.TestCase):
         }
         self.assertEqual(classify_response(200, resp), "not_yet_open")
 
+    def test_regular_hours_time_window_is_not_yet_open(self):
+        # Confirmed 2026 EasyTrader error 8701/8702
+        resp = {
+            "isSuccessful": False,
+            "id": "1121BX6ce3izk]XC",
+            "message": "8702: ساعت مجاز ثبت سفارش از 8:45 تا 12:30 است.",
+            "omsError": [{"error": "ساعت مجاز ثبت سفارش از 8:45 تا 12:30 است.", "code": 8702, "name": "OmsCustomError"}],
+        }
+        self.assertEqual(classify_response(200, resp), "not_yet_open")
+
+    def test_tal_hours_time_window_is_not_yet_open(self):
+        # Confirmed 2026 EasyTrader error 8603 for TAL phase
+        resp = {
+            "isSuccessful": False,
+            "id": "1121BX6ce37eno4F",
+            "message": "8603: ساعت مجاز معاملات مرحله پایانی از ساعت 12:45 الی 13:00 است.",
+            "omsError": [{"error": "ساعت مجاز معاملات مرحله پایانی از ساعت 12:45 الی 13:00 است.", "code": 8603, "name": "OmsCustomError"}],
+        }
+        self.assertEqual(classify_response(200, resp), "not_yet_open")
+
+    def test_minimum_buy_order_value_is_real_failure(self):
+        # Confirmed 2026 EasyTrader error 8006
+        resp = {
+            "isSuccessful": False,
+            "id": "1121BX6ce3RATE!C",
+            "message": "8006: حداقل سفارش خرید ۵۰۰ هزار تومان است.",
+            "omsError": [{"error": "حداقل سفارش خرید ۵۰۰ هزار تومان است.", "code": 8006, "name": "OmsCustomError"}],
+        }
+        self.assertEqual(classify_response(200, resp), "real_failure")
+
 
 if __name__ == "__main__":
     unittest.main()

@@ -5,6 +5,7 @@ from unittest.mock import AsyncMock, MagicMock
 
 from broker.drafts import (
     DRAFT_ORDER_MODEL_TYPE,
+    batch_delete_drafts,
     MAX_DRAFTS_COUNT,
     batch_create_orders,
     create_draft,
@@ -145,6 +146,16 @@ class TestBatchCreate(unittest.TestCase):
         self.assertIsNone(status)
         self.assertEqual(verdict, "network_error")
 
+
+class TestBatchDeleteDrafts(unittest.TestCase):
+    def test_batch_delete_drafts(self):
+        captured = []
+        session = make_session({}, capture=captured)
+        asyncio.run(batch_delete_drafts(session, ["d1", "d2"], {}, easy_url=EASY))
+        method, url, kwargs = captured[0]
+        self.assertEqual(method, "DELETE")
+        self.assertEqual(url, EASY + "/draft/batch")
+        self.assertEqual(kwargs["json"], {"draftIds": ["d1", "d2"]})
 
 if __name__ == "__main__":
     unittest.main()

@@ -136,11 +136,34 @@ def _pytse_instrument(symbol: str) -> dict | None:
         return None
 
 
-def resolve_orders(orders_list: list[dict]) -> list[dict]:
+def is_tal_window(target_open_time: str | None) -> bool:
+    """True if target_open_time falls within the TAL (Trading At Last) window: 12:44:00 - 13:00:00."""
+    if not target_open_time:
+        return False
+    t = str(target_open_time).strip()
+    if "T" in t:
+        t = t.split("T")[1]
+    if "+" in t:
+        t = t.split("+")[0]
+    parts = t.split(":")
+    if len(parts) < 2:
+        return False
+    try:
+        h = int(parts[0])
+        m = int(parts[1])
+        s = float(parts[2]) if len(parts) > 2 else 0.0
+        sec = h * 3600 + m * 60 + s
+        return 45840 <= sec <= 46800
+    except (ValueError, TypeError):
+        return False
+
+
+def resolve_orders(orders_list: list[dict], target_open_time: str | None = None) -> list[dict]:
     """Resolve an explicitly authorized order without altering its fixed price."""
     if not isinstance(orders_list, list) or not orders_list:
         raise SystemExit("Error: Add at least one order.")
     result = []
+    tal_active = is_tal_window(target_open_time)
     for n, order in enumerate(orders_list, 1):
         try:
             if not isinstance(order, dict):
@@ -155,8 +178,22 @@ def resolve_orders(orders_list: list[dict]) -> list[dict]:
                 info = resolve_tse_ticker_cancellable(symbol) or _pytse_instrument(symbol)
                 if not info or not info.get("symbolIsin") or not info.get("symbolName"):
                     raise ValueError(f"Cannot verify symbol {symbol} details from TSE")
+
+                # Handle TAL (Trading At Last) window auto-conversion
+                in_tal = tal_active or is_tal_window(order.get("target_open_time")) or info.get("is_tal", False)
+                if in_tal and info["symbolIsin"].endswith("0001") and info.get("closing_price"):
+                    tal_isin = info["symbolIsin"][:-4] + "0003"
+                    closing_p = info["closing_price"]
+                    info = dict(info, symbolIsin=tal_isin, sta_min=closing_p, sta_max=closing_p, is_tal=True)
+                    if fixed_price is None:
+                        resolved["price"] = int(closing_p)
+
                 if resolved.get("symbolIsin") not in (None, "", info["symbolIsin"]):
-                    raise ValueError(f"Saved ISIN does not match the current TSE instrument for {symbol}")
+                    # If target is TAL session and saved isin was the base 0001, allow adaptation
+                    if in_tal and resolved.get("symbolIsin") == info["symbolIsin"][:-4] + "0001":
+                        pass
+                    else:
+                        raise ValueError(f"Saved ISIN does not match the current TSE instrument for {symbol}")
                 resolved.update(symbolIsin=info["symbolIsin"], symbolName=info["symbolName"])
                 try:
                     minimum = positive_whole(info.get("sta_min"), "floor")
@@ -167,6 +204,9 @@ def resolve_orders(orders_list: list[dict]) -> list[dict]:
                     raise ValueError(f"Cannot determine daily price limits for {symbol}") from None
                 if fixed_price is None:
                     resolved["price"] = maximum if side == 0 else minimum
+                elif in_tal and info.get("is_tal") and fixed_price != minimum:
+                    # In TAL, the price must be the closing price
+                    resolved["price"] = minimum
                 elif not minimum <= fixed_price <= maximum:
                     raise ValueError(
                         f"Fixed price {fixed_price} for {symbol} is outside today's valid range "

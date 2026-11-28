@@ -5,7 +5,9 @@ from unittest.mock import AsyncMock, MagicMock
 
 from broker.orders import (
     ORDER_FROM_DESKTOP,
+    batch_cancel,
     batch_cancel_orders,
+    cancel_all_open,
     cancel_order,
     panic_cancel,
     update_order,
@@ -139,6 +141,12 @@ class TestPanicCancel(unittest.TestCase):
         session.post.assert_not_called()
         session.delete.assert_not_called()
 
+
+class TestAliases(unittest.TestCase):
+    def test_batch_cancel_alias(self):
+        self.assertIs(batch_cancel, batch_cancel_orders)
+    def test_cancel_all_open_alias(self):
+        self.assertIs(cancel_all_open, panic_cancel)
 
 if __name__ == "__main__":
     unittest.main()

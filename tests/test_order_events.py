@@ -42,6 +42,12 @@ class TestOrderEventParsing(unittest.TestCase):
         self.assertEqual(ev.type, "0001")
         self.assertEqual(ev.crud, ORDER_STREAM_ADD)
 
+    def test_dollar_add_update_delete_aliases_map_to_crud(self):
+        for name, crud in (("Add","0001"),("Update","0002"),("Delete","0003")):
+            ev = parse_order_event({"timestamp":"1","meta": '{"type":"$'+name+'"}'}, ts=0.0)
+            self.assertEqual(ev.type, name)
+            self.assertEqual(ev.crud, crud)
+
     def test_garbage_meta_returns_none_type(self):
         for meta in ("", "not json", "{", None, 123, []):
             ev = parse_order_event({"timestamp": "1", "meta": meta}, ts=0.0)

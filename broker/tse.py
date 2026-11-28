@@ -29,6 +29,7 @@ def resolve_tse_ticker_cancellable(
     symbol: str,
     cancel_event: threading.Event | None = None,
     force: bool = False,
+    include_closing: bool = False,
 ) -> dict | None:
     """Cached wrapper around _fetch_tse_ticker.
 
@@ -45,7 +46,7 @@ def resolve_tse_ticker_cancellable(
         if hit is not None and time.monotonic() - hit[0] < RESOLVE_CACHE_TTL_SECONDS:
             return dict(hit[1])
 
-    result = _fetch_tse_ticker(sym, cancel_event)
+    result = _fetch_tse_ticker(sym, cancel_event, include_closing=include_closing)
     if result is not None:
         with _resolve_cache_lock:
             _resolve_cache[sym] = (time.monotonic(), dict(result))
@@ -55,6 +56,7 @@ def resolve_tse_ticker_cancellable(
 def _fetch_tse_ticker(
     sym: str,
     cancel_event: threading.Event | None = None,
+    include_closing: bool = False,
 ) -> dict | None:
     """Resolve ticker metadata (ISIN, title, insCode, daily price band)
     using TSETMC public JSON endpoints (GetInstrumentSearch + GetInstrumentInfo)
@@ -89,6 +91,29 @@ def _fetch_tse_ticker(
         and normalize_symbol(str(r.get("lVal18AFC") or "")) == norm_sym
         and r.get("insCode")
     ]
+    is_tal = False
+    if not exact and len(norm_sym) > 1 and norm_sym.endswith("3"):
+        base_sym = norm_sym[:-1]
+        try:
+            base_url = (
+                "https://cdn.tsetmc.com/api/Instrument/GetInstrumentSearch/"
+                + urllib.parse.quote(base_sym)
+            )
+            base_resp = requests.get(base_url, headers=headers, timeout=4, proxies=no_proxy)
+            if base_resp.status_code == 200:
+                base_rows = (base_resp.json() or {}).get("instrumentSearch") or []
+                base_exact = [
+                    r for r in base_rows
+                    if isinstance(r, dict)
+                    and normalize_symbol(str(r.get("lVal18AFC") or "")) == base_sym
+                    and r.get("insCode")
+                ]
+                if base_exact:
+                    exact = base_exact
+                    is_tal = True
+        except Exception:
+            pass
+
     if not exact:
         return None
 
@@ -98,12 +123,15 @@ def _fetch_tse_ticker(
     inscode = str(chosen["insCode"]).strip()
     matched_title = normalize_symbol(str(chosen.get("lVal30") or ""))
     matched_isin = str(chosen.get("instrumentID") or "").strip()
+    if is_tal and matched_isin.endswith("0001"):
+        matched_isin = matched_isin[:-4] + "0003"
 
     if cancel_event is not None and cancel_event.is_set():
         return None
 
     sta_min = None
     sta_max = None
+    closing_price = None
     isin = matched_isin
     title = matched_title
 
@@ -112,7 +140,9 @@ def _fetch_tse_ticker(
         info_resp = requests.get(info_url, headers=headers, timeout=4, proxies=no_proxy)
         if info_resp.status_code == 200:
             info = (info_resp.json() or {}).get("instrumentInfo") or {}
-            isin = str(info.get("instrumentID") or "").strip() or isin
+            raw_id = str(info.get("instrumentID") or "").strip()
+            if raw_id:
+                isin = (raw_id[:-4] + "0003") if (is_tal and raw_id.endswith("0001")) else raw_id
             info_title = normalize_symbol(str(info.get("lVal30") or ""))
             if info_title:
                 title = info_title
@@ -126,6 +156,21 @@ def _fetch_tse_ticker(
     except Exception:
         pass
 
+    if is_tal or include_closing:
+        try:
+            cp_url = f"https://cdn.tsetmc.com/api/ClosingPrice/GetClosingPriceInfo/{inscode}"
+            cp_resp = requests.get(cp_url, headers=headers, timeout=4, proxies=no_proxy)
+            if cp_resp.status_code == 200:
+                cp_data = (cp_resp.json() or {}).get("closingPriceInfo") or {}
+                p_closing = cp_data.get("pClosing")
+                if p_closing is not None and float(p_closing) > 0:
+                    closing_price = float(p_closing)
+                    if is_tal:
+                        sta_min = closing_price
+                        sta_max = closing_price
+        except Exception:
+            pass
+
     return {
         "symbol": norm_sym,
         "symbolIsin": isin,
@@ -133,8 +178,10 @@ def _fetch_tse_ticker(
         "insCode": inscode,
         "sta_min": sta_min,
         "sta_max": sta_max,
+        "closing_price": closing_price,
         "yesterday_price": None,
         "last_price": None,
+        "is_tal": is_tal,
     }
 
 

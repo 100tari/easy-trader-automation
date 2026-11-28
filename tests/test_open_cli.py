@@ -63,6 +63,42 @@ class TestOpenCLI(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(meta["clock_source"], "ntp:example")
         self.assertEqual(meta["clock_rtt"], 0.025)
 
+
+    async def test_server_time_sync_receives_auth_token(self):
+        captured = {}
+
+        async def fake_clock(session, url, **kwargs):
+            captured.update(kwargs)
+            return (0.0, 0.0, "server-time:x")
+
+        cfg = RunConfig()
+        session = MagicMock()
+        now = 1000.0
+        async def warm_up(*_):
+            nonlocal now
+            now += 1.1
+            raise TimeoutError
+        with (
+            patch("race_to_open.cli.RunConfig.from_env", return_value=cfg),
+            patch("race_to_open.cli.resolve_orders", return_value=[{"price": 100}]),
+            patch("race_to_open.cli.resolve_run_epochs", return_value=(1010.0, 1012.0)),
+            patch("race_to_open.cli.acquire_tokens", return_value=["fake-token"]),
+            patch("race_to_open.cli.token_covers_run", return_value=True),
+            patch("race_to_open.cli.aiohttp.TCPConnector"),
+            patch("race_to_open.cli.aiohttp.ClientSession", return_value=session),
+            patch("race_to_open.cli.time", SimpleNamespace(time=lambda: now)),
+            patch("race_to_open.cli.sleep_until"),
+            patch("race_to_open.cli.get_clock_offset", new=fake_clock),
+            patch("race_to_open.cli.warm_up_connections", new=AsyncMock(side_effect=warm_up)),
+            patch("race_to_open.cli.log_run_meta"),
+            patch("race_to_open.cli.run_open_window", return_value=(1, [1])),
+            contextlib.redirect_stdout(io.StringIO()),
+        ):
+            await main([], state_path=self.state_path)
+        self.assertEqual(captured.get("base_url"), cfg.url.rsplit("/core/api", 1)[0])
+        token = captured.get("token")
+        self.assertTrue(token and "fake-token" in token)
+
     async def test_ambiguous_attempt_blocks_next_run_until_broker_review(self):
         with self.fake_live([(None, "timed out"), (200, {"isSuccessful": True})]) as send:
             with self.assertRaisesRegex(SystemExit, "Reconcile"):

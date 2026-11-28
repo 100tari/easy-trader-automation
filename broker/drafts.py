@@ -9,14 +9,12 @@ Verified live EasyTrader:
 """
 import aiohttp
 
-from broker.orders import classify_response
+from broker.orders import CORE_API_DEFAULT, ORDER_FROM_DESKTOP, classify_response
 
 DRAFT_ORDER_MODEL_TYPE = 2
 MAX_DRAFTS_COUNT = 50
-ORDER_FROM_DESKTOP = 34
 
 EASY_API_DEFAULT = "https://api-mts.orbis.easytrader.ir/easy/api"
-CORE_API_DEFAULT = "https://api-mts.orbis.easytrader.ir/core/api"
 
 
 def _draft_body(order_spec):
@@ -52,6 +50,16 @@ async def update_draft(session, order_spec, headers, easy_url=EASY_API_DEFAULT, 
 
 async def delete_draft(session, draft_id, headers, easy_url=EASY_API_DEFAULT, timeout=4.0):
     async with session.delete(easy_url + "/draft/" + str(draft_id), headers=headers, timeout=timeout) as resp:
+        try:
+            data = await resp.json()
+        except (aiohttp.ContentTypeError, ValueError):
+            data = {}
+        return resp.status, data
+
+
+async def batch_delete_drafts(session, draft_ids, headers, easy_url=EASY_API_DEFAULT, timeout=4.0):
+    """DELETE easy/api/draft/batch body {"draftIds": [...]}."""
+    async with session.delete(easy_url + "/draft/batch", json={"draftIds": list(draft_ids)}, headers=headers, timeout=timeout) as resp:
         try:
             data = await resp.json()
         except (aiohttp.ContentTypeError, ValueError):
