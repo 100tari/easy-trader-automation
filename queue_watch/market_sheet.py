@@ -150,3 +150,115 @@ class MarketSheetBook:
             merged_sell[e.price] = e
         self.buy = sorted(merged_buy.values(), key=lambda e: e.price, reverse=True)
         self.sell = sorted(merged_sell.values(), key=lambda e: e.price)
+
+
+class MarketSheetFeed:
+    """Second Lightstreamer server feed (marketSheetLsUrl) with MARKETSHEET_ADAPTER.
+
+    Injectable client_factory/subscription_factory (same pattern as BrokerStreamFeed).
+    Creates per-ISIN `marketsheet-details-buy`, `-sell` (meta, no snapshot, no JSON
+    parse) + `marketsheet` aggregate subs; maintains MarketSheetBook per ISIN.
+    """
+
+    def __init__(
+        self,
+        server_url: str = "https://ls-marketsheet.easytrader.ir/",
+        adapter_set: str = "lsadapter-conf",
+        user: str = "",
+        password: str = "",
+        cookie: str | None = None,
+        client_factory: Any = None,
+        subscription_factory: Any = None,
+    ):
+        self.server_url = server_url
+        self.adapter_set = adapter_set
+        self._books: dict[str, MarketSheetBook] = {}
+        self._subs: dict[str, list] = {}
+
+        if client_factory:
+            self.client = client_factory(server_url, adapter_set)
+        else:  # pragma: no cover - real lightstreamer path
+            from lightstreamer.client import LightstreamerClient
+            self.client = LightstreamerClient(server_url, adapter_set)
+
+        if hasattr(self.client, "connectionDetails"):
+            if user:
+                self.client.connectionDetails.setUser(user)
+            if password:
+                self.client.connectionDetails.setPassword(password)
+
+        if cookie and hasattr(self.client, "addCookies"):  # pragma: no cover
+            try:
+                from http.cookies import SimpleCookie
+                sc = SimpleCookie(); sc.load(cookie)
+                self.client.addCookies(server_url, sc)
+            except Exception:
+                pass
+
+        if subscription_factory:
+            self._sub_cls = subscription_factory
+        else:  # pragma: no cover
+            from lightstreamer.client import Subscription
+            self._sub_cls = Subscription
+
+    def start(self) -> None:
+        try:
+            self.client.connect()
+        except Exception:
+            pass
+
+    def stop(self) -> None:
+        try:
+            self.client.disconnect()
+        except Exception:
+            pass
+
+    def book(self, isin: str) -> MarketSheetBook | None:
+        return self._books.get(isin)
+
+    def subscribe_isin(self, isin: str) -> MarketSheetBook:
+        book = self._books.setdefault(isin, MarketSheetBook(isin=isin))
+        created = []
+
+        def _make(topic: str, side: str | None):
+            sub = self._sub_cls("MERGE", [isin], list(MARKETSHEET_DETAILS_SCHEMA) if side else list(MARKETSHEET_AGGREGATE_SCHEMA))
+            sub.setDataAdapter(MARKETSHEET_ADAPTER)
+            try:
+                sub.topic = topic
+            except Exception:
+                pass
+            try:
+                sub.setRequestedSnapshot("yes" if side is None else "no")
+            except Exception:
+                pass
+
+            class _L:
+                def onItemUpdate(self, update) -> None:
+                    if side is None:
+                        vals = {f: update.getValue(f) for f in MARKETSHEET_AGGREGATE_SCHEMA}
+                        book.aggregate = parse_aggregate({k: v for k, v in vals.items() if v is not None})
+                    else:
+                        try:
+                            meta = update.getValue("meta")
+                        except Exception:
+                            meta = None
+                        if meta:
+                            book.apply_message(str(meta), side)
+
+            sub.addListener(_L())
+            self.client.subscribe(sub)
+            created.append(sub)
+
+        _make(MARKETSHEET_DETAILS_BUY_TOPIC, "buy")
+        _make(MARKETSHEET_DETAILS_SELL_TOPIC, "sell")
+        _make(MARKETSHEET_TOPIC, None)
+        self._subs[isin] = created
+        return book
+
+    def unsubscribe_isin(self, isin: str) -> None:
+        for sub in self._subs.pop(isin, []):
+            try:
+                self.client.unsubscribe(sub)
+            except Exception:
+                pass
+        self._books.pop(isin, None)
