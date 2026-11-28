@@ -10,6 +10,8 @@ import time
 from uuid import uuid4
 
 from broker.orders import send_order
+from broker.drafts import CORE_API_DEFAULT, EASY_API_DEFAULT, batch_create_orders, stage_drafts
+from broker.clock import mts_base_from_order_url
 from race_to_open.config import RunConfig
 from race_to_open.scheduling import (
     compute_send_interval,
@@ -282,3 +284,57 @@ async def run_open_window(
         )
 
     return sent_count, accepted_counts
+
+async def run_open_window_batch_create(
+    session,
+    target_epoch: float,
+    orders: list[dict],
+    headers_list: list[dict],
+    config: RunConfig | None = None,
+    *,
+    order_from: int = 34,
+    remove_draft_after_create: bool = True,
+    stage_first: bool = True,
+) -> tuple[int, list[dict]]:
+    """F2 fast path: stage one draft per (order, account) during warmup, then fire
+    ONE core/api/order/batchCreate per account at target_epoch (single network RTT).
+
+    Returns (accepted_count, per_account_results). Atomicity parked P4; the
+    concurrent N-parallel send_order path (run_open_window) remains fallback.
+    """
+    cfg = config if config is not None else RunConfig()
+    base = mts_base_from_order_url(cfg.url)
+    easy_url = base + "/easy/api"
+    core_url = base + "/core/api"
+
+    num_accs = len(headers_list)
+    per_account_drafts: list[list[str]] = [[] for _ in range(num_accs)]
+
+    # Stage drafts per account (round-robin over orders; one per account per order slot).
+    for idx, headers in enumerate(headers_list):
+        acc_orders = list(orders)
+        draft_ids = await stage_drafts(session, acc_orders, headers, easy_url=easy_url)
+        per_account_drafts[idx] = draft_ids
+
+    # Wait until target (re-check loop; no busy-wait beyond 1ms).
+    while True:
+        remaining = target_epoch - time.time()
+        if remaining <= 0:
+            break
+        await asyncio.sleep(min(remaining, 0.05))
+
+    results: list[dict] = []
+    accepted = 0
+    for idx, headers in enumerate(headers_list):
+        draft_ids = per_account_drafts[idx]
+        status, data, verdict = await batch_create_orders(
+            session, draft_ids, headers,
+            remove_draft_after_create=remove_draft_after_create,
+            order_from=order_from,
+            core_url=core_url,
+        )
+        ok = verdict == "accepted"
+        accepted += 1 if ok else 0
+        results.append({"account": idx + 1, "status": status, "verdict": verdict, "data": data})
+    return accepted, results
+
