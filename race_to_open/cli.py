@@ -22,6 +22,7 @@ from race_to_open.runner import (
     read_unresolved_opening_run,
     reconcile_opening_run,
     run_open_window,
+    run_open_window_batch_create,
     warm_up_connections,
 )
 from race_to_open.scheduling import (
@@ -78,6 +79,11 @@ async def main(argv: list[str] | None = None, *, state_path: Path | None = None)
         help="Clear an unresolved opening run only after reviewing its orders in every configured broker account.",
     )
     parser.add_argument("--confirmed-target-epoch", type=float, help=argparse.SUPPRESS)
+    parser.add_argument(
+        "--batch-create",
+        action="store_true",
+        help="F2 fast path: stage drafts, fire one core/api/order/batchCreate per account at target.",
+    )
     args = parser.parse_args(argv)
     if args.confirmed_target_epoch is not None and (args.now or args.reconcile):
         parser.error("--confirmed-target-epoch is only for scheduled runs")
@@ -93,13 +99,13 @@ async def main(argv: list[str] | None = None, *, state_path: Path | None = None)
                     f"Unresolved opening run: {state_path}. Reconcile its broker orders before rerunning; "
                     "use --reconcile only after reviewing them."
                 )
-            await _run_live(args.now, state_path, args.confirmed_target_epoch)
+            await _run_live(args.now, state_path, args.confirmed_target_epoch, batch_create=args.batch_create)
             state_path.unlink(missing_ok=True)
     except (OpeningStateError, OSError, ValueError) as exc:
         raise SystemExit(f"Error: {exc}") from None
 
 
-async def _run_live(now_mode: bool, state_path: Path, confirmed_target: float | None) -> None:
+async def _run_live(now_mode: bool, state_path: Path, confirmed_target: float | None, batch_create: bool = False) -> None:
     cfg = RunConfig.from_env(now_mode=now_mode)
     if cfg.num_accounts < 1:
         raise SystemExit("Error: Configure at least one account.")
@@ -215,11 +221,29 @@ async def _run_live(now_mode: bool, state_path: Path, confirmed_target: float | 
                          clock_source=clock_source, clock_rtt=clock_rtt)
         except Exception as e:
             print(f"log_run_meta failed (non-fatal): {e}")
-        _, accepted_counts = await run_open_window(
-            session, ramp_epoch, target_epoch, orders, headers_list, config=cfg, raise_on_uncertain=True,
-            before_first_dispatch=partial(persist_opening_run, state_path, cfg, orders,
-                                          None if now_mode else horizon_epoch),
-        )
+        if batch_create:
+            # F2 fast path; fallback remains the concurrent path on failure.
+            persist_opening_run(state_path, cfg, orders, None if now_mode else horizon_epoch)
+            try:
+                _, results = await run_open_window_batch_create(
+                    session, target_epoch, orders, headers_list, config=cfg,
+                )
+            except Exception as e:
+                print(f"[batch-create] failed ({e}); falling back to concurrent send.")
+                _, accepted_counts = await run_open_window(
+                    session, ramp_epoch, target_epoch, orders, headers_list, config=cfg, raise_on_uncertain=True,
+                )
+            else:
+                accepted_counts = [1 if r["verdict"] == "accepted" else 0 for r in results]
+                for r in results:
+                    if r["verdict"] != "accepted":
+                        print(f"[batch-create] account #{r['account']}: {r['verdict']} {r['data']!r}")
+        else:
+            _, accepted_counts = await run_open_window(
+                session, ramp_epoch, target_epoch, orders, headers_list, config=cfg, raise_on_uncertain=True,
+                before_first_dispatch=partial(persist_opening_run, state_path, cfg, orders,
+                                              None if now_mode else horizon_epoch),
+            )
 
         print("Done.")
         for idx, count in enumerate(accepted_counts):
