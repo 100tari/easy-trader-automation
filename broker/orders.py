@@ -420,3 +420,62 @@ async def panic_cancel(session, headers, base_url=CORE_API_DEFAULT, timeout=4.0)
     ok = bool(targets) and all(r["verdict"] in ("accepted", "unknown") for r in results)
     return {"attempted": len(targets), "ok": ok if targets else True, "results": results}
 
+# ---------------------------------------------------------------------------
+# F3: order slicing / auto-splitting (verified live split fn bt$2)
+# ---------------------------------------------------------------------------
+
+MAX_ORDERS_AFTER_DIVIDE = 1000  # live const MaxOrdersAfterDivide=1e3
+BUY_SIDE = 0
+SELL_SIDE = 1
+
+
+def split_quantity(total, per_ticket_cap):
+    """Split `total` into chunks of at most `per_ticket_cap`. Verified live algorithm:
+
+    if !cap or cap<=0 or total<=cap -> [total]
+    else n=ceil(total/cap); [cap]*(n-1) + [total-(n-1)*cap]
+    """
+    total = int(total)
+    if per_ticket_cap is None:
+        return [total]
+    cap = int(per_ticket_cap)
+    if cap <= 0 or total <= cap:
+        return [total]
+    n = -(-total // cap)  # ceil
+    if n - 1 > MAX_ORDERS_AFTER_DIVIDE or n > MAX_ORDERS_AFTER_DIVIDE:
+        raise ValueError(
+            f"split would produce {n} chunks > MaxOrdersAfterDivide={MAX_ORDERS_AFTER_DIVIDE}"
+        )
+    chunks = [cap] * (n - 1)
+    chunks.append(total - (n - 1) * cap)
+    return chunks
+
+
+async def create_order_with_splitting(
+    session,
+    order_spec,
+    headers,
+    per_ticket_cap=None,
+    max_valid_buy_volume=None,
+    max_valid_sell_volume=None,
+    url=None,
+    label="split",
+):
+    """Send one order sliced into per-ticket-cap chunks; returns list of send results.
+
+    Cap precedence: explicit per_ticket_cap wins; else stream limit for side
+    (buy->max_valid_buy_volume, sell->max_valid_sell_volume); else single order.
+    Each child keeps all fields except quantity; chunks sent sequentially.
+    """
+    spec = dict(order_spec)
+    total = int(spec.get("quantity") or 0)
+    if per_ticket_cap is None:
+        side = spec.get("side", BUY_SIDE)
+        per_ticket_cap = max_valid_sell_volume if side == SELL_SIDE else max_valid_buy_volume
+    chunks = split_quantity(total, per_ticket_cap)
+    results = []
+    for idx, chunk in enumerate(chunks):
+        child = dict(spec, quantity=chunk)
+        results.append(await send_order(session, child, headers, label=f"{label}#{idx+1}/{len(chunks)}", url=url))
+    return results
+
