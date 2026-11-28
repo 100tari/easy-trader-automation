@@ -479,3 +479,33 @@ async def create_order_with_splitting(
         results.append(await send_order(session, child, headers, label=f"{label}#{idx+1}/{len(chunks)}", url=url))
     return results
 
+# ---------------------------------------------------------------------------
+# Q2: REST order-place query (MS queue placement)
+# ---------------------------------------------------------------------------
+
+MS_API_DEFAULT = "https://api-mts.orbis.easytrader.ir/ms/api"
+
+
+async def get_order_places(session, order_ids, headers, action_type="get", ms_url=MS_API_DEFAULT, timeout=4.0):
+    """GET ms/api/MarketSheet/order-place?actionType=get|push, header order-id: id1,id2.
+
+    Returns orderPlaces list; empty on no ids / 404 Invalid OrderId / non-200 / errors.
+    """
+    ids = [str(i) for i in order_ids if i]
+    if not ids:
+        return []
+    hdrs = dict(headers or {})
+    hdrs["order-id"] = ",".join(ids)
+    url = ms_url.rstrip("/") + "/MarketSheet/order-place?actionType=" + str(action_type)
+    try:
+        async with session.get(url, headers=hdrs, timeout=timeout) as resp:
+            if resp.status != 200:
+                return []
+            data = await resp.json()
+    except Exception:
+        return []
+    if not isinstance(data, dict):
+        return []
+    places = data.get("orderPlaces")
+    return list(places) if isinstance(places, list) else []
+
