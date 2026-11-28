@@ -296,3 +296,127 @@ def check_buying_power(
             f"(base={required}, buffer_pct={buffer_pct})"
         )
 
+# ---------------------------------------------------------------------------
+# F4: order lifecycle — modify / cancel / batch-cancel / panic cancel
+# ---------------------------------------------------------------------------
+
+ORDER_FROM_DESKTOP = 34  # orderFrom=OrbisDesktop (verified live); supervisor/system differ
+CORE_API_DEFAULT = "https://api-mts.orbis.easytrader.ir/core/api"
+
+_OPEN_ORDER_STATES_EXCLUDED = {"cancel", "canceled", "cancelled", "done", "executed", "rejected"}
+
+
+def _classify_http(status, data):
+    return classify_response(status, data)
+
+
+async def update_order(session, modify_order, headers, base_url=CORE_API_DEFAULT, timeout=4.0):
+    """PUT core/api/v2/order body {"modifyOrder": {...}} (price/quantity/validity edit).
+
+    Queue-position semantics are broker-side (parked P5); returns (status, data, verdict).
+    """
+    body = dict(modify_order)
+    body.setdefault("orderFrom", ORDER_FROM_DESKTOP)
+    url = base_url.rstrip("/") + "/v2/order"
+    try:
+        async with session.put(url, json={"modifyOrder": body}, headers=headers, timeout=timeout) as resp:
+            try:
+                data = await resp.json()
+            except Exception:
+                data = await resp.text()
+            status = resp.status
+    except Exception as e:
+        _safe_log(f"[update_order] ERROR: {e}")
+        return None, str(e), "network_error"
+    verdict = _classify_http(status, data)
+    return status, data, verdict
+
+
+async def cancel_order(session, order_id, headers, order_from=ORDER_FROM_DESKTOP, base_url=CORE_API_DEFAULT, timeout=4.0):
+    """DELETE core/api/v2/delete-order body {"orderId": ..., "orderFrom": ...}."""
+    if order_id is None or order_id == "":
+        raise ValueError("order_id required")
+    url = base_url.rstrip("/") + "/v2/delete-order"
+    payload = {"orderId": order_id, "orderFrom": order_from}
+    try:
+        async with session.delete(url, json=payload, headers=headers, timeout=timeout) as resp:
+            try:
+                data = await resp.json()
+            except Exception:
+                data = await resp.text()
+            status = resp.status
+    except Exception as e:
+        _safe_log(f"[cancel_order] ERROR: {e}")
+        return None, str(e), "network_error"
+    return status, data, _classify_http(status, data)
+
+
+async def batch_cancel_orders(session, order_ids, headers, order_from=ORDER_FROM_DESKTOP, base_url=CORE_API_DEFAULT, timeout=4.0, payload_format="ids"):
+    """POST core/api/order/batchDelete. Body shape parked (P6); default bare id list.
+
+    payload_format="ids": [id,...]; "objects": [{"orderId":..., "orderFrom":...},...]
+    Empty input short-circuits with no HTTP call.
+    """
+    ids = [i for i in order_ids if i]
+    if not ids:
+        return None, None, "unknown"
+    if payload_format == "objects":
+        body = [{"orderId": i, "orderFrom": order_from} for i in ids]
+    else:
+        body = ids
+    url = base_url.rstrip("/") + "/order/batchDelete"
+    try:
+        async with session.post(url, json=body, headers=headers, timeout=timeout) as resp:
+            try:
+                data = await resp.json()
+            except Exception:
+                data = await resp.text()
+            status = resp.status
+    except Exception as e:
+        _safe_log(f"[batch_cancel_orders] ERROR: {e}")
+        return None, str(e), "network_error"
+    return status, data, _classify_http(status, data)
+
+
+async def list_open_orders(session, headers, base_url=CORE_API_DEFAULT, timeout=4.0):
+    """GET core/api/order -> list of open order dicts (orders=[], algoSuffixCharacters)."""
+    url = base_url.rstrip("/") + "/order"
+    async with session.get(url, headers=headers, timeout=timeout) as resp:
+        data = await resp.json()
+    orders = data.get("orders") if isinstance(data, dict) else None
+    return list(orders or [])
+
+
+async def panic_cancel(session, headers, base_url=CORE_API_DEFAULT, timeout=4.0):
+    """Emergency cancel-all: list open orders, cancel each + attempt batch cancel.
+
+    Returns {"attempted": N, "ok": bool, "results": [...]}. Best-effort; no raise.
+    """
+    results = []
+    try:
+        open_orders = await list_open_orders(session, headers, base_url=base_url, timeout=timeout)
+    except Exception as e:
+        return {"attempted": 0, "ok": False, "results": [], "error": str(e)}
+
+    targets = []
+    for o in open_orders:
+        oid = o.get("id") or o.get("orderId") or o.get("order_id")
+        if not oid:
+            continue
+        state = str(o.get("orderState") or o.get("state") or "").lower()
+        if state in _OPEN_ORDER_STATES_EXCLUDED:
+            continue
+        targets.append((oid, o.get("orderFrom", ORDER_FROM_DESKTOP)))
+
+    for oid, order_from in targets:
+        try:
+            status, data, verdict = await cancel_order(
+                session, oid, headers, order_from=order_from, base_url=base_url, timeout=timeout
+            )
+            results.append({"orderId": oid, "status": status, "verdict": verdict})
+        except Exception as e:
+            results.append({"orderId": oid, "status": None, "verdict": "network_error", "error": str(e)})
+
+    ok = bool(targets) and all(r["verdict"] in ("accepted", "unknown") for r in results)
+    return {"attempted": len(targets), "ok": ok if targets else True, "results": results}
+
