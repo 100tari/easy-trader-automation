@@ -129,6 +129,32 @@ class TestPortalLogin(unittest.IsolatedAsyncioTestCase):
                 result, _, _ = await self._visit("alvand", [response(url, status=status)])
                 self.assertEqual(result, expected)
 
+    async def test_farabi_verifies_the_broker_portfolio_in_its_own_browser_profile(self):
+        from broker.portal_login import LoginStatus
+
+        url = "https://gateway.farabixo.com/api/v2/portfolio"
+        data = {"resultState": 1, "totalCount": 0, "items": []}
+        result, profiles, page = await self._visit("farabi", [response(url, data)])
+        self.assertEqual(result, LoginStatus.SIGNED_IN)
+        self.assertEqual(profiles, [Path("/data/.playwright_session_farabi_2")])
+        self.assertEqual(page.goto.await_args.args[0], "https://farabixo.irfarabi.com/")
+
+    async def test_farabi_distinguishes_rejected_sessions_from_unsuccessful_portfolio_json(self):
+        from broker.portal_login import LoginStatus
+
+        url = "https://gateway.farabixo.com/api/v2/portfolio"
+        cases = [
+            (response(url, status=401), LoginStatus.NEEDS_LOGIN),
+            (response(url, {"resultState": 0, "totalCount": 0, "items": []}), LoginStatus.UNVERIFIED),
+            (response(url, {"resultState": True, "totalCount": 0, "items": []}), LoginStatus.UNVERIFIED),
+            (response(url, {"resultState": 1, "totalCount": 1, "items": None}), LoginStatus.UNVERIFIED),
+            (response(url, {"resultState": 1, "totalCount": 0}), LoginStatus.UNVERIFIED),
+        ]
+        for reply, expected in cases:
+            with self.subTest(reply=reply):
+                result, _, _ = await self._visit("farabi", [reply])
+                self.assertEqual(result, expected)
+
     async def test_bmi_and_ordibehesht_open_the_portal_without_claiming_verification(self):
         from broker.portal_login import LoginStatus
 

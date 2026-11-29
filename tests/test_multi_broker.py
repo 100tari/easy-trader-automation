@@ -40,6 +40,35 @@ class TestBrokerSelection(unittest.TestCase):
 
 
 class TestBrokerPreview(unittest.TestCase):
+    def test_farabi_maps_day_buy_and_sell_to_the_helium_order_contract(self):
+        from broker.registry import get_broker
+
+        broker = get_broker("farabi")
+        self.assertEqual(broker.portal_url, "https://farabixo.irfarabi.com/")
+        self.assertEqual(broker.order_url, "https://gateway.farabixo.com/api/v2/orders")
+        for side, wire_side in ((0, 1), (1, 2)):
+            with self.subTest(side=side):
+                payload = broker.preview_payload(
+                    dict(ORDER, side=side, authorization="never-copy", marginSource=2)
+                )
+                self.assertRegex(
+                    payload.pop("validityDate"),
+                    r"^\d{4}-\d\d-\d\dT\d\d:\d\d:\d\d\.\d{3}Z$",
+                )
+                self.assertEqual(payload, {
+                    "orderExecutionType": "Desktop-Helium-Order",
+                    "instrumentIdentification": ORDER["symbolIsin"],
+                    "orderSide": wire_side,
+                    "parentId": 0,
+                    "investorBourseCodeId": 0,
+                    "validateAssetOnSell": False,
+                    "quantity": 3,
+                    "price": 2474,
+                    "validityType": 1,
+                    "deviceType": 1,
+                    "strategyLegs": None,
+                })
+
     def test_candidate_payloads(self):
         from broker.registry import get_broker
 
@@ -100,7 +129,7 @@ class TestBrokerRouting(unittest.IsolatedAsyncioTestCase):
         lookup.assert_not_called()
 
     async def test_unverified_brokers_do_not_reach_auth_or_http(self):
-        for broker_id in ("bmi", "danayan", "ordibehesht", "alvand", "bidar"):
+        for broker_id in ("bmi", "danayan", "ordibehesht", "alvand", "bidar", "farabi"):
             with self.subTest(broker_id=broker_id), \
                     mock.patch("race_to_open.config.load_env"), \
                     mock.patch.object(cli, "acquire_tokens") as login, \
@@ -109,6 +138,24 @@ class TestBrokerRouting(unittest.IsolatedAsyncioTestCase):
                     await cli.main(["--broker", broker_id, "--now"])
                 login.assert_not_called()
                 session.assert_not_called()
+
+    async def test_farabi_cli_preview_ignores_mofid_url_and_does_not_open_a_session(self):
+        env = {
+            "BROKER": "farabi",
+            "URL": "https://mofid.example/order",
+            "ORDERS_TO_PLACE": json.dumps([dict(ORDER, side="sell")]),
+        }
+        out = io.StringIO()
+        with mock.patch.dict(os.environ, env, clear=True), mock.patch("race_to_open.config.load_env"), \
+                mock.patch.object(cli, "acquire_tokens") as login, \
+                mock.patch.object(cli.aiohttp, "ClientSession") as http_session, \
+                contextlib.redirect_stdout(out):
+            await cli.main(["--preview"])
+        login.assert_not_called()
+        http_session.assert_not_called()
+        self.assertIn("POST https://gateway.farabixo.com/api/v2/orders", out.getvalue())
+        self.assertNotIn("mofid.example", out.getvalue())
+        self.assertEqual(json.loads(out.getvalue().splitlines()[-1])["orderSide"], 2)
 
     async def test_mofid_runner_uses_the_resolved_url(self):
         session = mock.Mock()

@@ -76,6 +76,8 @@ BROKERS = {
         Broker("bidar", "Bidar Trader", "https://bidartrader.ir",
                "https://api.bidartrader.ir/trader/v1/order/buy", candidate_orders.bidar,
                preview_sell=False),
+        Broker("farabi", "Farabi (Farabixo)", "https://farabixo.irfarabi.com/",
+               "https://gateway.farabixo.com/api/v2/orders", candidate_orders.farabixo),
     )
 }
 

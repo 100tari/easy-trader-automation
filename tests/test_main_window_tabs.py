@@ -43,7 +43,7 @@ class TestMainWindowTabs(unittest.TestCase):
         self.assertEqual(win.broker_combo.currentData(), "mofid")
         self.assertEqual(
             [win.broker_combo.itemData(i) for i in range(win.broker_combo.count())],
-            ["mofid", "bmi", "danayan", "ordibehesht", "alvand", "bidar"],
+            ["mofid", "bmi", "danayan", "ordibehesht", "alvand", "bidar", "farabi"],
         )
         win.broker_combo.setCurrentIndex(win.broker_combo.findData("danayan"))
         self.assertIn("BROKER=danayan", Path(self.env_path).read_text())
@@ -104,6 +104,17 @@ class TestMainWindowTabs(unittest.TestCase):
         )
         worker.return_value.start.assert_called_once()
         self.assertFalse(win.broker_combo.isEnabled())
+        self.assertFalse(win.run_panel.run_now_button.isEnabled())
+
+    def test_farabi_is_selectable_with_login_and_preview_but_no_live_orders(self):
+        Path(self.env_path).write_text("BROKER=farabi\n")
+        win = MainWindow(env_path=self.env_path)
+        self.assertEqual(win.broker_combo.currentData(), "farabi")
+        self.assertEqual(win.broker_combo.currentText(), "Farabi (Farabixo)")
+        self.assertTrue(win.accounts_panel.rows[1].login_button.isEnabled())
+        self.assertIn("Portfolio", win.broker_status.text())
+        self.assertTrue(win.run_panel.preview_button.isEnabled())
+        self.assertFalse(win.run_panel.run_button.isEnabled())
         self.assertFalse(win.run_panel.run_now_button.isEnabled())
 
     def test_unknown_configured_broker_does_not_enable_mofid(self):

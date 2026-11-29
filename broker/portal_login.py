@@ -1,5 +1,6 @@
 """Interactive login for brokers that keep their session inside Chromium."""
 import asyncio
+from collections.abc import Callable
 from dataclasses import dataclass
 from enum import StrEnum
 from pathlib import Path
@@ -19,8 +20,7 @@ class LoginStatus(StrEnum):
 @dataclass(frozen=True)
 class AccountCheck:
     url: str
-    envelope: str
-    identity_field: str | None = None
+    has_account_data: Callable[[dict], bool]
     expired_statuses: tuple[int, ...] = (401,)
 
     def matches(self, response) -> bool:
@@ -35,12 +35,7 @@ class AccountCheck:
             return False
         if body.get("type") == "error" or body.get("msgType") == "error":
             return False
-        data = body.get(self.envelope)
-        if self.identity_field is None:
-            # Danayan's asset list can legitimately be empty.
-            return isinstance(data, list)
-        value = data.get(self.identity_field) if isinstance(data, dict) else None
-        return (isinstance(value, str) and bool(value.strip())) or (type(value) is int and value > 0)
+        return self.has_account_data(body)
 
     async def status(self, response) -> LoginStatus:
         if response.status in self.expired_statuses:
@@ -58,18 +53,39 @@ class AccountCheck:
         return LoginStatus.UNVERIFIED
 
 
+def _account_number(field: str) -> Callable[[dict], bool]:
+    def present(body: dict) -> bool:
+        data = body.get("data")
+        value = data.get(field) if isinstance(data, dict) else None
+        return (isinstance(value, str) and bool(value.strip())) or (type(value) is int and value > 0)
+
+    return present
+
+
+def _farabi_portfolio(body: dict) -> bool:
+    state, count = body.get("resultState"), body.get("totalCount")
+    if type(state) is not int or state != 1 or type(count) is not int or count < 0:
+        return False
+    items = body.get("items")
+    return isinstance(items, list) or ("items" in body and items is None and count == 0)
+
+
 # These reads are issued by the official sites. Neither the app nor Playwright
 # needs to construct authenticated requests or read cookies or bearer headers.
 ACCOUNT_CHECKS = {
     "danayan": AccountCheck(
-        "https://otapi.danayan.broker/api/v1/TseOms/GetIdentityAssetInfos", "result",
+        "https://otapi.danayan.broker/api/v1/TseOms/GetIdentityAssetInfos",
+        lambda body: isinstance(body.get("result"), list),
     ),
     "alvand": AccountCheck(
-        "https://arzeshafarin.exirbroker.com/api/v1/user/customerInfo", "data", "accountNumber",
+        "https://arzeshafarin.exirbroker.com/api/v1/user/customerInfo", _account_number("accountNumber"),
         expired_statuses=(401, 440),
     ),
     "bidar": AccountCheck(
-        "https://api.bidartrader.ir/user-profile/api/v1/user/info", "data", "dbsAccountNumber",
+        "https://api.bidartrader.ir/user-profile/api/v1/user/info", _account_number("dbsAccountNumber"),
+    ),
+    "farabi": AccountCheck(
+        "https://gateway.farabixo.com/api/v2/portfolio", _farabi_portfolio,
     ),
 }
 

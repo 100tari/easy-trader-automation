@@ -230,7 +230,7 @@ class MainWindow(QMainWindow):
             self.broker_status.setText("After login, close the portal. Automatic verification and live ordering are unavailable.")
         elif self._broker.id == "alvand":
             self.broker_status.setText("Live ordering disabled. Open Account Info in the portal to confirm login.")
-        elif self._broker.id == "danayan":
+        elif self._broker.id in ("danayan", "farabi"):
             self.broker_status.setText("Live ordering disabled. Open Portfolio in the portal if login stays pending.")
         else:
             self.broker_status.setText("Browser login available. Live ordering is disabled.")

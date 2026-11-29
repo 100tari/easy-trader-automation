@@ -161,8 +161,9 @@ Select a broker from the desktop app's **Broker** dropdown. The selection is sav
 | Ordibehesht | `ordibehesht` | Browser login without automatic verification, offline preview |
 | Alvand | `alvand` | Browser login with an account check, offline preview |
 | Bidar Trader | `bidar` | Browser login with an account check, offline buy preview |
+| Farabi (Farabixo) | `farabi` | Browser login with a portfolio check, offline buy and sell previews |
 
-The five additional brokers cannot send live orders from this app. Logging in does not enable trading, and the app never falls back to Mofid. An unknown configured broker must be corrected before proceeding.
+Only Mofid can send live orders from this app. Logging in to another broker does not enable trading, and the app never falls back to Mofid. An unknown configured broker must be corrected before proceeding.
 
 ### Offline Log Calibration (`tools/analyze_logs.py`)
 After a trading session, summarize acceptance offset, RTT distribution, and unclassified responses:
@@ -194,7 +195,7 @@ It reads/writes the same `.env` file the CLI script uses, manages per-account lo
 ### Log in to a broker
 
 1. Select the broker, then click **Log in** beside an account. Complete credentials, CAPTCHA, and MFA on the broker's own site in the Chromium window.
-2. **Danayan, Alvand, and Bidar:** The app closes the window when it sees a verified account response. If needed, open **Portfolio** in Danayan or **Account Info** in Alvand to trigger the account read. **BMI and Ordibehesht:** Close the window after reaching your account. The app saves the browser profile but reports **Couldn't verify** because an authenticated read-only check is not known for those brokers.
+2. **Danayan, Alvand, Bidar, and Farabi:** The app closes the window when it sees a verified account response. If needed, open **Portfolio** in Danayan or Farabi, or **Account Info** in Alvand. **BMI and Ordibehesht:** Close the window after reaching your account. The app saves the browser profile but reports **Couldn't verify** because an authenticated read-only check is not known for those brokers.
 3. Click **Log in** again to check or reuse a saved session. A saved profile does not guarantee the broker session is still active.
 
 Each additional broker/account pair uses its own `.playwright_session_<broker>_<account>` folder next to `.env`. New broker sessions stay in Chromium; only account counts (`BROKER_<ID>_NUM_ACCOUNTS`) are saved to `.env`. Do not share browser profile folders. Mofid retains its existing profile names and token settings.
@@ -325,7 +326,7 @@ graph TD
 
 ## Broker integrations
 
-[`broker/registry.py`](broker/registry.py) is the source of truth for broker IDs, portal URLs, and order URLs. [`broker/candidate_orders.py`](broker/candidate_orders.py) maps the app's order fields to the day-order shapes described by [Sarkhati](https://github.com/estakhri/Sarkhati/tree/b63f55b071ed15aa43781964005d40f58ddcd744). The reference's Mofid Online integration is **not** this app's EasyTrader integration.
+[`broker/registry.py`](broker/registry.py) is the source of truth for broker IDs, portal URLs, and order URLs. [`broker/candidate_orders.py`](broker/candidate_orders.py) maps the app's order fields to broker-specific day-order bodies. The original five candidates use [Sarkhati](https://github.com/estakhri/Sarkhati/tree/b63f55b071ed15aa43781964005d40f58ddcd744) as a reference. Sarkhati's Mofid Online integration is **not** this app's EasyTrader integration.
 
 Credential-free reachability checks on 2026-11-29:
 
@@ -338,6 +339,19 @@ Credential-free reachability checks on 2026-11-29:
 | Bidar Trader | `401` | `200`, CORS allowed `POST` among other methods | Bearer/session requirements, response fixtures, and a sell route |
 
 Danayan's public portal returned `200`; Alvand's returned `302`. Those results and the CORS checks do not verify authenticated order submission. No order `POST` was made.
+
+### Farabi (Farabixo Helium)
+
+`farabixo.com` redirects to the [Helium portal](https://farabixo.irfarabi.com/). The endpoints and order fields below come from the portal's [public desktop bundle](https://farabixo.irfarabi.com/assets/index-CvVbF-ko.js) and the identity provider's [OIDC metadata](https://account.irfarabi.com/.well-known/openid-configuration), checked on 2026-11-29.
+
+| Purpose | Endpoint | Evidence |
+|---|---|---|
+| Browser sign-in | `https://account.irfarabi.com/connect/authorize` | Authorization-code flow handled by the portal |
+| Account check | `GET https://gateway.farabixo.com/api/v2/portfolio` | Unauthenticated `401` with a bearer challenge; the portal expects `resultState`, `totalCount`, and `items` |
+| Regular buy/sell order | `POST https://gateway.farabixo.com/api/v2/orders` | CORS preflight `204` allows `POST`; the portal uses side `1` for buy, `2` for sell, and validity type `1` for day |
+| Order lookup | `GET https://gateway.farabixo.com/api/v2/orders/{orderId}` | Referenced by the portal; not called by this app |
+
+The portal handles OIDC and adds its own bearer token. The app observes the portfolio response without exporting credentials. Preview is offline (`python -m race_to_open --broker farabi --preview`). The portal's submission response schema includes `result.orderId` and `busyForResponse`, but these fields were not validated against real order responses. No live account was used and no order `POST` was sent.
 
 To add a broker, register its ID and fixed endpoints, then add a pure order mapping and tests in [`tests/test_multi_broker.py`](tests/test_multi_broker.py). For browser login, use [`broker/browser.py`](broker/browser.py) and add an account check in [`broker/portal_login.py`](broker/portal_login.py) only when the official portal issues a known, read-only account request and expects an authenticated response shape. Danayan's asset request and Bidar's account-info request returned `401` in unauthenticated checks; Alvand's customer-info request returned `440`. The success shapes come from the portals' public client code and are tested offline, not yet with authorized broker accounts.
 
