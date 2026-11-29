@@ -1,9 +1,11 @@
+import asyncio
 import contextlib
 import io
 import json
 import tempfile
 import unittest
 from pathlib import Path
+from unittest import mock
 
 
 class TestToolsPackage(unittest.TestCase):
@@ -42,6 +44,17 @@ class TestToolsPackage(unittest.TestCase):
 
         self.assertTrue(callable(clock_check.sync_clock))
         self.assertTrue(callable(clock_check.main))
+
+    def test_clock_check_uses_selected_broker_without_mofid_override(self):
+        from tools import clock_check
+
+        with mock.patch.object(clock_check, "load_env"), \
+                mock.patch.dict("os.environ", {"BROKER": "mofid", "URL": "https://mofid.example/order"}, clear=True), \
+                mock.patch.object(clock_check, "query_ntp_pools", return_value=(0, 0, "local")), \
+                mock.patch.object(clock_check.aiohttp, "ClientSession"), \
+                mock.patch.object(clock_check, "sync_clock", new_callable=mock.AsyncMock) as sync:
+            asyncio.run(clock_check.main(["--broker", "alvand"]))
+        self.assertEqual(sync.await_args.args[1], "https://arzeshafarin.exirbroker.com/api/v1/order")
 
 
 if __name__ == "__main__":

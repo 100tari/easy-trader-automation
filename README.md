@@ -92,7 +92,8 @@ Configure your parameters inside `.env`:
 
 | Parameter | Example Value | Description |
 |---|---|---|
-| `URL` | `https://api-mts.orbis.easytrader.ir/core/api/v2/order` | EasyTrader broker order endpoint. |
+| `BROKER` | `mofid` | Broker to select when no `--broker` is given. If omitted, defaults to Mofid (EasyTrader). |
+| `URL` | `https://api-mts.orbis.easytrader.ir/core/api/v2/order` | Optional Mofid (EasyTrader) order endpoint override. Ignored for other brokers. |
 | `RAMP_START_TIME` | `08:44:57.500` | The exact wall-clock time to begin retry order submissions. |
 | `TARGET_OPEN_TIME` | `08:45:00.000` | The server's true market opening time. |
 | `SAFE_RATE_PER_SEC` | `30` | Number of concurrent requests to fire per second. |
@@ -129,7 +130,7 @@ Run:
 ```bash
 .venv/bin/python -m tools.clock_check
 ```
-This utility loads `URL` from `.env` and estimates your system's clock offset. Ideally, your clock offset should be within $\pm$50ms.
+This utility uses the selected broker's endpoint and estimates your system's clock offset without submitting orders. Pass `--broker <id>` to override `BROKER` for the check. Ideally, your clock offset should be within $\pm$50ms.
 
 ### Live Trading Run (`race_to_open`)
 Run the race-to-open module 5–10 minutes before the market opens:
@@ -137,10 +138,31 @@ Run the race-to-open module 5–10 minutes before the market opens:
 .venv/bin/python -m race_to_open
 ```
 
-To run immediately without waiting for `RAMP_START_TIME` (useful for testing or out-of-hours dry runs), pass the `--now` flag:
+To submit live orders immediately without waiting for `RAMP_START_TIME`, pass `--now`. **This is not a dry run.**
 ```bash
 .venv/bin/python -m race_to_open --now
 ```
+
+### Broker selection and offline preview
+
+Select a broker from the desktop app's **Broker** dropdown. The selection is saved to `.env`; the CLI can override it for one invocation:
+
+```bash
+.venv/bin/python -m race_to_open --broker bmi --preview
+```
+
+**Preview orders** in the desktop app shows the request body for the current draft without saving it, logging in, accessing the network, or submitting an order. Supply an explicit ISIN, whole-rial price, and quantity. EasyTrader also needs the symbol name. Candidate previews support day orders only; Bidar only has a buy preview.
+
+| Broker | ID | Available now |
+|---|---|---|
+| Mofid (EasyTrader) | `mofid` | Live ordering and offline preview |
+| BMI Bourse | `bmi` | Offline preview |
+| Danayan | `danayan` | Offline preview |
+| Ordibehesht | `ordibehesht` | Offline preview |
+| Alvand | `alvand` | Offline preview |
+| Bidar Trader | `bidar` | Offline buy preview |
+
+The five candidate brokers cannot log in or send live orders from this app yet. They never fall back to Mofid. An unknown configured broker must be corrected before proceeding.
 
 ### Offline Log Calibration (`tools/analyze_logs.py`)
 After a trading session, summarize acceptance offset, RTT distribution, and unclassified responses:
@@ -197,6 +219,8 @@ A few things to expect:
 
 Queue Watch monitors Tehran Stock Exchange (TSE) buy and sell queues through the authenticated EasyTrader session and TSETMC public data. When a queue collapses (falls sharply from its peak, drops rapidly, or breaks), it fires an audio alarm or executes an automated sell or buy order.
 
+Live Queue Watch trades require Mofid. With another broker selected, Queue Watch uses only the public TSETMC feed and runs alarm watches; it does not use Mofid credentials. Switching away from Mofid disarms any armed trade watches. The daemon also enforces this restriction when started directly.
+
 ### Features & Safety Controls
 - **Dry-run by default:** `dry_run` is always ON by default. Real orders can only be submitted when explicitly disabled and each watch is confirmed.
 - **Alarm vs Trade actions:** Watches can be configured as pure `alarm` (sound and desktop notification) or automated `sell` / `buy`.
@@ -245,7 +269,7 @@ This section is dedicated to developers looking to maintain, debug, or extend th
 ## Codebase Architecture
 
 ```text
-broker/         Shared EasyTrader auth, NTP/HTTP clock sync, order payloads/classifier, TSETMC lookup
+broker/         Broker registry, candidate payload mappings, EasyTrader auth/orders, clock sync, TSETMC lookup
 race_to_open/   Modular open-window runner (config, scheduling, runner, cli)
 queue_watch/    Queue-collapse monitor (feeds, engine, signals, executor, trade, watcher, cli)
 gui/            PyQt6 desktop application (panels, widgets, runners, alerts)
@@ -290,6 +314,24 @@ graph TD
 ```
 
 ---
+
+## Broker integrations
+
+[`broker/registry.py`](broker/registry.py) is the source of truth for broker IDs, portal URLs, and order URLs. [`broker/candidate_orders.py`](broker/candidate_orders.py) maps the app's order fields to the day-order shapes described by [Sarkhati](https://github.com/estakhri/Sarkhati/tree/b63f55b071ed15aa43781964005d40f58ddcd744). The reference's Mofid Online integration is **not** this app's EasyTrader integration.
+
+Credential-free reachability checks on 2026-11-29:
+
+| Broker | Order route `HEAD` | Order route `OPTIONS` | Still needed for live orders |
+|---|---|---|---|
+| BMI Bourse | `405` | `204`, CORS allowed `POST` | Cookie session and accepted/rejected order fixtures |
+| Danayan | `404` | `204`, CORS allowed `POST` | Current route, cookie session, and response fixtures |
+| Ordibehesht | `405` | `204`, CORS allowed `POST` | Independent cookie/session and response verification |
+| Alvand | `440` | `403` | Current session and request-signing contract, plus response fixtures |
+| Bidar Trader | `401` | `200`, CORS allowed `POST` among other methods | Bearer/session requirements, response fixtures, and a sell route |
+
+Danayan's public portal returned `200`; Alvand's returned `302`. Those results and the CORS checks do not verify authenticated order submission. No order `POST` was made.
+
+To add a broker, register its ID and fixed endpoints, then add a pure order mapping and tests in [`tests/test_multi_broker.py`](tests/test_multi_broker.py). Before adding live support, verify the account session, each supported side, rate limits, and accepted/rejected responses through broker documentation or a sandbox. Add a broker-specific session and response classifier rather than reusing EasyTrader credentials or treating HTTP 200 as acceptance. Keep ambiguous responses from releasing reserved order capacity.
 
 ## 1. Authentication Interception Details
 

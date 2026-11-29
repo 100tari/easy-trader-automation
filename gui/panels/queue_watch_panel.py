@@ -21,6 +21,7 @@ from PyQt6.QtWidgets import (
     QWidget,
 )
 
+from broker.registry import DEFAULT_BROKER
 from gui.panels.watch_edit_dialog import WatchEditDialog
 from gui.paths import default_queue_events_path, default_queue_state_path
 from gui.watcher_runner import WatcherRunner
@@ -66,10 +67,13 @@ class QueueWatchPanel(QWidget):
         parent: QWidget | None = None,
         state_path: str | None = None,
         events_path: str | None = None,
+        env_path: str = ".env",
     ):
         super().__init__(parent)
         self.state_path = state_path or default_queue_state_path()
         self.events_path = events_path or default_queue_events_path()
+        self.env_path = env_path
+        self._broker_id: str | None = DEFAULT_BROKER
         self.watches: list[WatchSettings] = []
         self._arm_checkboxes: dict[str, QCheckBox] = {}
         self._globals: GlobalSettings = GlobalSettings()
@@ -86,6 +90,10 @@ class QueueWatchPanel(QWidget):
 
     def _init_ui(self) -> None:
         layout = QVBoxLayout(self)
+
+        self.broker_notice = QLabel("Queue Watch: public TSETMC alerts only. Trading requires Mofid.", self)
+        self.broker_notice.hide()
+        layout.addWidget(self.broker_notice)
 
         # 1. Alert & Warning Banners
         self.banner_label = QLabel(self)
@@ -162,11 +170,21 @@ class QueueWatchPanel(QWidget):
     def _update_start_button_state(self) -> None:
         g = self.get_globals()
         errs = validate_all(self.watches, g)
-        valid = (len(errs) == 0 and len(self.watches) > 0)
+        valid = self._broker_id is not None and not errs and bool(self.watches)
         if not self.runner.is_running():
             self.toggle_btn.setEnabled(valid)
         else:
             self.toggle_btn.setEnabled(True)
+
+    def set_broker(self, broker_id: str | None) -> None:
+        if self._broker_id == broker_id:
+            return
+        self._broker_id = broker_id
+        self.broker_notice.setVisible(broker_id != DEFAULT_BROKER)
+        disarming = broker_id != DEFAULT_BROKER and any(w.armed and w.action != "alarm" for w in self.watches)
+        self.render_table()
+        if disarming:
+            self.save_state()
 
     def render_table(self) -> None:
         """Render watch items into table rows and update warning banner."""
@@ -174,6 +192,10 @@ class QueueWatchPanel(QWidget):
         self._arm_checkboxes.clear()
 
         for row, w in enumerate(self.watches):
+            can_arm = self._broker_id == DEFAULT_BROKER or w.action == "alarm"
+            if not can_arm:
+                w.armed = False
+                w.arm_id = 0
             self.table.setItem(row, 0, QTableWidgetItem(w.id))
             self.table.setItem(row, 1, QTableWidgetItem(w.symbol))
             self.table.setItem(row, 2, QTableWidgetItem(w.queue_side))
@@ -200,6 +222,7 @@ class QueueWatchPanel(QWidget):
             cb_layout.setAlignment(Qt.AlignmentFlag.AlignCenter)
             cb = QCheckBox(cb_container)
             cb.setChecked(w.armed)
+            cb.setEnabled(can_arm)
             cb.toggled.connect(lambda chk, r=row: self._on_arm_toggled(r, chk))
             cb_layout.addWidget(cb)
             self.table.setCellWidget(row, 10, cb_container)
@@ -241,6 +264,9 @@ class QueueWatchPanel(QWidget):
         if not (0 <= row < len(self.watches)):
             return
         w = self.watches[row]
+        if checked and w.action != "alarm" and self._broker_id != DEFAULT_BROKER:
+            self.render_table()
+            return
         if checked:
             errs = validate_watch(w)
             if errs:
@@ -253,7 +279,7 @@ class QueueWatchPanel(QWidget):
                 return
 
             if w.action in ("sell", "buy"):
-                tok = read_token(w.account)
+                tok = read_token(w.account, self.env_path)
                 if not token_valid_for(tok, seconds=60.0, now=time.time()):
                     QMessageBox.warning(
                         self,
@@ -380,10 +406,13 @@ class QueueWatchPanel(QWidget):
     def _toggle_watcher(self) -> None:
         if self.runner.is_running():
             self.runner.stop()
-        else:
+        elif self._broker_id is not None:
             self.banner_label.setVisible(False)
             self.save_state()
-            self.runner.start(self.state_path, self.events_path)
+            self.runner.start(
+                self.state_path, self.events_path,
+                extra_args=["--broker", self._broker_id, "--env", self.env_path],
+            )
 
     def _on_process_started(self) -> None:
         self.toggle_btn.setText("Stop watcher")

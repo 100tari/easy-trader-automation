@@ -2,6 +2,7 @@
 import argparse
 import asyncio
 from datetime import datetime
+import json
 import time
 
 import aiohttp
@@ -9,7 +10,8 @@ import aiohttp
 from broker.auth import get_valid_token
 from broker.clock import get_clock_offset
 from broker.orders import build_headers
-from race_to_open.config import RunConfig, resolve_orders
+from broker.registry import BROKERS, get_broker
+from race_to_open.config import RunConfig, load_run_environment, read_order_specs, resolve_orders
 from race_to_open.runner import log_run_meta, run_open_window, warm_up_connections
 from race_to_open.scheduling import (
     parse_time_today,
@@ -38,14 +40,43 @@ async def acquire_tokens(config: RunConfig, horizon_epoch: float) -> list[str]:
 
 async def main(argv: list[str] | None = None) -> None:
     parser = argparse.ArgumentParser(description="EasyTrader High-Precision Trading Automation")
-    parser.add_argument(
+    parser.add_argument("--broker", choices=BROKERS, help="Override BROKER for this run (default: mofid).")
+    mode = parser.add_mutually_exclusive_group()
+    mode.add_argument(
         "--now",
         action="store_true",
         help="Execute order burst immediately without waiting for start time.",
     )
+    mode.add_argument("--preview", action="store_true", help="Print request bodies without login or network access.")
     args = parser.parse_args(argv)
 
-    cfg = RunConfig.from_env()
+    env = load_run_environment()
+    try:
+        broker = get_broker(args.broker if args.broker is not None else env.get("BROKER"))
+    except ValueError as e:
+        raise SystemExit(f"Error: {e}") from None
+    if args.preview:
+        try:
+            payloads = [broker.preview_payload(order) for order in read_order_specs(env)]
+        except ValueError as e:
+            raise SystemExit(f"Error: {e}") from None
+        if not payloads:
+            raise SystemExit("Error: Configure at least one order to preview.")
+        url = broker.resolve_order_url(env.get("URL"))
+        destination = broker.order_url if url == broker.order_url else "(configured Mofid URL)"
+        print(f"{broker.name} — offline preview; nothing sent")
+        print(f"POST {destination}")
+        for payload in payloads:
+            print(json.dumps(payload, ensure_ascii=False))
+        return
+    if not broker.supports_live_orders:
+        raise SystemExit(f"Error: {broker.name} live ordering is not verified. Use --preview.")
+
+    try:
+        cfg = RunConfig.from_env(env, broker_id=broker.id)
+    except ValueError as e:
+        raise SystemExit(f"Error: {e}") from None
+    print(f"Broker: {broker.name}")
     orders = resolve_orders(cfg.orders_to_place)
 
     clock_offset = 0.0

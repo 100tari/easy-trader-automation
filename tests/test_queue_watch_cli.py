@@ -5,12 +5,13 @@ import sys
 import tempfile
 import unittest
 from pathlib import Path
+from unittest import mock
 
 from queue_watch.config import GlobalSettings, WatchSettings, globals_to_dict, watch_to_dict
 from queue_watch.feed import ReplayFeed
 from queue_watch.models import Book, Level, Limits, WatchKey
 from queue_watch.signals import SignalConfig
-from queue_watch.cli import main, run_replay
+from queue_watch.cli import _make_synthetic_jwt, main, run_replay
 from queue_watch.trade import execute_watch_trade
 from queue_watch.watcher import Event, Watcher
 
@@ -91,8 +92,50 @@ class TestCliSyntheticMode(unittest.TestCase):
 
             results = [ev for ev in lines if ev["event"] == "order_result"]
             self.assertEqual(len(results), 2)
-            for r in results:
-                self.assertEqual(r["payload"]["classification"], "dry_run")
+        for r in results:
+            self.assertEqual(r["payload"]["classification"], "dry_run")
+
+
+class TestOtherBrokerLiveMode(unittest.TestCase):
+    def test_selected_broker_uses_public_feed_without_mofid_credentials(self):
+        with tempfile.TemporaryDirectory() as td:
+            env_path = Path(td, ".env")
+            env_path.write_text("BROKER=bmi\nEASYTRADER_BEARER_TOKEN_1=do-not-read\n")
+            with mock.patch.dict("os.environ", clear=True), \
+                    mock.patch("queue_watch.cli.aiohttp.ClientSession"), \
+                    mock.patch("queue_watch.cli.BrokerRestFeed") as rest, \
+                    mock.patch("queue_watch.cli.BrokerStreamFeed") as stream, \
+                    mock.patch("queue_watch.cli.read_token") as token, \
+                    mock.patch("queue_watch.cli.Watcher") as watcher:
+                watcher.return_value.run = mock.AsyncMock()
+                result = main([
+                    "--env", str(env_path), "--state", str(Path(td, "state.json")),
+                    "--events", str(Path(td, "events.jsonl")),
+                ])
+            self.assertEqual(result, 0)
+            for mofid_only in (rest, stream, token):
+                mofid_only.assert_not_called()
+            self.assertFalse(watcher.call_args.kwargs["allow_trades"])
+            self.assertIsNone(watcher.call_args.kwargs["session"])
+
+    def test_trade_watch_cannot_arm_on_start_or_state_reload(self):
+        trade = WatchSettings("trade", "TEST", "ISIN1", "123", action="buy", armed=True)
+        alarm = WatchSettings("alarm", "TEST", "ISIN1", "123", action="alarm", armed=True)
+        with tempfile.TemporaryDirectory() as td:
+            state = Path(td, "state.json")
+            watcher = Watcher(
+                GlobalSettings(dry_run=False), [trade, alarm], mock.Mock(), mock.Mock(),
+                state_path=str(state), allow_trades=False,
+            )
+            self.assertFalse(watcher.is_armed("trade"))
+            self.assertTrue(watcher.is_armed("alarm"))
+            state.write_text(json.dumps({
+                "globals": globals_to_dict(GlobalSettings(dry_run=False)),
+                "watches": [watch_to_dict(trade), watch_to_dict(alarm)],
+            }))
+            watcher.reload_state_if_changed()
+            self.assertFalse(watcher.is_armed("trade"))
+            self.assertTrue(watcher.is_armed("alarm"))
 
 
 class TestRunReplay(unittest.IsolatedAsyncioTestCase):
@@ -215,6 +258,7 @@ class TestRunReplay(unittest.IsolatedAsyncioTestCase):
         watcher = Watcher(
             GlobalSettings(dry_run=True, chunk_gap_s=0.03, session_start="00:00:00", session_end="23:59:59"),
             [w], feed, on_event=events.append, clock=lambda: feed.now, sleep=_slow_sleep,
+            token_reader=lambda _account: _make_synthetic_jwt(feed.now + 86400),
         )
 
         ret = await asyncio.wait_for(run_replay(watcher, feed, [key], speed=0.0), timeout=1.0)

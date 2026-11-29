@@ -62,6 +62,23 @@ class TestChildProcessEnv(unittest.TestCase):
 
 
 class TestTradingRunnerUtf8(unittest.TestCase):
+    def test_preview_passes_draft_orders_without_tailing_trade_logs(self):
+        with tempfile.TemporaryDirectory() as td:
+            script = Path(td, "child.py")
+            script.write_text('import os\nprint(os.environ.get("ORDERS_TO_PLACE"))\n')
+            runner = TradingRunner(
+                script_path=str(script), extra_args=["--preview"], preview_orders='[{"price": 2474}]',
+            )
+            lines, done = [], []
+            runner.log_line.connect(lines.append)
+            runner.finished.connect(done.append)
+            runner.start()
+            _pump_until(lambda: bool(done))
+            runner.stop()
+        self.assertEqual(done, [0])
+        self.assertIn('[{"price": 2474}]', lines)
+        self.assertIsNone(runner._log_path)
+
     def test_persian_stdout_reaches_gui_intact(self):
         with tempfile.TemporaryDirectory() as td:
             script = Path(td) / "child.py"

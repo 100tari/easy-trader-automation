@@ -1,16 +1,32 @@
 """Configuration loading and order spec resolution for race-to-open runs."""
+from collections.abc import Mapping
 from dataclasses import dataclass, field
 import json
 import os
 
 from broker.auth import load_env
+from broker.orders import ORDER_URL_DEFAULT
+from broker.registry import DEFAULT_BROKER, get_broker
 
-DEFAULT_ORDER_URL = "https://api-mts.orbis.easytrader.ir/core/api/v2/order"
+
+def load_run_environment() -> Mapping[str, str]:
+    load_env()
+    return os.environ
+
+
+def read_order_specs(env: Mapping[str, str]) -> list[dict]:
+    try:
+        orders = json.loads(env.get("ORDERS_TO_PLACE", "[]"))
+    except json.JSONDecodeError as e:
+        raise ValueError(f"Invalid ORDERS_TO_PLACE JSON: {e}") from None
+    if not isinstance(orders, list) or not all(isinstance(order, dict) for order in orders):
+        raise ValueError("ORDERS_TO_PLACE must be a JSON array of order objects.")
+    return orders
 
 
 @dataclass
 class RunConfig:
-    url: str = DEFAULT_ORDER_URL
+    url: str = ORDER_URL_DEFAULT
     ramp_start_time: str = "08:44:57.500"
     target_open_time: str = "08:45:00.000"
     safe_rate_per_sec: float = 30.0
@@ -37,22 +53,18 @@ class RunConfig:
     send_jitter_pct: float = 0.0
     ramp_lead_sends: int = 0
     orders_to_place: list[dict] = field(default_factory=list)
+    broker_id: str = DEFAULT_BROKER
 
     @classmethod
-    def from_env(cls, env: dict[str, str] | None = None) -> "RunConfig":
+    def from_env(cls, env: Mapping[str, str] | None = None, *, broker_id: str | None = None) -> "RunConfig":
         if env is None:
-            load_env()
-            env = os.environ
+            env = load_run_environment()
 
+        broker = get_broker(broker_id if broker_id is not None else env.get("BROKER"))
         safe_rate = float(env.get("SAFE_RATE_PER_SEC", "30"))
-        orders_json = env.get("ORDERS_TO_PLACE", "[]")
-        try:
-            orders = json.loads(orders_json)
-        except Exception as e:
-            raise SystemExit(f"Error parsing ORDERS_TO_PLACE JSON: {e}")
 
         return cls(
-            url=env.get("URL", DEFAULT_ORDER_URL),
+            url=broker.resolve_order_url(env.get("URL")),
             ramp_start_time=env.get("RAMP_START_TIME", "08:44:57.500"),
             target_open_time=env.get("TARGET_OPEN_TIME", "08:45:00.000"),
             safe_rate_per_sec=safe_rate,
@@ -77,7 +89,8 @@ class RunConfig:
             auto_clock_sync=env.get("AUTO_CLOCK_SYNC", "1") != "0",
             send_jitter_pct=float(env.get("SEND_JITTER_PCT", "0")),
             ramp_lead_sends=int(env.get("RAMP_LEAD_SENDS", "0")),
-            orders_to_place=orders,
+            orders_to_place=read_order_specs(env),
+            broker_id=broker.id,
         )
 
 

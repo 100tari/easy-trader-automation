@@ -4,6 +4,7 @@ Run via `python -m tools.clock_check` to check how well your local clock is
 aligned to NTP and the broker's server clock, and what RTT to expect.
 """
 
+import argparse
 import asyncio
 from datetime import datetime, timezone
 import os
@@ -20,8 +21,8 @@ if __package__ in (None, ""):
 
 from broker.auth import load_env
 from broker.clock import query_ntp_pools
+from broker.registry import BROKERS, get_broker
 
-DEFAULT_URL = "https://api-mts.orbis.easytrader.ir/core/api/v2/order"
 SAMPLES = 10
 DELAY_BETWEEN_SAMPLES = 0.2  # seconds
 
@@ -95,9 +96,16 @@ async def sync_clock(session, url, samples=SAMPLES):
     return avg_offset, avg_rtt
 
 
-async def main():
+async def main(argv: list[str] | None = None):
+    parser = argparse.ArgumentParser(description="Check time offset without submitting orders.")
+    parser.add_argument("--broker", choices=BROKERS, help="Override BROKER for this check.")
+    args = parser.parse_args(argv)
     load_env()
-    url = os.environ.get("URL", DEFAULT_URL)
+    try:
+        broker = get_broker(args.broker if args.broker is not None else os.environ.get("BROKER"))
+    except ValueError as e:
+        parser.error(str(e))
+    url = broker.resolve_order_url(os.environ.get("URL"))
 
     print("--- Network Time Protocol (NTP) Check ---")
     try:

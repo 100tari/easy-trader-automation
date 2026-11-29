@@ -3,6 +3,7 @@ import os
 import tempfile
 import unittest
 from pathlib import Path
+from types import SimpleNamespace
 from unittest import mock
 
 os.environ.setdefault("QT_QPA_PLATFORM", "offscreen")
@@ -36,6 +37,73 @@ class TestMainWindowTabs(unittest.TestCase):
         self.assertIn("Queue Watch", tab_names)
         self.assertTrue(hasattr(win, "queue_watch_panel"))
         self.assertIsInstance(win.queue_watch_panel, QueueWatchPanel)
+
+    def test_broker_selection_persists_and_only_enables_previews_for_candidates(self):
+        win = MainWindow(env_path=self.env_path)
+        self.assertEqual(win.broker_combo.currentData(), "mofid")
+        self.assertEqual(
+            [win.broker_combo.itemData(i) for i in range(win.broker_combo.count())],
+            ["mofid", "bmi", "danayan", "ordibehesht", "alvand", "bidar"],
+        )
+        win.broker_combo.setCurrentIndex(win.broker_combo.findData("danayan"))
+        self.assertIn("BROKER=danayan", Path(self.env_path).read_text())
+        self.assertTrue(win.accounts_panel.isHidden())
+        self.assertFalse(win.run_panel.run_button.isEnabled())
+        self.assertFalse(win.run_panel.run_now_button.isEnabled())
+        self.assertTrue(win.run_panel.preview_button.isEnabled())
+        reopened = MainWindow(env_path=self.env_path)
+        self.assertEqual(reopened.broker_combo.currentData(), "danayan")
+        win.broker_combo.setCurrentIndex(win.broker_combo.findData("mofid"))
+        self.assertFalse(win.accounts_panel.isHidden())
+        self.assertTrue(win.run_panel.run_button.isEnabled())
+
+    def test_unknown_configured_broker_does_not_enable_mofid(self):
+        Path(self.env_path).write_text("BROKER=mofidd\n")
+        win = MainWindow(env_path=self.env_path)
+        self.assertIsNone(win.broker_combo.currentData())
+        self.assertFalse(win.run_panel.run_button.isEnabled())
+        self.assertFalse(win.run_panel.preview_button.isEnabled())
+        self.assertFalse(win.queue_watch_panel.toggle_btn.isEnabled())
+
+    def test_active_run_blocks_switching_brokers(self):
+        win = MainWindow(env_path=self.env_path)
+        win._runner = SimpleNamespace(is_running=lambda: True)
+        win._update_broker_lock()
+        self.assertFalse(win.broker_combo.isEnabled())
+        win.broker_combo.setCurrentIndex(win.broker_combo.findData("bmi"))
+        self.assertEqual(win.broker_combo.currentData(), "mofid")
+
+    def test_preview_passes_the_selected_broker_explicitly(self):
+        original = "BROKER=bidar\nORDERS_TO_PLACE=[]\n"
+        Path(self.env_path).write_text(original)
+        win = MainWindow(env_path=self.env_path)
+        orders = [{"symbolIsin": "IRO1TEST0001", "quantity": 2, "price": 74.0}]
+        with mock.patch.object(win.orders_panel, "get_orders", return_value=orders), \
+                mock.patch("gui.main_window.os.makedirs") as mkdir, \
+                mock.patch("gui.main_window.TradingRunner") as runner:
+            win.run_panel.preview_button.click()
+            runner.assert_called_once_with(
+                extra_args=["--broker", "bidar", "--preview"], parent=win,
+                preview_orders=json.dumps(orders),
+            )
+            runner.return_value.start.assert_called_once()
+            mkdir.assert_not_called()
+        self.assertEqual(Path(self.env_path).read_text(), original)
+
+    def test_switch_to_candidate_disarms_trade_and_keeps_alarms(self):
+        win = MainWindow(env_path=self.env_path)
+        panel = win.queue_watch_panel
+        panel.watches = [
+            WatchSettings("trade", "TEST", "ISIN", "123", action="sell", armed=True),
+            WatchSettings("alarm", "TEST", "ISIN", "123", action="alarm", armed=True),
+        ]
+        with mock.patch.object(panel, "save_state") as save:
+            win.broker_combo.setCurrentIndex(win.broker_combo.findData("bmi"))
+        self.assertFalse(panel.watches[0].armed)
+        self.assertTrue(panel.watches[1].armed)
+        self.assertFalse(panel.get_arm_checkbox(0).isEnabled())
+        self.assertTrue(panel.get_arm_checkbox(1).isEnabled())
+        save.assert_called_once()
 
     def test_profile_roundtrip_includes_queue_watch_and_strips_runtime(self):
         p_dir = os.path.join(self.td.name, "profiles")

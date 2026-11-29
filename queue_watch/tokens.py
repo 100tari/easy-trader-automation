@@ -9,7 +9,7 @@ import math
 from pathlib import Path
 
 
-def _parse_env_file(env_path: str) -> dict[str, str]:
+def read_env_file(env_path: str) -> dict[str, str]:
     path = Path(env_path)
     if not path.is_file():
         return {}
@@ -31,7 +31,7 @@ def _parse_env_file(env_path: str) -> dict[str, str]:
 
 def read_token(account_idx: int, env_path: str = ".env") -> str:
     """Read EasyTrader bearer token for account_idx, parsing env_path fresh."""
-    env = _parse_env_file(env_path)
+    env = read_env_file(env_path)
     key = f"EASYTRADER_BEARER_TOKEN_{account_idx}"
     val = env.get(key)
     if (val is None or not val.strip()) and account_idx == 1:
@@ -95,7 +95,7 @@ def customer_isin(token: str) -> str:
 
 def read_ls_cookie(account_idx: int, env_path: str = ".env") -> str | None:
     """Read Lightstreamer session cookie for account_idx from env_path."""
-    env = _parse_env_file(env_path)
+    env = read_env_file(env_path)
     key = f"EASYTRADER_LS_COOKIE_{account_idx}"
     val = env.get(key)
     if val is None or not val.strip():

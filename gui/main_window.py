@@ -1,12 +1,13 @@
 import asyncio
 import os
 
-from PyQt6.QtCore import QThread, QTime, pyqtSignal
+from PyQt6.QtCore import QSignalBlocker, QThread, QTime, pyqtSignal
 from PyQt6.QtWidgets import (
     QMainWindow, QWidget, QHBoxLayout, QVBoxLayout, QPushButton,
-    QComboBox, QInputDialog, QMessageBox, QTabWidget,
+    QComboBox, QInputDialog, QLabel, QMessageBox, QTabWidget,
 )
 
+from broker.registry import BROKERS, get_broker
 from gui.alerts import AlertManager
 from gui.config_io import read_env, write_env, load_orders, dump_orders
 from gui.panels.accounts_panel import AccountsPanel
@@ -52,6 +53,10 @@ class MainWindow(QMainWindow):
 
         env = read_env(self.env_path)
         try:
+            self._broker = get_broker(env.get("BROKER"))
+        except ValueError:
+            self._broker = None
+        try:
             num_accounts = int(env.get("NUM_ACCOUNTS", "1"))
         except (ValueError, TypeError):
             num_accounts = 1
@@ -60,6 +65,20 @@ class MainWindow(QMainWindow):
         central = QWidget()
         self.setCentralWidget(central)
         outer = QVBoxLayout(central)
+
+        broker_row = QHBoxLayout()
+        self.broker_combo = QComboBox()
+        self.broker_combo.setPlaceholderText("Select a broker")
+        for broker in BROKERS.values():
+            self.broker_combo.addItem(broker.name, broker.id)
+        self.broker_combo.setCurrentIndex(self._broker_index())
+        broker_label = QLabel("&Broker:")
+        broker_label.setBuddy(self.broker_combo)
+        broker_row.addWidget(broker_label)
+        broker_row.addWidget(self.broker_combo)
+        self.broker_status = QLabel()
+        broker_row.addWidget(self.broker_status, stretch=1)
+        outer.addLayout(broker_row)
 
         self.tab_widget = QTabWidget(central)
 
@@ -101,7 +120,7 @@ class MainWindow(QMainWindow):
         self.tab_widget.addTab(race_tab, "Race-to-Open")
 
         # Tab 2: Queue Watch
-        self.queue_watch_panel = QueueWatchPanel(self)
+        self.queue_watch_panel = QueueWatchPanel(self, env_path=self.env_path)
         self.tab_widget.addTab(self.queue_watch_panel, "Queue Watch")
 
         self.alert_manager = AlertManager(self)
@@ -119,7 +138,12 @@ class MainWindow(QMainWindow):
         self.accounts_panel.remove_account_requested.connect(self._on_remove_account_requested)
         self.run_panel.run_requested.connect(self._on_run_clicked)
         self.run_panel.run_now_requested.connect(self._on_run_now_clicked)
+        self.run_panel.preview_requested.connect(self._on_preview_clicked)
         self.run_panel.stop_requested.connect(self._on_stop_clicked)
+        self.broker_combo.currentIndexChanged.connect(self._on_broker_changed)
+        self.queue_watch_panel.runner.process_started.connect(self._update_broker_lock)
+        self.queue_watch_panel.runner.process_finished.connect(self._update_broker_lock)
+        self._apply_broker_selection()
 
         self.profile_combo.currentTextChanged.connect(self._on_profile_selected)
         self.profile_save_button.clicked.connect(self._on_profile_save)
@@ -132,6 +156,47 @@ class MainWindow(QMainWindow):
             if index >= 0:
                 self.profile_combo.setCurrentIndex(index)
                 self._on_profile_selected(last_profile)
+
+    def _broker_index(self) -> int:
+        return self.broker_combo.findData(self._broker.id) if self._broker else -1
+
+    def _broker_locked(self) -> bool:
+        return (
+            bool(self._login_workers)
+            or (self._runner is not None and self._runner.is_running())
+            or self.queue_watch_panel.runner.is_running()
+        )
+
+    def _update_broker_lock(self) -> None:
+        self.broker_combo.setEnabled(not self._broker_locked())
+
+    def _on_broker_changed(self) -> None:
+        broker_id = self.broker_combo.currentData()
+        if self._broker_locked() or broker_id is None:
+            with QSignalBlocker(self.broker_combo):
+                self.broker_combo.setCurrentIndex(self._broker_index())
+            return
+        try:
+            write_env({"BROKER": broker_id}, self.env_path)
+        except OSError:
+            with QSignalBlocker(self.broker_combo):
+                self.broker_combo.setCurrentIndex(self._broker_index())
+            QMessageBox.warning(self, "Cannot save broker", "The broker selection could not be saved.")
+            return
+        self._broker = get_broker(broker_id)
+        self._apply_broker_selection()
+
+    def _apply_broker_selection(self) -> None:
+        live = self._broker is not None and self._broker.supports_live_orders
+        self.accounts_panel.setVisible(live)
+        self.run_panel.set_broker_availability(live=live, preview=self._broker is not None)
+        self.queue_watch_panel.set_broker(self._broker.id if self._broker else None)
+        if self._broker is None:
+            self.broker_status.setText("Unknown configured broker. Select a broker to continue.")
+        elif not live:
+            self.broker_status.setText("Preview only — login and live ordering are not verified.")
+        else:
+            self.broker_status.clear()
 
     def _current_env_updates(self) -> dict:
         updates = self.run_panel.get_timing_config()
@@ -223,6 +288,8 @@ class MainWindow(QMainWindow):
             self.profile_combo.removeItem(index)
 
     def _on_add_account_requested(self) -> None:
+        if self._broker is None or not self._broker.supports_live_orders:
+            return
         new_idx = self._num_accounts + 1
         write_env({"NUM_ACCOUNTS": str(new_idx)}, self.env_path)
         self._num_accounts = new_idx
@@ -230,6 +297,8 @@ class MainWindow(QMainWindow):
         self._on_login_requested(new_idx)
 
     def _on_remove_account_requested(self) -> None:
+        if self._broker is None or not self._broker.supports_live_orders:
+            return
         if self._num_accounts <= 1:
             QMessageBox.information(self, "Remove Account", "At least one account is required.")
             return
@@ -249,11 +318,13 @@ class MainWindow(QMainWindow):
         }, self.env_path)
 
     def _on_login_requested(self, account_idx: int) -> None:
-        if account_idx in self._login_workers and self._login_workers[account_idx].isRunning():
+        if self._broker is None or not self._broker.supports_live_orders or account_idx in self._login_workers:
             return
         worker = LoginWorker(account_idx, self)
         worker.finished_with_token.connect(self._on_login_finished)
+        worker.finished.connect(self._on_login_worker_finished)
         self._login_workers[account_idx] = worker
+        self._update_broker_lock()
         worker.start()
 
     def _on_login_finished(self, account_idx: int, token: str) -> None:
@@ -261,19 +332,29 @@ class MainWindow(QMainWindow):
         valid = bool(token) and is_token_valid(token)
         detail = "valid" if valid else "login failed"
         self.accounts_panel.set_account_status(account_idx, valid, detail)
-        self._login_workers.pop(account_idx, None)
+
+    def _on_login_worker_finished(self) -> None:
+        worker = self.sender()
+        self._login_workers.pop(worker.account_idx, None)
+        worker.deleteLater()
+        self._update_broker_lock()
 
     def _on_run_clicked(self) -> None:
         self._launch_runner()  # scheduled run, no separate confirm screen
 
     def _on_run_now_clicked(self) -> None:
+        if self._broker is None or not self._broker.supports_live_orders:
+            return
         confirm = QMessageBox.question(
             self, "Run Now",
-            "Run Now skips the ramp/target wait and submits orders immediately. Continue?",
+            f"Run Now submits orders to {self._broker.name} immediately. Continue?",
         )
         if confirm != QMessageBox.StandardButton.Yes:
             return
         self._launch_runner(extra_args=["--now"])
+
+    def _on_preview_clicked(self) -> None:
+        self._launch_runner(extra_args=["--preview"])
 
     def _on_stop_clicked(self) -> None:
         if self._runner is not None:
@@ -282,18 +363,30 @@ class MainWindow(QMainWindow):
     def _launch_runner(self, extra_args: list | None = None) -> None:
         if self._runner is not None and self._runner.is_running():
             return  # a second process would double-submit real orders
-        errors = validate_timing(self.run_panel.get_timing_config())
-        errors += validate_orders(self.orders_panel.get_orders())
+        extra_args = extra_args or []
+        preview = "--preview" in extra_args
+        if self._broker is None or (not preview and not self._broker.supports_live_orders):
+            return
+        orders = self.orders_panel.get_orders()
+        errors = validate_orders(orders)
+        if not preview:
+            errors += validate_timing(self.run_panel.get_timing_config())
         if errors:
             QMessageBox.warning(self, "Cannot run", "\n".join(errors))
             return
-        self._on_save()  # implicit save before launch
-        os.makedirs("logs", exist_ok=True)
+        if not preview:
+            self._on_save()  # implicit save before live launch
+            os.makedirs("logs", exist_ok=True)
         self.run_panel.clear_log()  # avoid stale output from a prior run looking current
-        self._runner = TradingRunner(extra_args=extra_args, parent=self)
+        self._runner = TradingRunner(
+            extra_args=["--broker", self._broker.id, *extra_args], parent=self,
+            preview_orders=dump_orders(orders) if preview else None,
+        )
         self.run_panel.attach_runner(self._runner)
+        self._runner.finished.connect(self._update_broker_lock)
         self.run_panel.set_running(True)
         self._runner.start()
+        self._update_broker_lock()
 
     def closeEvent(self, event) -> None:
         if self._runner is not None and self._runner.is_running():

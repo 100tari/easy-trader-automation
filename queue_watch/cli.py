@@ -4,6 +4,7 @@ import asyncio
 import base64
 import datetime as dt
 import json
+import os
 from pathlib import Path
 import signal
 import sys
@@ -12,6 +13,7 @@ from typing import Any, Callable
 
 import aiohttp
 
+from broker.registry import BROKERS, DEFAULT_BROKER, get_broker
 from queue_watch.broker_stream import BrokerStreamFeed, StreamAuth
 from queue_watch.composite import CompositeFeed
 from queue_watch.config import GlobalSettings, globals_from_dict, watch_from_dict
@@ -19,7 +21,7 @@ from queue_watch.feed import BrokerRestFeed, LiveFeed, ReplayFeed, fetch_history
 from queue_watch.models import Book, Limits, Side, WatchKey
 from queue_watch.recorder import Recorder, default_path
 from queue_watch.synthetic import collapse_series
-from queue_watch.tokens import customer_isin, read_ls_cookie, read_token, token_valid_for
+from queue_watch.tokens import customer_isin, read_env_file, read_ls_cookie, read_token, token_valid_for
 from queue_watch.watcher import Event, Watcher
 from stdio import ensure_utf8_stdio
 
@@ -83,6 +85,7 @@ def main(argv: list[str] | None = None) -> int:
         help="Path to events JSONL log",
     )
     parser.add_argument("--env", default=".env", help="Path to .env credentials file")
+    parser.add_argument("--broker", choices=BROKERS, help="Override BROKER for live mode.")
     parser.add_argument("--synthetic", action="store_true", help="Run synthetic collapse replay")
     parser.add_argument("--replay-day", help="Replay day in YYYYMMDD format")
     parser.add_argument("--replay-speed", type=float, default=0.0, help="Replay playback speed factor")
@@ -196,6 +199,21 @@ def main(argv: list[str] | None = None) -> int:
         return asyncio.run(run_replay(watcher, feed, keys, args.replay_speed))
 
     # 3. Live mode
+    broker_id = args.broker
+    if broker_id is None:
+        broker_id = os.environ.get("BROKER")
+    if broker_id is None:
+        broker_id = read_env_file(args.env).get("BROKER")
+    try:
+        broker = get_broker(broker_id)
+    except ValueError as e:
+        print(f"Error: {e}", file=sys.stderr)
+        return 1
+
+    allow_trades = broker.id == DEFAULT_BROKER
+    if not allow_trades:
+        print(f"{broker.name}: Queue Watch uses public TSETMC alerts only. Trade watches are disabled.")
+
     armed_accs = [w.account for w in watches if w.armed]
     data_account = min(armed_accs) if armed_accs else 1
 
@@ -203,13 +221,13 @@ def main(argv: list[str] | None = None) -> int:
         async with aiohttp.ClientSession(trust_env=False) as session:
             live_feed = LiveFeed(session)
             rest_feed = None
-            if not args.no_rest:
+            if allow_trades and not args.no_rest:
                 rest_feed = BrokerRestFeed(session, lambda n: read_token(n, args.env), data_account)
 
-            tok = read_token(data_account, args.env)
             stream_feed = None
-            now = time.time()
-            if not args.no_stream:
+            if allow_trades and not args.no_stream:
+                tok = read_token(data_account, args.env)
+                now = time.time()
                 if token_valid_for(tok, 60.0, now) and customer_isin(tok):
                     auth = StreamAuth(
                         server_url=args.stream_url,
@@ -235,10 +253,11 @@ def main(argv: list[str] | None = None) -> int:
                 composite,
                 on_event=_append_event,
                 recorder=rec,
-                session=session,
-                token_reader=lambda n: read_token(n, args.env),
+                session=session if allow_trades else None,
+                token_reader=(lambda n: read_token(n, args.env)) if allow_trades else None,
                 rest_feed=rest_feed,
                 state_path=args.state,
+                allow_trades=allow_trades,
             )
 
             stop_event = asyncio.Event()

@@ -1,11 +1,13 @@
 """Async open-window order submission engine, connection warmup, and JSONL logging."""
 import asyncio
 from datetime import datetime
+from functools import partial
 import json
 import os
 import time
 
 from broker.orders import classify_response, send_order
+from broker.registry import get_broker
 from race_to_open.config import RunConfig
 from race_to_open.scheduling import (
     accounts_to_send,
@@ -58,6 +60,7 @@ def log_run_meta(
     os.makedirs("logs", exist_ok=True)
     entry = {
         "type": "run_meta",
+        "broker": config.broker_id,
         "ramp_time": datetime.fromtimestamp(ramp_epoch).isoformat(timespec="milliseconds"),
         "target_time": datetime.fromtimestamp(target_epoch).isoformat(timespec="milliseconds"),
         "safe_rate_per_sec": config.safe_rate_per_sec,
@@ -102,7 +105,9 @@ async def run_open_window(
 ) -> tuple[int, list[int]]:
     """Fire orders on a rate-shaped schedule without waiting for responses between ticks."""
     cfg = config if config is not None else RunConfig()
-    _send = send_fn if send_fn is not None else send_order
+    if not get_broker(cfg.broker_id).supports_live_orders:
+        raise ValueError(f"Live ordering is not verified for {cfg.broker_id}.")
+    _send = send_fn if send_fn is not None else partial(send_order, url=cfg.url)
     _log = log_fn if log_fn is not None else log_attempt
 
     order_idx = 0

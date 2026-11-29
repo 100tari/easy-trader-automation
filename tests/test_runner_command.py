@@ -1,4 +1,5 @@
 import datetime as dt
+import json
 import os
 import subprocess
 import sys
@@ -120,6 +121,20 @@ class TestWindowsInstallerConfig(unittest.TestCase):
 
 
 class TestRunScriptEntrypoint(unittest.TestCase):
+    def test_packaged_entrypoint_dispatches_broker_preview(self):
+        env = dict(
+            os.environ,
+            BROKER="mofid",
+            ORDERS_TO_PLACE=json.dumps([{"symbolIsin": "IRO1TEST0001", "price": 100, "quantity": 2}]),
+        )
+        res = subprocess.run(
+            [sys.executable, "-m", "gui.main", "--run-trading-script", "--broker", "bidar", "--preview"],
+            cwd=REPO, env=env, capture_output=True, text=True, timeout=30,
+        )
+        self.assertEqual(res.returncode, 0, res.stderr)
+        self.assertIn("Bidar Trader", res.stdout)
+        self.assertIn("nothing sent", res.stdout)
+
     def test_flag_runs_trading_script_cli(self):
         # `gui.main --run-trading-script --help` must execute the real runner's
         # argparse (what the frozen exe does), not open the GUI.

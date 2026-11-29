@@ -19,12 +19,16 @@ DEFAULTS = {
 class RunPanel(QWidget):
     run_requested = pyqtSignal()
     run_now_requested = pyqtSignal()
+    preview_requested = pyqtSignal()
     stop_requested = pyqtSignal()
 
     def __init__(self, env: dict, parent=None):
         super().__init__(parent)
         self._counters: dict[int, dict] = {}  # account_idx -> {"sent": int, "accepted": int}
         self._counter_labels: dict[int, QLabel] = {}
+        self._running = False
+        self._live_available = True
+        self._preview_available = True
         try:
             self._order_cap = int(env.get("ORDER_CAP", DEFAULTS["ORDER_CAP"]))
         except (ValueError, TypeError):
@@ -57,6 +61,11 @@ class RunPanel(QWidget):
         self.run_now_button.setToolTip("Skip the ramp/target wait and submit orders immediately")
         self.run_now_button.clicked.connect(self.run_now_requested.emit)
         outer.addWidget(self.run_now_button)
+
+        self.preview_button = QPushButton("Preview orders")
+        self.preview_button.setToolTip("Show the broker's order payload without login or submission")
+        self.preview_button.clicked.connect(self.preview_requested.emit)
+        outer.addWidget(self.preview_button)
 
         self.stop_button = QPushButton("Stop")
         self.stop_button.setToolTip("Terminate the running script")
@@ -97,9 +106,16 @@ class RunPanel(QWidget):
             pass
 
     def set_running(self, running: bool) -> None:
-        self.run_button.setEnabled(not running)
-        self.run_now_button.setEnabled(not running)
+        self._running = running
+        self.run_button.setEnabled(not running and self._live_available)
+        self.run_now_button.setEnabled(not running and self._live_available)
+        self.preview_button.setEnabled(not running and self._preview_available)
         self.stop_button.setEnabled(running)
+
+    def set_broker_availability(self, *, live: bool, preview: bool) -> None:
+        self._live_available = live
+        self._preview_available = preview
+        self.set_running(self._running)
 
     def clear_log(self) -> None:
         """Start of a new run: drop the previous run's log and counters."""
@@ -160,4 +176,3 @@ class RunPanel(QWidget):
     def _on_history_clicked(self) -> None:
         dialog = RunHistoryDialog(parent=self)
         dialog.exec()
-

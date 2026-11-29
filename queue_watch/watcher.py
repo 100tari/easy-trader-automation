@@ -56,6 +56,8 @@ class Watcher:
         clock: Callable[[], float] = time.time,
         sleep: Callable[[float], Any] = asyncio.sleep,
         state_path: str | None = None,
+        *,
+        allow_trades: bool = True,
     ):
         self.settings = copy.deepcopy(settings)
         self.watches = [copy.deepcopy(w) for w in watches]
@@ -65,6 +67,7 @@ class Watcher:
         self.session = session
         self.token_reader = token_reader
         self.rest_feed = rest_feed
+        self._allow_trades = allow_trades
         self.clock = clock
         self.sleep = sleep
         self._state_path = Path(state_path) if state_path else None
@@ -94,8 +97,11 @@ class Watcher:
             engine = self._build_engine(w, self.settings)
             self._engines[w.id] = engine
             self._engine_specs[w.id] = self._engine_spec(w, self.settings)
-            self._armed[w.id] = bool(w.armed)
+            self._armed[w.id] = self._can_arm(w) and bool(w.armed)
             self._last_state[w.id] = engine.state.value
+
+    def _can_arm(self, watch: WatchSettings) -> bool:
+        return self._allow_trades or watch.action == "alarm"
 
     @staticmethod
     def _engine_spec(w: WatchSettings, settings: GlobalSettings) -> tuple:
@@ -165,6 +171,7 @@ class Watcher:
                     armed = bool(w.armed)
             else:
                 armed = bool(w.armed)
+            armed = self._can_arm(w) and armed
 
             spec = self._engine_spec(w, self.settings)
             existing = self._engines.get(w.id)
