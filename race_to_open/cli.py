@@ -10,7 +10,7 @@ import aiohttp
 from broker.auth import get_valid_token
 from broker.clock import get_clock_offset
 from broker.orders import build_headers
-from broker.registry import BROKERS, get_broker
+from broker.registry import BROKERS, FARABI_BROKER, get_broker
 from race_to_open.config import RunConfig, load_run_environment, read_order_specs, resolve_orders
 from race_to_open.runner import log_run_meta, run_open_window, warm_up_connections
 from race_to_open.scheduling import (
@@ -38,6 +38,33 @@ async def acquire_tokens(config: RunConfig, horizon_epoch: float) -> list[str]:
     return tokens
 
 
+async def run_farabi_now(env) -> None:
+    from broker.farabi_submit import Outcome, prepare_order, submit_once
+
+    try:
+        accounts = int(env.get("BROKER_FARABI_NUM_ACCOUNTS", "1"))
+    except ValueError:
+        raise SystemExit("Error: BROKER_FARABI_NUM_ACCOUNTS must be 1 for Run Now.") from None
+    try:
+        payload = prepare_order(read_order_specs(env), accounts)
+    except ValueError as e:
+        raise SystemExit(f"Error: {e}") from None
+
+    print("Farabi (Farabixo) — checking account #1 before one buy order")
+    result = await submit_once(payload)
+    status = f" (HTTP {result.status})" if result.status is not None else ""
+    if result.outcome is Outcome.ACKNOWLEDGED:
+        print("Farabixo acknowledged the order. Check the portal for its current status.")
+    elif result.outcome is Outcome.LOGIN_REQUIRED:
+        raise SystemExit("Farabi: nothing sent. Log in to account #1 in the app and try again.")
+    elif result.outcome is Outcome.NOT_SENT:
+        raise SystemExit(f"Farabi: nothing sent. Could not open the session or check the account{status}.")
+    elif result.outcome is Outcome.REJECTED:
+        raise SystemExit(f"Farabixo rejected the request{status}. No retry was sent.")
+    else:
+        raise SystemExit(f"Farabi: order status unknown{status}. Check the portal before retrying.")
+
+
 async def main(argv: list[str] | None = None) -> None:
     parser = argparse.ArgumentParser(description="EasyTrader High-Precision Trading Automation")
     parser.add_argument("--broker", choices=BROKERS, help="Override BROKER for this run (default: mofid).")
@@ -45,7 +72,7 @@ async def main(argv: list[str] | None = None) -> None:
     mode.add_argument(
         "--now",
         action="store_true",
-        help="Execute order burst immediately without waiting for start time.",
+        help="Submit immediately (one buy for Farabi) without waiting for start time.",
     )
     mode.add_argument("--preview", action="store_true", help="Print request bodies without login or network access.")
     args = parser.parse_args(argv)
@@ -68,6 +95,11 @@ async def main(argv: list[str] | None = None) -> None:
         print(f"POST {destination}")
         for payload in payloads:
             print(json.dumps(payload, ensure_ascii=False))
+        return
+    if broker.id == FARABI_BROKER:
+        if not args.now:
+            raise SystemExit("Error: Farabi does not support scheduled runs. Use --now or --preview.")
+        await run_farabi_now(env)
         return
     if not broker.supports_live_orders:
         raise SystemExit(f"Error: {broker.name} live ordering is not verified. Use --preview.")

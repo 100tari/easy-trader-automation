@@ -28,6 +28,7 @@ class RunPanel(QWidget):
         self._counter_labels: dict[int, QLabel] = {}
         self._running = False
         self._live_available = True
+        self._run_now_available = True
         self._preview_available = True
         try:
             self._order_cap = int(env.get("ORDER_CAP", DEFAULTS["ORDER_CAP"]))
@@ -108,12 +109,13 @@ class RunPanel(QWidget):
     def set_running(self, running: bool) -> None:
         self._running = running
         self.run_button.setEnabled(not running and self._live_available)
-        self.run_now_button.setEnabled(not running and self._live_available)
+        self.run_now_button.setEnabled(not running and self._run_now_available)
         self.preview_button.setEnabled(not running and self._preview_available)
         self.stop_button.setEnabled(running)
 
-    def set_broker_availability(self, *, live: bool, preview: bool) -> None:
+    def set_broker_availability(self, *, live: bool, run_now: bool, preview: bool) -> None:
         self._live_available = live
+        self._run_now_available = run_now
         self._preview_available = preview
         self.set_running(self._running)
 

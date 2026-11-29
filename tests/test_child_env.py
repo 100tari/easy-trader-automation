@@ -67,7 +67,7 @@ class TestTradingRunnerUtf8(unittest.TestCase):
             script = Path(td, "child.py")
             script.write_text('import os\nprint(os.environ.get("ORDERS_TO_PLACE"))\n')
             runner = TradingRunner(
-                script_path=str(script), extra_args=["--preview"], preview_orders='[{"price": 2474}]',
+                script_path=str(script), extra_args=["--preview"], draft_orders='[{"price": 2474}]',
             )
             lines, done = [], []
             runner.log_line.connect(lines.append)

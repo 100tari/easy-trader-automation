@@ -161,9 +161,15 @@ Select a broker from the desktop app's **Broker** dropdown. The selection is sav
 | Ordibehesht | `ordibehesht` | Browser login without automatic verification, offline preview |
 | Alvand | `alvand` | Browser login with an account check, offline preview |
 | Bidar Trader | `bidar` | Browser login with an account check, offline buy preview |
-| Farabi (Farabixo) | `farabi` | Browser login with a portfolio check, offline buy and sell previews |
+| Farabi (Farabixo) | `farabi` | Browser login, **Run Now** for one buy, offline buy and sell previews |
 
-Only Mofid can send live orders from this app. Logging in to another broker does not enable trading, and the app never falls back to Mofid. An unknown configured broker must be corrected before proceeding.
+Scheduled and rate-shaped runs remain Mofid-only. Farabi supports the separate **Run Now** flow below. The app never falls back to Mofid when another broker is selected. An unknown configured broker must be corrected before proceeding.
+
+### Farabi Run Now
+
+Log in to Farabi account #1 in the desktop app, add one buy with an explicit ISIN, whole-rial price, and quantity, then click **Run Now**. Confirm the account, ISIN, quantity, and price. The app uses that account's saved Chromium profile, checks the session, and submits at most one regular buy. The CLI equivalent, `python -m race_to_open --broker farabi --now`, submits a live order from the configured draft; use `--preview` to check it without submitting.
+
+This flow requires exactly one Farabi account and one buy. It does not use the burst scheduler, submit sells, or retry automatically. If the result is unclear or the run is interrupted, check the Farabixo portal before trying again. Stopping the app does not cancel an order the broker has received.
 
 ### Offline Log Calibration (`tools/analyze_logs.py`)
 After a trading session, summarize acceptance offset, RTT distribution, and unclassified responses:
@@ -348,10 +354,11 @@ Danayan's public portal returned `200`; Alvand's returned `302`. Those results a
 |---|---|---|
 | Browser sign-in | `https://account.irfarabi.com/connect/authorize` | Authorization-code flow handled by the portal |
 | Account check | `GET https://gateway.farabixo.com/api/v2/portfolio` | Unauthenticated `401` with a bearer challenge; the portal expects `resultState`, `totalCount`, and `items` |
+| Trading system check | `GET https://gateway.farabixo.com/api/v2/order/users/migrated` | Unauthenticated `401`; the portal uses `isMigrated` to choose the `legacy` header |
 | Regular buy/sell order | `POST https://gateway.farabixo.com/api/v2/orders` | CORS preflight `204` allows `POST`; the portal uses side `1` for buy, `2` for sell, and validity type `1` for day |
 | Order lookup | `GET https://gateway.farabixo.com/api/v2/orders/{orderId}` | Referenced by the portal; not called by this app |
 
-The portal handles OIDC and adds its own bearer token. The app observes the portfolio response without exporting credentials. Preview is offline (`python -m race_to_open --broker farabi --preview`). The portal's submission response schema includes `result.orderId` and `busyForResponse`, but these fields were not validated against real order responses. No live account was used and no order `POST` was sent.
+The portal handles OIDC. Login observes the portfolio response; Run Now uses the bearer inside the same browser profile and does not export it. The trading-system check must succeed before the app sends at most one buy. The gateway preflights allowed the required headers. The response handling uses the public client's `result.orderId`, `result.busyForResponse`, and rule fields and was exercised with offline fixtures. No live account was used and no order `POST` was sent during development.
 
 To add a broker, register its ID and fixed endpoints, then add a pure order mapping and tests in [`tests/test_multi_broker.py`](tests/test_multi_broker.py). For browser login, use [`broker/browser.py`](broker/browser.py) and add an account check in [`broker/portal_login.py`](broker/portal_login.py) only when the official portal issues a known, read-only account request and expects an authenticated response shape. Danayan's asset request and Bidar's account-info request returned `401` in unauthenticated checks; Alvand's customer-info request returned `440`. The success shapes come from the portals' public client code and are tested offline, not yet with authorized broker accounts.
 

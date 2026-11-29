@@ -18,14 +18,14 @@ class TradingRunner(QObject):
     def __init__(self, python_bin: str | None = None,
                  script_path: str | None = None,
                  extra_args: list | None = None, parent=None, *,
-                 preview_orders: str | None = None):
+                 draft_orders: str | None = None):
         super().__init__(parent)
         # sys.executable is the interpreter running the GUI (the venv's, in a
         # source checkout) or the frozen exe itself; see gui.paths.
         self.python_bin = python_bin or sys.executable
         self.script_path = script_path or TRADING_MODULE
         self.extra_args = extra_args or []
-        self._preview_orders = preview_orders
+        self._draft_orders = draft_orders
         self._process = QProcess(self)
         self._process.readyReadStandardOutput.connect(self._on_stdout)
         self._process.readyReadStandardError.connect(self._on_stderr)
@@ -42,7 +42,7 @@ class TradingRunner(QObject):
     def start(self) -> None:
         self._log_path = None
         self._log_offset = 0
-        if "--preview" not in self.extra_args:
+        if "--preview" not in self.extra_args and self._draft_orders is None:
             self._log_path = f"logs/run-{datetime.now().strftime('%Y-%m-%d')}.jsonl"
             if os.path.exists(self._log_path):
                 self._log_offset = os.path.getsize(self._log_path)
@@ -51,8 +51,8 @@ class TradingRunner(QObject):
         env = QProcessEnvironment.systemEnvironment()
         for key, value in child_process_env().items():
             env.insert(key, value)
-        if self._preview_orders is not None:
-            env.insert("ORDERS_TO_PLACE", self._preview_orders)
+        if self._draft_orders is not None:
+            env.insert("ORDERS_TO_PLACE", self._draft_orders)
         self._process.setProcessEnvironment(env)
         self._process.start(program, args)
         if self._log_path is not None:

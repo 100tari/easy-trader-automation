@@ -13,7 +13,7 @@ from PyQt6.QtWidgets import (
 from broker.auth import get_token_expiry, is_token_valid
 from broker.browser import forget_portal_profile, profile_path
 from broker.portal_login import ACCOUNT_CHECKS, LoginStatus, login_to_portal
-from broker.registry import BROKERS, DEFAULT_BROKER, get_broker
+from broker.registry import BROKERS, DEFAULT_BROKER, FARABI_BROKER, get_broker
 from gui.alerts import AlertManager
 from gui.config_io import read_env, write_env, load_orders, dump_orders
 from gui.panels.accounts_panel import AccountsPanel
@@ -220,7 +220,10 @@ class MainWindow(QMainWindow):
         live = self._broker is not None and self._broker.supports_live_orders
         self.accounts_panel.setVisible(self._broker is not None)
         self._reload_account_rows()
-        self.run_panel.set_broker_availability(live=live, preview=self._broker is not None)
+        self.run_panel.set_broker_availability(
+            live=live, run_now=self._broker is not None and self._broker.supports_run_now,
+            preview=self._broker is not None,
+        )
         self.queue_watch_panel.set_broker(self._broker.id if self._broker else None)
         if self._broker is None:
             self.broker_status.setText("Unknown configured broker. Select a broker to continue.")
@@ -230,7 +233,9 @@ class MainWindow(QMainWindow):
             self.broker_status.setText("After login, close the portal. Automatic verification and live ordering are unavailable.")
         elif self._broker.id == "alvand":
             self.broker_status.setText("Live ordering disabled. Open Account Info in the portal to confirm login.")
-        elif self._broker.id in ("danayan", "farabi"):
+        elif self._broker.id == FARABI_BROKER:
+            self.broker_status.setText("Run Now: one buy only. Open Portfolio in the portal if login stays pending.")
+        elif self._broker.id == "danayan":
             self.broker_status.setText("Live ordering disabled. Open Portfolio in the portal if login stays pending.")
         else:
             self.broker_status.setText("Browser login available. Live ordering is disabled.")
@@ -431,7 +436,29 @@ class MainWindow(QMainWindow):
         self._launch_runner()  # scheduled run, no separate confirm screen
 
     def _on_run_now_clicked(self) -> None:
-        if self._broker is None or not self._broker.supports_live_orders:
+        if self._broker is None or not self._broker.supports_run_now or self._login_workers:
+            return
+        if self._broker.id == FARABI_BROKER:
+            from broker.farabi_submit import prepare_order
+
+            orders = self.orders_panel.get_orders()
+            try:
+                payload = prepare_order(orders, self._num_accounts)
+            except ValueError as e:
+                QMessageBox.warning(self, "Cannot run Farabi", str(e))
+                return
+            confirm = QMessageBox.question(
+                self, "Run Now — Farabi",
+                f"Send one BUY to Farabi account #1?\n\n"
+                f"ISIN: {payload['instrumentIdentification']}\n"
+                f"Quantity: {payload['quantity']}\n"
+                f"Price: {payload['price']} rials\n\n"
+                "If the result is unclear, check the Farabixo portal before trying again.",
+                QMessageBox.StandardButton.Yes | QMessageBox.StandardButton.No,
+                QMessageBox.StandardButton.No,
+            )
+            if confirm == QMessageBox.StandardButton.Yes and not self._login_workers:
+                self._launch_runner(extra_args=["--now"], confirmed_orders=dump_orders(orders))
             return
         confirm = QMessageBox.question(
             self, "Run Now",
@@ -448,12 +475,18 @@ class MainWindow(QMainWindow):
         if self._runner is not None:
             self._runner.stop()
 
-    def _launch_runner(self, extra_args: list | None = None) -> None:
+    def _launch_runner(self, extra_args: list | None = None, *, confirmed_orders: str | None = None) -> None:
         if self._runner is not None and self._runner.is_running():
             return  # a second process would double-submit real orders
         extra_args = extra_args or []
         preview = "--preview" in extra_args
-        if self._broker is None or (not preview and not self._broker.supports_live_orders):
+        if self._broker is None:
+            return
+        if confirmed_orders is not None:
+            if self._broker.id == FARABI_BROKER and extra_args == ["--now"]:
+                self._start_runner(extra_args, confirmed_orders)
+            return
+        if not preview and not self._broker.supports_live_orders:
             return
         orders = self.orders_panel.get_orders()
         errors = validate_orders(orders)
@@ -465,10 +498,13 @@ class MainWindow(QMainWindow):
         if not preview:
             self._on_save()  # implicit save before live launch
             os.makedirs("logs", exist_ok=True)
+        self._start_runner(extra_args, dump_orders(orders) if preview else None)
+
+    def _start_runner(self, extra_args: list, draft_orders: str | None) -> None:
         self.run_panel.clear_log()  # avoid stale output from a prior run looking current
         self._runner = TradingRunner(
             extra_args=["--broker", self._broker.id, *extra_args], parent=self,
-            preview_orders=dump_orders(orders) if preview else None,
+            draft_orders=draft_orders,
         )
         self.run_panel.attach_runner(self._runner)
         self._runner.finished.connect(self._update_broker_lock)

@@ -6,6 +6,7 @@ from broker import candidate_orders
 from broker.orders import ORDER_URL_DEFAULT, make_order_payload
 
 DEFAULT_BROKER = "mofid"
+FARABI_BROKER = "farabi"
 
 
 @dataclass(frozen=True)
@@ -19,9 +20,12 @@ class Broker:
 
     @property
     def supports_live_orders(self) -> bool:
-        # Only EasyTrader has a verified session and order response contract.
-        # A new registry entry alone must not enable credential replay or sends.
+        # Only EasyTrader uses the scheduled/rate-shaped live runner.
         return self.id == DEFAULT_BROKER
+
+    @property
+    def supports_run_now(self) -> bool:
+        return self.supports_live_orders or self.id == FARABI_BROKER
 
     def resolve_order_url(self, legacy_url: str | None) -> str:
         """The existing URL override belongs only to the Mofid integration."""
@@ -76,7 +80,7 @@ BROKERS = {
         Broker("bidar", "Bidar Trader", "https://bidartrader.ir",
                "https://api.bidartrader.ir/trader/v1/order/buy", candidate_orders.bidar,
                preview_sell=False),
-        Broker("farabi", "Farabi (Farabixo)", "https://farabixo.irfarabi.com/",
+        Broker(FARABI_BROKER, "Farabi (Farabixo)", "https://farabixo.irfarabi.com/",
                "https://gateway.farabixo.com/api/v2/orders", candidate_orders.farabixo),
     )
 }

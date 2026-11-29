@@ -129,7 +129,7 @@ class TestBrokerRouting(unittest.IsolatedAsyncioTestCase):
         lookup.assert_not_called()
 
     async def test_unverified_brokers_do_not_reach_auth_or_http(self):
-        for broker_id in ("bmi", "danayan", "ordibehesht", "alvand", "bidar", "farabi"):
+        for broker_id in ("bmi", "danayan", "ordibehesht", "alvand", "bidar"):
             with self.subTest(broker_id=broker_id), \
                     mock.patch("race_to_open.config.load_env"), \
                     mock.patch.object(cli, "acquire_tokens") as login, \
