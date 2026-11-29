@@ -173,6 +173,8 @@ This flow is sequential and allows up to 20 total submissions per run. It stops 
 
 The run log lists any order ID returned by Farabixo. To check an order without submitting anything, run `python -m race_to_open --broker farabi --order-status ID --account 1` from the app's data directory. The lookup uses the specified account's browser profile and reports the broker state and any executed quantity.
 
+To request cancellation of a specific open order, use `python -m race_to_open --broker farabi --cancel-order ID --account 1 --confirm-cancel`. The app reads the order first and submits cancellation only if the ID matches and the order is in a recognized open state. Acknowledgement is not confirmation of cancellation; check the order status afterwards.
+
 ### Offline Log Calibration (`tools/analyze_logs.py`)
 After a trading session, summarize acceptance offset, RTT distribution, and unclassified responses:
 ```bash

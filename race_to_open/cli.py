@@ -83,7 +83,9 @@ async def main(argv: list[str] | None = None) -> None:
     )
     mode.add_argument("--preview", action="store_true", help="Print request bodies without login or network access.")
     mode.add_argument("--order-status", metavar="ID", help="Read a Farabixo order status without submitting.")
-    parser.add_argument("--account", type=int, default=1, help="Farabi account index for order status (default: 1).")
+    mode.add_argument("--cancel-order", metavar="ID", help="Request cancellation of a Farabixo order.")
+    parser.add_argument("--confirm-cancel", action="store_true", help="Confirm the live cancellation request.")
+    parser.add_argument("--account", type=int, default=1, help="Farabi account index for order management (default: 1).")
     args = parser.parse_args(argv)
 
     env = load_run_environment()
@@ -91,6 +93,23 @@ async def main(argv: list[str] | None = None) -> None:
         broker = get_broker(args.broker if args.broker is not None else env.get("BROKER"))
     except ValueError as e:
         raise SystemExit(f"Error: {e}") from None
+    if args.cancel_order is not None:
+        if broker.id != FARABI_BROKER or args.account < 1 or not args.confirm_cancel:
+            parser.error("--cancel-order requires Farabi, a positive --account, and --confirm-cancel.")
+        from broker.farabi_submit import Outcome, cancel_order
+
+        try:
+            result = await cancel_order(args.cancel_order, args.account)
+        except ValueError as e:
+            raise SystemExit(f"Error: {e}") from None
+        if result.outcome is Outcome.ACKNOWLEDGED:
+            print("Farabixo received the cancellation request. Check order status to confirm cancellation.")
+            return
+        if result.outcome in (Outcome.NOT_SENT, Outcome.LOGIN_REQUIRED):
+            raise SystemExit("Farabi: cancellation not sent. Check the session and whether this order is open.")
+        raise SystemExit("Farabi: cancellation status unknown. Check the portal before trying again.")
+    if args.confirm_cancel:
+        parser.error("--confirm-cancel requires --cancel-order.")
     if args.order_status is not None:
         if broker.id != FARABI_BROKER or args.account < 1:
             parser.error("--order-status requires Farabi and a positive --account.")

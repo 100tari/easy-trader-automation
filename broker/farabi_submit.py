@@ -83,22 +83,44 @@ async ({origin, storageKey, migrationUrl, orderUrl, payload, action = "submit", 
     if (typeof isMigrated !== "boolean") return {outcome: "not_sent"};
     if (!validSession()) return {outcome: "login_required"};
 
-    if (action === "status") {
+    if (action === "status" || action === "cancel") {
+        let order, status;
         try {
             const response = await fetch(`${orderUrl}/${encodeURIComponent(orderId)}`, {
                 ...options, method: "GET", headers: {...headers, legacy: String(!isMigrated)},
                 signal: AbortSignal.timeout(6000),
             });
             if (!response.ok) return {outcome: "not_sent", status: response.status};
-            const order = await response.json();
+            status = response.status;
+            order = await response.json();
             if (order?.orderId !== orderId || typeof order.orderStateEnglishTitle !== "string") {
                 return {outcome: "unknown", status: response.status};
             }
-            return {outcome: "acknowledged", status: response.status, orderId,
+        } catch {
+            return {outcome: "not_sent"};
+        }
+        if (action === "status") {
+            return {outcome: "acknowledged", status, orderId,
                     orderState: order.orderStateEnglishTitle,
                     executedQuantity: order.executedQuantity ?? order.parentExecutedQuantity};
+        }
+        const openStates = ["Confirmed", "ExecutedAndConfirmed", "InBook", "PartiallyExecuted", "ModifiedAndInBook"];
+        if (!openStates.includes(order.orderStateEnglishTitle)
+            || !/^[A-Z0-9]{12}$/.test(order.instrumentIdentification)
+            || !validSession()) return {outcome: "not_sent", status};
+        try {
+            const response = await fetch(`${orderUrl}/cancel`, {
+                ...options, method: "POST",
+                headers: {...headers, legacy: String(!isMigrated), "Content-Type": "application/json"},
+                body: JSON.stringify({
+                    orderId, personageId: 1, orderExecutionType: "Desktop-Helium-Order",
+                    deviceType: 1, instrumentIdentification: order.instrumentIdentification,
+                }),
+                signal: AbortSignal.timeout(8000),
+            });
+            return {outcome: response.ok ? "acknowledged" : "unknown", status: response.status, orderId};
         } catch {
-            return {outcome: "unknown"};
+            return {outcome: "unknown", orderId};
         }
     }
     if (action !== "submit") return {outcome: "not_sent"};
@@ -181,16 +203,26 @@ async def status_on_page(page, order_id: str) -> Submission:
     })
 
 
-async def lookup_order(order_id: str, account: int, *, root: Path | None = None) -> Submission:
+async def _run_order_action(action: str, order_id: str, account: int, root: Path | None) -> Submission:
     from playwright.async_api import Error
 
     if not _ORDER_ID.fullmatch(order_id):
         raise ValueError("Invalid Farabixo order ID.")
     try:
         async with open_order_page(account, root) as page:
-            return await status_on_page(page, order_id)
+            return await _evaluate_order_action(page, {
+                **browser_arguments({}), "action": action, "orderId": order_id,
+            })
     except (Error, OSError):
         return Submission(Outcome.NOT_SENT)
+
+
+async def lookup_order(order_id: str, account: int, *, root: Path | None = None) -> Submission:
+    return await _run_order_action("status", order_id, account, root)
+
+
+async def cancel_order(order_id: str, account: int, *, root: Path | None = None) -> Submission:
+    return await _run_order_action("cancel", order_id, account, root)
 
 
 async def submit_batch(payloads: list[dict], num_accounts: int, *, root: Path | None = None):

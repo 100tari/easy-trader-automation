@@ -55,6 +55,13 @@ class TestFarabiDispatch(unittest.IsolatedAsyncioTestCase):
         self.assertIn("InBook", output.getvalue())
         self.assertIn("2 executed", output.getvalue())
 
+    async def test_cancel_requires_explicit_confirmation(self):
+        with mock.patch("race_to_open.config.load_env"), \
+                mock.patch("broker.farabi_submit.cancel_order", new_callable=mock.AsyncMock) as cancel:
+            with self.assertRaises(SystemExit):
+                await cli.main(["--broker", "farabi", "--cancel-order", "test-id"])
+        cancel.assert_not_awaited()
+
     def test_batch_limits_are_validated_before_opening_any_browser(self):
         from broker.farabi_submit import prepare_orders
 
@@ -130,7 +137,7 @@ globalThis.localStorage = {
   getItem: () => JSON.stringify({ access_token: 'fixture', expires_at: Date.now()/1000 + input.expires_in })
 };
 globalThis.fetch = async (url, options) => {
-  requests.push({ url, method: options.method, headers: options.headers, redirect: options.redirect });
+  requests.push({ url, method: options.method, headers: options.headers, redirect: options.redirect, body: options.body });
   const reply = input.responses.shift();
   if (!reply) throw new Error('mock transport failure');
   return { status: reply.status, ok: reply.status >= 200 && reply.status < 300, json: async () => reply.body };
@@ -192,6 +199,23 @@ globalThis.fetch = async (url, options) => {
         self.assertEqual(check["result"]["orderState"], "InBook")
         self.assertEqual(check["result"]["executedQuantity"], 2)
         self.assertNotIn("must not be returned", json.dumps(check["result"]))
+
+    def test_cancel_only_posts_for_the_exact_open_order(self):
+        order = {"orderId": "test-id", "orderStateEnglishTitle": "InBook",
+                 "instrumentIdentification": ORDER["symbolIsin"]}
+        for returned, should_cancel in ((order, True), (dict(order, orderId="other"), False),
+                                        (dict(order, orderStateEnglishTitle="Executed"), False)):
+            with self.subTest(returned=returned):
+                result = self._execute([
+                    {"status": 200, "body": {"isMigrated": True}}, {"status": 200, "body": returned},
+                    {"status": 204},
+                ], options={"action": "cancel", "orderId": "test-id"})
+                requests = result["requests"]
+                self.assertEqual([r["method"] for r in requests], ["GET", "GET"] + (["POST"] if should_cancel else []))
+                if should_cancel:
+                    self.assertTrue(requests[-1]["url"].endswith("/orders/cancel"))
+                    self.assertEqual(json.loads(requests[-1]["body"])["instrumentIdentification"], ORDER["symbolIsin"])
+                    self.assertEqual(result["result"]["outcome"], "acknowledged")
 
     def test_busy_empty_or_unreachable_order_response_is_unknown(self):
         for reply in (
