@@ -3,6 +3,7 @@ from contextlib import aclosing, asynccontextmanager
 from dataclasses import dataclass
 from enum import StrEnum
 from pathlib import Path
+import re
 
 from broker.browser import open_login_browser, profile_path
 from broker.registry import FARABI_BROKER, get_broker
@@ -20,6 +21,9 @@ class Outcome(StrEnum):
 class Submission:
     outcome: Outcome
     status: int | None = None
+    order_id: str | None = None
+    order_state: str | None = None
+    executed_quantity: int | None = None
 
 
 def prepare_orders(orders: list[dict], num_accounts: int) -> list[dict]:
@@ -44,11 +48,11 @@ def browser_arguments(payload: dict) -> dict:
     }
 
 
-# Use the portal's existing OIDC session without returning it, any response
-# body, or identifiers from the browser. A preflight failure never sends a
+# Use the portal's existing OIDC session without returning credentials or
+# raw response bodies from the browser. A preflight failure never sends a
 # POST, and a failure during/after the POST is never automatically retried.
 BROWSER_SUBMIT = """
-async ({origin, storageKey, migrationUrl, orderUrl, payload}) => {
+async ({origin, storageKey, migrationUrl, orderUrl, payload, action = "submit", orderId}) => {
     if (location.origin !== origin) return {outcome: "login_required"};
 
     let session;
@@ -79,6 +83,26 @@ async ({origin, storageKey, migrationUrl, orderUrl, payload}) => {
     if (typeof isMigrated !== "boolean") return {outcome: "not_sent"};
     if (!validSession()) return {outcome: "login_required"};
 
+    if (action === "status") {
+        try {
+            const response = await fetch(`${orderUrl}/${encodeURIComponent(orderId)}`, {
+                ...options, method: "GET", headers: {...headers, legacy: String(!isMigrated)},
+                signal: AbortSignal.timeout(6000),
+            });
+            if (!response.ok) return {outcome: "not_sent", status: response.status};
+            const order = await response.json();
+            if (order?.orderId !== orderId || typeof order.orderStateEnglishTitle !== "string") {
+                return {outcome: "unknown", status: response.status};
+            }
+            return {outcome: "acknowledged", status: response.status, orderId,
+                    orderState: order.orderStateEnglishTitle,
+                    executedQuantity: order.executedQuantity ?? order.parentExecutedQuantity};
+        } catch {
+            return {outcome: "unknown"};
+        }
+    }
+    if (action !== "submit") return {outcome: "not_sent"};
+
     try {
         const response = await fetch(orderUrl, {
             ...options, method: "POST",
@@ -94,9 +118,9 @@ async ({origin, storageKey, migrationUrl, orderUrl, payload}) => {
         const notes = result?.ruleConditionMessageList;
         const hasNoNotes = notes === null || (Array.isArray(notes) && notes.length === 0);
         if (hasId && result.busyForResponse === false && hasNoRuleAction && hasNoNotes) {
-            return {outcome: "acknowledged", status};
+            return {outcome: "acknowledged", status, orderId: result.orderId};
         }
-        return {outcome: "unknown", status};
+        return {outcome: "unknown", status, orderId: hasId ? result.orderId : undefined};
     } catch {
         return {outcome: "unknown"};
     }
@@ -114,11 +138,15 @@ async def open_order_page(account: int, root: Path | None):
         yield page
 
 
-async def submit_on_page(page, payload: dict) -> Submission:
+_ORDER_ID = re.compile(r"[A-Za-z0-9][A-Za-z0-9_-]{0,127}")
+_ORDER_STATE = re.compile(r"[A-Za-z][A-Za-z0-9 _-]{0,79}")
+
+
+async def _evaluate_order_action(page, args: dict) -> Submission:
     from playwright.async_api import Error
 
     try:
-        result = await page.evaluate(BROWSER_SUBMIT, browser_arguments(payload))
+        result = await page.evaluate(BROWSER_SUBMIT, args)
     except Error:
         # A closed browser can interrupt evaluation after the gateway has
         # received the request. Do not assume a failure means no order.
@@ -131,7 +159,38 @@ async def submit_on_page(page, payload: dict) -> Submission:
     except ValueError:
         return Submission(Outcome.UNKNOWN)
     status = result.get("status")
-    return Submission(outcome, status if type(status) is int and 100 <= status <= 599 else None)
+    order_id, state, quantity = (result.get(k) for k in ("orderId", "orderState", "executedQuantity"))
+    return Submission(
+        outcome,
+        status if type(status) is int and 100 <= status <= 599 else None,
+        order_id if isinstance(order_id, str) and _ORDER_ID.fullmatch(order_id) else None,
+        state if isinstance(state, str) and _ORDER_STATE.fullmatch(state) else None,
+        quantity if type(quantity) is int and quantity >= 0 else None,
+    )
+
+
+async def submit_on_page(page, payload: dict) -> Submission:
+    return await _evaluate_order_action(page, browser_arguments(payload))
+
+
+async def status_on_page(page, order_id: str) -> Submission:
+    if not _ORDER_ID.fullmatch(order_id):
+        raise ValueError("Invalid Farabixo order ID.")
+    return await _evaluate_order_action(page, {
+        **browser_arguments({}), "action": "status", "orderId": order_id,
+    })
+
+
+async def lookup_order(order_id: str, account: int, *, root: Path | None = None) -> Submission:
+    from playwright.async_api import Error
+
+    if not _ORDER_ID.fullmatch(order_id):
+        raise ValueError("Invalid Farabixo order ID.")
+    try:
+        async with open_order_page(account, root) as page:
+            return await status_on_page(page, order_id)
+    except (Error, OSError):
+        return Submission(Outcome.NOT_SENT)
 
 
 async def submit_batch(payloads: list[dict], num_accounts: int, *, root: Path | None = None):

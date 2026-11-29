@@ -41,6 +41,20 @@ class TestFarabiDispatch(unittest.IsolatedAsyncioTestCase):
                 await cli.main(["--broker", "farabi"])
         mofid.assert_not_called()
 
+    async def test_farabi_status_cli_uses_the_requested_account_without_sending(self):
+        from broker.farabi_submit import Outcome, Submission
+
+        output = io.StringIO()
+        with mock.patch("race_to_open.config.load_env"), \
+                mock.patch("broker.farabi_submit.lookup_order", new_callable=mock.AsyncMock) as lookup, \
+                mock.patch.object(cli, "acquire_tokens") as mofid, contextlib.redirect_stdout(output):
+            lookup.return_value = Submission(Outcome.ACKNOWLEDGED, 200, "test-id", "InBook", 2)
+            await cli.main(["--broker", "farabi", "--order-status", "test-id", "--account", "2"])
+        lookup.assert_awaited_once_with("test-id", 2)
+        mofid.assert_not_called()
+        self.assertIn("InBook", output.getvalue())
+        self.assertIn("2 executed", output.getvalue())
+
     def test_batch_limits_are_validated_before_opening_any_browser(self):
         from broker.farabi_submit import prepare_orders
 
@@ -105,7 +119,7 @@ class TestFarabiBrowser(unittest.IsolatedAsyncioTestCase):
 
 @unittest.skipUnless(shutil.which("node"), "Node.js is optional for testing the browser function")
 class TestBrowserFunction(unittest.TestCase):
-    def _execute(self, responses, *, expires_in=120, origin="https://farabixo.irfarabi.com"):
+    def _execute(self, responses, *, expires_in=120, origin="https://farabixo.irfarabi.com", options=None):
         from broker.farabi_submit import BROWSER_SUBMIT, browser_arguments, prepare_orders
 
         harness = """
@@ -129,7 +143,7 @@ globalThis.fetch = async (url, options) => {
         check = subprocess.run(
             ["node", "-e", harness], text=True, capture_output=True, timeout=10, check=True,
             input=json.dumps({
-                "script": BROWSER_SUBMIT, "args": browser_arguments(prepare_orders([ORDER], 1)[0]),
+                "script": BROWSER_SUBMIT, "args": {**browser_arguments(prepare_orders([ORDER], 1)[0]), **(options or {})},
                 "responses": responses, "expires_in": expires_in, "origin": origin,
             }),
         )
@@ -163,6 +177,21 @@ globalThis.fetch = async (url, options) => {
                 self.assertEqual(post["headers"]["legacy"], legacy)
                 self.assertEqual(post["redirect"], "error")
                 self.assertEqual(check["result"]["outcome"], "acknowledged")
+                self.assertEqual(check["result"]["orderId"], "sample")
+
+    def test_status_reads_the_authoritative_order_route_without_posting(self):
+        check = self._execute([
+            {"status": 200, "body": {"isMigrated": True}},
+            {"status": 200, "body": {
+                "orderId": "test-id", "orderStateEnglishTitle": "InBook", "executedQuantity": 2,
+                "investorTitle": "must not be returned",
+            }},
+        ], options={"action": "status", "orderId": "test-id"})
+        self.assertEqual([r["method"] for r in check["requests"]], ["GET", "GET"])
+        self.assertTrue(check["requests"][1]["url"].endswith("/orders/test-id"))
+        self.assertEqual(check["result"]["orderState"], "InBook")
+        self.assertEqual(check["result"]["executedQuantity"], 2)
+        self.assertNotIn("must not be returned", json.dumps(check["result"]))
 
     def test_busy_empty_or_unreachable_order_response_is_unknown(self):
         for reply in (

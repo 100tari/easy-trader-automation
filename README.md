@@ -171,6 +171,8 @@ Log in to the configured Farabi accounts in the desktop app, add buys or sells w
 
 This flow is sequential and allows up to 20 total submissions per run. It stops at the first order that is not clearly acknowledged. If the result is unclear or the run is interrupted, check the Farabixo portal before trying again: earlier orders may already have been received. Stopping the app does not cancel those orders.
 
+The run log lists any order ID returned by Farabixo. To check an order without submitting anything, run `python -m race_to_open --broker farabi --order-status ID --account 1` from the app's data directory. The lookup uses the specified account's browser profile and reports the broker state and any executed quantity.
+
 ### Offline Log Calibration (`tools/analyze_logs.py`)
 After a trading session, summarize acceptance offset, RTT distribution, and unclassified responses:
 ```bash
@@ -356,7 +358,7 @@ Danayan's public portal returned `200`; Alvand's returned `302`. Those results a
 | Account check | `GET https://gateway.farabixo.com/api/v2/portfolio` | Unauthenticated `401` with a bearer challenge; the portal expects `resultState`, `totalCount`, and `items` |
 | Trading system check | `GET https://gateway.farabixo.com/api/v2/order/users/migrated` | Unauthenticated `401`; the portal uses `isMigrated` to choose the `legacy` header |
 | Regular buy/sell order | `POST https://gateway.farabixo.com/api/v2/orders` | CORS preflight `204` allows `POST`; the portal uses side `1` for buy, `2` for sell, and validity type `1` for day |
-| Order lookup | `GET https://gateway.farabixo.com/api/v2/orders/{orderId}` | Referenced by the portal; not called by this app |
+| Order lookup | `GET https://gateway.farabixo.com/api/v2/orders/{orderId}` | Portal route used by `--order-status` |
 
 The portal handles OIDC. Login observes the portfolio response; Run Now uses the bearer inside the same browser profile and does not export it. The trading-system check must succeed before the app submits any order. The gateway preflights allowed the required headers. The response handling uses the public client's `result.orderId`, `result.busyForResponse`, and rule fields and was exercised with offline fixtures. No live account was used and no order `POST` was sent during development.
 

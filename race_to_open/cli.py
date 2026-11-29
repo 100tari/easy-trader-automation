@@ -56,6 +56,8 @@ async def run_farabi_now(env) -> None:
         async for account, row, result in results:
             status = f" (HTTP {result.status})" if result.status is not None else ""
             label = f"Farabi account #{account}, order #{row}"
+            if result.order_id:
+                label += f" [ID {result.order_id}]"
             if result.outcome is Outcome.ACKNOWLEDGED:
                 print(f"{label}: acknowledged. Check the portal for its current status.")
                 continue
@@ -80,6 +82,8 @@ async def main(argv: list[str] | None = None) -> None:
         help="Submit immediately without waiting for start time.",
     )
     mode.add_argument("--preview", action="store_true", help="Print request bodies without login or network access.")
+    mode.add_argument("--order-status", metavar="ID", help="Read a Farabixo order status without submitting.")
+    parser.add_argument("--account", type=int, default=1, help="Farabi account index for order status (default: 1).")
     args = parser.parse_args(argv)
 
     env = load_run_environment()
@@ -87,6 +91,20 @@ async def main(argv: list[str] | None = None) -> None:
         broker = get_broker(args.broker if args.broker is not None else env.get("BROKER"))
     except ValueError as e:
         raise SystemExit(f"Error: {e}") from None
+    if args.order_status is not None:
+        if broker.id != FARABI_BROKER or args.account < 1:
+            parser.error("--order-status requires Farabi and a positive --account.")
+        from broker.farabi_submit import lookup_order
+
+        try:
+            result = await lookup_order(args.order_status, args.account)
+        except ValueError as e:
+            raise SystemExit(f"Error: {e}") from None
+        if result.order_state is None:
+            raise SystemExit("Farabi: order status unavailable. Check the account, session, and order ID.")
+        quantity = f" — {result.executed_quantity} executed" if result.executed_quantity is not None else ""
+        print(f"Farabi account #{args.account}, order {result.order_id}: {result.order_state}{quantity}")
+        return
     if args.preview:
         try:
             payloads = [broker.preview_payload(order) for order in read_order_specs(env)]
