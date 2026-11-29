@@ -105,6 +105,34 @@ class TestFarabiDispatch(unittest.IsolatedAsyncioTestCase):
 
 
 class TestFarabiBrowser(unittest.IsolatedAsyncioTestCase):
+    async def test_batch_checks_order_status_after_sending_rows(self):
+        from broker.farabi_submit import Outcome, Submission, prepare_orders, submit_batch
+
+        order_of_operations = []
+        page = object()
+
+        @contextlib.asynccontextmanager
+        async def browser(*_args):
+            yield page
+
+        async def send(_page, payload):
+            order_of_operations.append(("send", payload["orderSide"]))
+            return Submission(Outcome.ACKNOWLEDGED, 200, f"id-{payload['orderSide']}")
+
+        async def status(order_id, _account, **_kwargs):
+            order_of_operations.append(("status", order_id))
+            return Submission(Outcome.ACKNOWLEDGED, 200, order_id, "InBook", 0)
+
+        observe = mock.Mock()
+        with mock.patch("broker.farabi_submit.open_order_page", browser), \
+                mock.patch("broker.farabi_submit.submit_on_page", side_effect=send), \
+                mock.patch("broker.farabi_submit.lookup_order", side_effect=status):
+            payloads = prepare_orders([ORDER, dict(ORDER, side="sell")], 1)
+            results = [r async for r in submit_batch(payloads, 1, on_status=observe)]
+        self.assertEqual(order_of_operations, [("send", 1), ("send", 2), ("status", "id-1"), ("status", "id-2")])
+        self.assertEqual(len(results), 2)
+        self.assertEqual(observe.call_count, 2)
+
     async def test_retry_is_bounded_and_only_for_pre_submit_failures(self):
         from broker.farabi_submit import Outcome, Submission, submit_on_page
 

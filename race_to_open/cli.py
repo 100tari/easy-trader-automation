@@ -85,7 +85,15 @@ async def run_farabi(env, *, scheduled: bool) -> None:
     print(f"Farabi (Farabixo) — {len(payloads)} order(s) per account, {accounts} account(s)")
     if schedule:
         print(f"Scheduled start: {datetime.fromtimestamp(schedule.target).isoformat(sep=' ')}")
-    async with aclosing(submit_batch(payloads, accounts, schedule=schedule)) as results:
+    def report_status(account, order_id, result):
+        if result.order_state:
+            quantity = f" — {result.executed_quantity} executed" if result.executed_quantity is not None else ""
+            print(f"Farabi account #{account}, order {order_id}: {result.order_state}{quantity}")
+        else:
+            print(f"Farabi account #{account}, order {order_id}: status unavailable; check the portal.")
+
+    failure = None
+    async with aclosing(submit_batch(payloads, accounts, schedule=schedule, on_status=report_status)) as results:
         async for account, row, result in results:
             status = f" (HTTP {result.status})" if result.status is not None else ""
             label = f"Farabi account #{account}, order #{row}"
@@ -102,7 +110,10 @@ async def run_farabi(env, *, scheduled: bool) -> None:
                 detail = f"rejected{status}."
             else:
                 detail = f"status unknown{status}; check the portal before retrying."
-            raise SystemExit(f"{label}: {detail} Remaining orders were not sent.")
+            failure = f"{label}: {detail} Remaining orders were not sent."
+            print(failure)
+    if failure:
+        raise SystemExit(1)
 
 
 async def main(argv: list[str] | None = None) -> None:

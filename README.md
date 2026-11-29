@@ -175,7 +175,7 @@ A transient failure in the read-only account check is retried once before sendin
 
 Click **Run** to schedule the same batch. Farabi starts submitting at **Target open** (local time), respects the configured rate ceiling, and stops at the tail deadline or **SEND_END_TIME**, whichever comes first. It never cycles through draft rows or sends before the target to win a race. A short tail may end the batch before all accounts are reached.
 
-The run log lists any order ID returned by Farabixo. To check an order without submitting anything, run `python -m race_to_open --broker farabi --order-status ID --account 1` from the app's data directory. The lookup uses the specified account's browser profile and reports the broker state and any executed quantity.
+The run log lists any order ID returned by Farabixo and checks those IDs once after the batch. To check again without submitting anything, run `python -m race_to_open --broker farabi --order-status ID --account 1` from the app's data directory. The lookup uses the specified account's browser profile and reports the broker state and any executed quantity.
 
 To request cancellation of a specific open order, use `python -m race_to_open --broker farabi --cancel-order ID --account 1 --confirm-cancel`. The app reads the order first and submits cancellation only if the ID matches and the order is in a recognized open state. Acknowledgement is not confirmation of cancellation; check the order status afterwards.
 

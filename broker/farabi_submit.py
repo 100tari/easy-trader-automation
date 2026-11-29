@@ -271,6 +271,7 @@ async def cancel_order(order_id: str, account: int, *, root: Path | None = None)
 
 async def submit_batch(
     payloads: list[dict], num_accounts: int, *, root: Path | None = None, schedule: Schedule | None = None,
+    on_status: Callable[[int, str, Submission], None] | None = None,
 ):
     """Send each confirmed row once per account, using that account's profile."""
     from playwright.async_api import Error
@@ -278,6 +279,8 @@ async def submit_batch(
     if schedule:
         await asyncio.sleep(max(0.0, schedule.start - schedule.clock() - 15))
     next_send = schedule.target if schedule else 0.0
+    known_orders = []
+    stopped = False
     for account in range(1, num_accounts + 1):
         row = 1
         try:
@@ -290,15 +293,29 @@ async def submit_batch(
                         now = schedule.clock()
                         if now >= schedule.end:
                             yield account, row, Submission(Outcome.NOT_SENT)
-                            return
+                            stopped = True
+                            break
                         next_send = now + schedule.interval(now)
                         result = await submit_on_page(page, payload, deadline=schedule.end)
                     yield account, row, result
+                    if on_status is not None and result.order_id:
+                        known_orders.append((account, result.order_id))
                     if result.outcome is not Outcome.ACKNOWLEDGED:
-                        return
+                        stopped = True
+                        break
         except (Error, OSError):
             yield account, row, Submission(Outcome.NOT_SENT)
-            return
+            stopped = True
+        if stopped:
+            break
+
+    # Do not add status reads to the scheduled submission window.
+    for account, order_id in dict.fromkeys(known_orders):
+        try:
+            status = await lookup_order(order_id, account, root=root)
+        except ValueError:
+            continue
+        on_status(account, order_id, status)
 
 
 async def submit_once(payload: dict, *, root: Path | None = None) -> Submission:
