@@ -35,11 +35,34 @@ class TestFarabiDispatch(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(submit.call_args.args[0][0]["instrumentIdentification"], ORDER["symbolIsin"])
         self.assertIn("acknowledged", output.getvalue().lower())
 
-    async def test_farabi_scheduled_run_remains_unavailable(self):
-        with mock.patch("race_to_open.config.load_env"), mock.patch.object(cli, "acquire_tokens") as mofid:
-            with self.assertRaisesRegex(SystemExit, "scheduled"):
-                await cli.main(["--broker", "farabi"])
+    async def test_farabi_scheduled_run_uses_farabi_batch_and_a_deadline(self):
+        from broker.farabi_submit import Outcome, Submission
+
+        async def results():
+            yield 1, 1, Submission(Outcome.ACKNOWLEDGED, 200)
+        env = {"ORDERS_TO_PLACE": json.dumps([ORDER]), "ORDER_CAP": "1"}
+        with mock.patch.dict(os.environ, env, clear=True), mock.patch("race_to_open.config.load_env"), \
+                mock.patch.object(cli, "acquire_tokens") as mofid, \
+                mock.patch.object(cli, "resolve_run_epochs", return_value=(100, 101)), \
+                mock.patch("broker.farabi_submit.submit_batch", return_value=results()) as submit:
+            await cli.main(["--broker", "farabi"])
         mofid.assert_not_called()
+        schedule = submit.call_args.kwargs["schedule"]
+        self.assertEqual((schedule.start, schedule.target, schedule.end), (100, 101, 102))
+
+    async def test_elapsed_schedule_never_calls_submission(self):
+        from broker.farabi_submit import Schedule, prepare_orders, submit_batch
+
+        @contextlib.asynccontextmanager
+        async def browser(*_args):
+            yield object()
+
+        schedule = Schedule(100, 101, 102, lambda _now: 0.5, clock=lambda: 103)
+        with mock.patch("broker.farabi_submit.open_order_page", browser), \
+                mock.patch("broker.farabi_submit.submit_on_page") as send:
+            results = [r async for r in submit_batch(prepare_orders([ORDER], 1), 1, schedule=schedule)]
+        send.assert_not_called()
+        self.assertEqual(results[0][2].outcome, "not_sent")
 
     async def test_farabi_status_cli_uses_the_requested_account_without_sending(self):
         from broker.farabi_submit import Outcome, Submission
@@ -238,3 +261,8 @@ globalThis.fetch = async (url, options) => {
                 check = self._execute([{"status": 200, "body": {"isMigrated": True}}, *reply])
                 self.assertEqual(check["result"]["outcome"], "unknown")
                 self.assertEqual([request["method"] for request in check["requests"]], ["GET", "POST"])
+
+    def test_migration_preflight_cannot_send_past_the_deadline(self):
+        check = self._execute([{"status": 200, "body": {"isMigrated": True}}], options={"deadline": 1})
+        self.assertEqual([r["method"] for r in check["requests"]], ["GET"])
+        self.assertEqual(check["result"]["outcome"], "not_sent")

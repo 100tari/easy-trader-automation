@@ -163,7 +163,7 @@ Select a broker from the desktop app's **Broker** dropdown. The selection is sav
 | Bidar Trader | `bidar` | Browser login with an account check, offline buy preview |
 | Farabi (Farabixo) | `farabi` | Browser login, **Run Now** for buys and sells across accounts, offline previews |
 
-Scheduled and rate-shaped runs remain Mofid-only. Farabi supports the separate **Run Now** flow below. The app never falls back to Mofid when another broker is selected. An unknown configured broker must be corrected before proceeding.
+Farabi supports **Run Now** and a scheduled, rate-limited batch. The app never falls back to Mofid when another broker is selected. An unknown configured broker must be corrected before proceeding.
 
 ### Farabi Run Now
 
@@ -172,6 +172,8 @@ Log in to the configured Farabi accounts in the desktop app, add buys or sells w
 This flow is sequential and allows up to 20 total submissions per run. It stops at the first order that is not clearly acknowledged. If the result is unclear or the run is interrupted, check the Farabixo portal before trying again: earlier orders may already have been received. Stopping the app does not cancel those orders.
 
 A transient failure in the read-only account check is retried once before sending. The app never retries a rejected or ambiguous order POST.
+
+Click **Run** to schedule the same batch. Farabi starts submitting at **Target open** (local time), respects the configured rate ceiling, and stops at the tail deadline or **SEND_END_TIME**, whichever comes first. It never cycles through draft rows or sends before the target to win a race. A short tail may end the batch before all accounts are reached.
 
 The run log lists any order ID returned by Farabixo. To check an order without submitting anything, run `python -m race_to_open --broker farabi --order-status ID --account 1` from the app's data directory. The lookup uses the specified account's browser profile and reports the broker state and any executed quantity.
 

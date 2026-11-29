@@ -106,7 +106,7 @@ class TestMainWindowTabs(unittest.TestCase):
         self.assertFalse(win.broker_combo.isEnabled())
         self.assertFalse(win.run_panel.run_now_button.isEnabled())
 
-    def test_farabi_enables_run_now_but_not_the_scheduled_run(self):
+    def test_farabi_enables_immediate_and_scheduled_runs(self):
         Path(self.env_path).write_text("BROKER=farabi\n")
         win = MainWindow(env_path=self.env_path)
         self.assertEqual(win.broker_combo.currentData(), "farabi")
@@ -114,8 +114,21 @@ class TestMainWindowTabs(unittest.TestCase):
         self.assertTrue(win.accounts_panel.rows[1].login_button.isEnabled())
         self.assertIn("Portfolio", win.broker_status.text())
         self.assertTrue(win.run_panel.preview_button.isEnabled())
-        self.assertFalse(win.run_panel.run_button.isEnabled())
+        self.assertTrue(win.run_panel.run_button.isEnabled())
         self.assertTrue(win.run_panel.run_now_button.isEnabled())
+
+    def test_farabi_scheduled_run_requires_confirmation(self):
+        Path(self.env_path).write_text("BROKER=farabi\n")
+        win = MainWindow(env_path=self.env_path)
+        orders = [{"symbolIsin": "IRTKMOFD0001", "price": 645139, "quantity": 10}]
+        with mock.patch.object(win.orders_panel, "get_orders", return_value=orders), \
+                mock.patch("gui.main_window.QMessageBox.question", return_value=QMessageBox.StandardButton.Yes) as confirm, \
+                mock.patch("gui.main_window.TradingRunner") as runner:
+            win.run_panel.run_button.click()
+        self.assertIn("Schedule", confirm.call_args.args[2])
+        self.assertEqual(runner.call_args.kwargs["extra_args"], ["--broker", "farabi"])
+        self.assertEqual(runner.call_args.kwargs["farabi_accounts"], 1)
+        self.assertIn("TARGET_OPEN_TIME", runner.call_args.kwargs["timing"])
 
     def test_farabi_run_now_confirms_the_exact_order_and_passes_a_snapshot(self):
         original = "BROKER=farabi\n"

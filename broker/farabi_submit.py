@@ -1,10 +1,12 @@
 """Confirmed Farabixo orders from saved Chromium profiles."""
 import asyncio
+from collections.abc import Callable
 from contextlib import aclosing, asynccontextmanager
 from dataclasses import dataclass
 from enum import StrEnum
 from pathlib import Path
 import re
+import time
 
 from broker.browser import open_login_browser, profile_path
 from broker.registry import FARABI_BROKER, get_broker
@@ -25,6 +27,15 @@ class Submission:
     order_id: str | None = None
     order_state: str | None = None
     executed_quantity: int | None = None
+
+
+@dataclass(frozen=True)
+class Schedule:
+    start: float
+    target: float
+    end: float
+    interval: Callable[[float], float]
+    clock: Callable[[], float] = time.time
 
 
 def prepare_orders(orders: list[dict], num_accounts: int) -> list[dict]:
@@ -53,7 +64,7 @@ def browser_arguments(payload: dict) -> dict:
 # raw response bodies from the browser. A preflight failure never sends a
 # POST, and a failure during/after the POST is never automatically retried.
 BROWSER_SUBMIT = """
-async ({origin, storageKey, migrationUrl, orderUrl, payload, action = "submit", orderId}) => {
+async ({origin, storageKey, migrationUrl, orderUrl, payload, action = "submit", orderId, deadline}) => {
     if (location.origin !== origin) return {outcome: "login_required"};
 
     let session;
@@ -125,6 +136,7 @@ async ({origin, storageKey, migrationUrl, orderUrl, payload, action = "submit", 
         }
     }
     if (action !== "submit") return {outcome: "not_sent"};
+    if (deadline !== undefined && Date.now() >= deadline * 1000) return {outcome: "not_sent"};
 
     try {
         const response = await fetch(orderUrl, {
@@ -192,12 +204,20 @@ async def _evaluate_order_action(page, args: dict) -> Submission:
     )
 
 
-async def submit_on_page(page, payload: dict) -> Submission:
+async def submit_on_page(page, payload: dict, *, deadline: float | None = None) -> Submission:
+    # For scheduled runs do not use the preview's timestamp from setup time.
+    from datetime import UTC, datetime
+
+    if deadline is not None:
+        payload = dict(payload, validityDate=datetime.now(UTC).isoformat(timespec="milliseconds").replace("+00:00", "Z"))
     args = browser_arguments(payload)
+    if deadline is not None:
+        args["deadline"] = deadline
     result = await _evaluate_order_action(page, args)
     # Only transient/transport errors during the read-only check can retry.
     # The browser reports UNKNOWN for any transport failure after POST starts.
-    if result.outcome is Outcome.NOT_SENT and (result.status is None or result.status >= 500):
+    if (result.outcome is Outcome.NOT_SENT and (result.status is None or result.status >= 500)
+            and (deadline is None or time.time() + 0.25 < deadline)):
         await asyncio.sleep(0.25)
         return await _evaluate_order_action(page, args)
     return result
@@ -233,16 +253,30 @@ async def cancel_order(order_id: str, account: int, *, root: Path | None = None)
     return await _run_order_action("cancel", order_id, account, root)
 
 
-async def submit_batch(payloads: list[dict], num_accounts: int, *, root: Path | None = None):
+async def submit_batch(
+    payloads: list[dict], num_accounts: int, *, root: Path | None = None, schedule: Schedule | None = None,
+):
     """Send each confirmed row once per account, using that account's profile."""
     from playwright.async_api import Error
 
+    if schedule:
+        await asyncio.sleep(max(0.0, schedule.start - schedule.clock() - 15))
+    next_send = schedule.target if schedule else 0.0
     for account in range(1, num_accounts + 1):
         row = 1
         try:
             async with open_order_page(account, root) as page:
                 for row, payload in enumerate(payloads, 1):
-                    result = await submit_on_page(page, payload)
+                    if schedule is None:
+                        result = await submit_on_page(page, payload)
+                    else:
+                        await asyncio.sleep(max(0.0, next_send - schedule.clock()))
+                        now = schedule.clock()
+                        if now >= schedule.end:
+                            yield account, row, Submission(Outcome.NOT_SENT)
+                            return
+                        next_send = now + schedule.interval(now)
+                        result = await submit_on_page(page, payload, deadline=schedule.end)
                     yield account, row, result
                     if result.outcome is not Outcome.ACKNOWLEDGED:
                         return

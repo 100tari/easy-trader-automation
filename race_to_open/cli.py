@@ -3,6 +3,7 @@ import argparse
 import asyncio
 from datetime import datetime
 import json
+import math
 import time
 from contextlib import aclosing
 
@@ -15,6 +16,7 @@ from broker.registry import BROKERS, FARABI_BROKER, get_broker
 from race_to_open.config import RunConfig, load_run_environment, read_order_specs, resolve_orders
 from race_to_open.runner import log_run_meta, run_open_window, warm_up_connections
 from race_to_open.scheduling import (
+    compute_send_interval,
     parse_time_today,
     resolve_run_epochs,
     sleep_until,
@@ -39,8 +41,8 @@ async def acquire_tokens(config: RunConfig, horizon_epoch: float) -> list[str]:
     return tokens
 
 
-async def run_farabi_now(env) -> None:
-    from broker.farabi_submit import Outcome, prepare_orders, submit_batch
+async def run_farabi(env, *, scheduled: bool) -> None:
+    from broker.farabi_submit import Outcome, Schedule, prepare_orders, submit_batch
 
     try:
         accounts = int(env.get("BROKER_FARABI_NUM_ACCOUNTS", "1"))
@@ -48,11 +50,42 @@ async def run_farabi_now(env) -> None:
         raise SystemExit("Error: BROKER_FARABI_NUM_ACCOUNTS must be a positive integer.") from None
     try:
         payloads = prepare_orders(read_order_specs(env), accounts)
+        schedule = None
+        if scheduled:
+            cfg = RunConfig.from_env(env, broker_id=FARABI_BROKER)
+            rates = (cfg.safe_rate_per_sec, cfg.base_rate_per_sec, cfg.peak_rate_per_sec)
+            if not all(math.isfinite(rate) and rate > 0 for rate in rates):
+                raise ValueError("Farabi schedule requires finite, positive rates.")
+            if not math.isfinite(cfg.tail_min_seconds) or cfg.tail_min_seconds <= 0:
+                raise ValueError("Farabi schedule requires a finite, positive tail.")
+            if cfg.order_cap < len(payloads) or (cfg.max_sends and cfg.max_sends < len(payloads) * accounts):
+                raise ValueError("The Farabi batch exceeds ORDER_CAP or MAX_SENDS.")
+            # Open on the configured target; unlike the Mofid burst, do not
+            # speculatively submit before market open or duplicate draft rows.
+            ramp, target = resolve_run_epochs(cfg.ramp_start_time, cfg.target_open_time)
+            if ramp > target:
+                raise ValueError("Farabi ramp start must not be after target open.")
+            end = target + cfg.tail_min_seconds
+            if cfg.send_end_time:
+                hard_stop = parse_time_today(cfg.send_end_time, datetime.fromtimestamp(target)).timestamp()
+                if hard_stop <= target:
+                    raise ValueError("Farabi SEND_END_TIME must be after target open.")
+                end = min(end, hard_stop)
+            schedule = Schedule(ramp, target, end, lambda now: max(
+                1.0 / cfg.safe_rate_per_sec,
+                compute_send_interval(
+                    now, ramp, target, base_rate=cfg.base_rate_per_sec,
+                    peak_rate=cfg.peak_rate_per_sec, peak_hold_s=cfg.peak_hold_seconds,
+                    rate_taper_s=cfg.rate_taper_seconds,
+                ),
+            ))
     except ValueError as e:
         raise SystemExit(f"Error: {e}") from None
 
     print(f"Farabi (Farabixo) — {len(payloads)} order(s) per account, {accounts} account(s)")
-    async with aclosing(submit_batch(payloads, accounts)) as results:
+    if schedule:
+        print(f"Scheduled start: {datetime.fromtimestamp(schedule.target).isoformat(sep=' ')}")
+    async with aclosing(submit_batch(payloads, accounts, schedule=schedule)) as results:
         async for account, row, result in results:
             status = f" (HTTP {result.status})" if result.status is not None else ""
             label = f"Farabi account #{account}, order #{row}"
@@ -139,9 +172,7 @@ async def main(argv: list[str] | None = None) -> None:
             print(json.dumps(payload, ensure_ascii=False))
         return
     if broker.id == FARABI_BROKER:
-        if not args.now:
-            raise SystemExit("Error: Farabi does not support scheduled runs. Use --now or --preview.")
-        await run_farabi_now(env)
+        await run_farabi(env, scheduled=not args.now)
         return
     if not broker.supports_live_orders:
         raise SystemExit(f"Error: {broker.name} live ordering is not verified. Use --preview.")

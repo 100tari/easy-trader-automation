@@ -27,6 +27,10 @@ class Broker:
     def supports_run_now(self) -> bool:
         return self.supports_live_orders or self.id == FARABI_BROKER
 
+    @property
+    def supports_scheduled_run(self) -> bool:
+        return self.supports_run_now
+
     def resolve_order_url(self, legacy_url: str | None) -> str:
         """The existing URL override belongs only to the Mofid integration."""
         return legacy_url if self.id == DEFAULT_BROKER and legacy_url is not None else self.order_url

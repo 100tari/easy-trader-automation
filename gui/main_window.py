@@ -221,7 +221,8 @@ class MainWindow(QMainWindow):
         self.accounts_panel.setVisible(self._broker is not None)
         self._reload_account_rows()
         self.run_panel.set_broker_availability(
-            live=live, run_now=self._broker is not None and self._broker.supports_run_now,
+            live=self._broker is not None and self._broker.supports_scheduled_run,
+            run_now=self._broker is not None and self._broker.supports_run_now,
             preview=self._broker is not None,
         )
         self.queue_watch_panel.set_broker(self._broker.id if self._broker else None)
@@ -433,36 +434,16 @@ class MainWindow(QMainWindow):
             QTimer.singleShot(0, self.close)
 
     def _on_run_clicked(self) -> None:
+        if self._broker is not None and self._broker.id == FARABI_BROKER:
+            self._confirm_farabi_run(now=False)
+            return
         self._launch_runner()  # scheduled run, no separate confirm screen
 
     def _on_run_now_clicked(self) -> None:
         if self._broker is None or not self._broker.supports_run_now or self._login_workers:
             return
         if self._broker.id == FARABI_BROKER:
-            from broker.farabi_submit import prepare_orders
-
-            orders = self.orders_panel.get_orders()
-            num_accounts = self._num_accounts
-            try:
-                payloads = prepare_orders(orders, num_accounts)
-            except ValueError as e:
-                QMessageBox.warning(self, "Cannot run Farabi", str(e))
-                return
-            accounts = "account #1" if num_accounts == 1 else f"accounts #1–#{num_accounts}"
-            details = "\n".join(
-                f"{'BUY' if p['orderSide'] == 1 else 'SELL'} {p['instrumentIdentification']}: "
-                f"{p['quantity']} @ {p['price']} rials" for p in payloads
-            )
-            confirm = QMessageBox.question(
-                self, "Run Now — Farabi",
-                f"Send these orders to Farabi {accounts} ({len(payloads) * num_accounts} total)?\n\n"
-                f"{details}\n\n"
-                "If the result is unclear, check the Farabixo portal before trying again.",
-                QMessageBox.StandardButton.Yes | QMessageBox.StandardButton.No,
-                QMessageBox.StandardButton.No,
-            )
-            if confirm == QMessageBox.StandardButton.Yes and not self._login_workers:
-                self._launch_runner(extra_args=["--now"], farabi_batch=(dump_orders(orders), num_accounts))
+            self._confirm_farabi_run(now=True)
             return
         confirm = QMessageBox.question(
             self, "Run Now",
@@ -472,6 +453,42 @@ class MainWindow(QMainWindow):
             return
         self._launch_runner(extra_args=["--now"])
 
+    def _confirm_farabi_run(self, *, now: bool) -> None:
+        from broker.farabi_submit import prepare_orders
+
+        if self._login_workers:
+            return
+        orders = self.orders_panel.get_orders()
+        num_accounts = self._num_accounts
+        timing = None if now else self.run_panel.get_timing_config()
+        try:
+            payloads = prepare_orders(orders, num_accounts)
+            if timing and (errors := validate_timing(timing)):
+                raise ValueError("\n".join(errors))
+        except ValueError as e:
+            QMessageBox.warning(self, "Cannot run Farabi", str(e))
+            return
+        accounts = "account #1" if num_accounts == 1 else f"accounts #1–#{num_accounts}"
+        details = "\n".join(
+            f"{'BUY' if p['orderSide'] == 1 else 'SELL'} {p['instrumentIdentification']}: "
+            f"{p['quantity']} @ {p['price']} rials" for p in payloads
+        )
+        action = "Send" if now else f"Schedule at {timing['TARGET_OPEN_TIME']} local time:"
+        confirm = QMessageBox.question(
+            self, "Run Farabi",
+            f"{action} these orders to Farabi {accounts} ({len(payloads) * num_accounts} total)?\n\n"
+            f"{details}\n\n"
+            "If the result is unclear, check the Farabixo portal before trying again.",
+            QMessageBox.StandardButton.Yes | QMessageBox.StandardButton.No,
+            QMessageBox.StandardButton.No,
+        )
+        if confirm != QMessageBox.StandardButton.Yes or self._login_workers:
+            return
+        self._launch_runner(
+            extra_args=["--now"] if now else [],
+            farabi_batch=(dump_orders(orders), num_accounts), farabi_timing=timing,
+        )
+
     def _on_preview_clicked(self) -> None:
         self._launch_runner(extra_args=["--preview"])
 
@@ -479,7 +496,10 @@ class MainWindow(QMainWindow):
         if self._runner is not None:
             self._runner.stop()
 
-    def _launch_runner(self, extra_args: list | None = None, *, farabi_batch: tuple[str, int] | None = None) -> None:
+    def _launch_runner(
+        self, extra_args: list | None = None, *, farabi_batch: tuple[str, int] | None = None,
+        farabi_timing: dict[str, str] | None = None,
+    ) -> None:
         if self._runner is not None and self._runner.is_running():
             return  # a second process would double-submit real orders
         extra_args = extra_args or []
@@ -487,9 +507,10 @@ class MainWindow(QMainWindow):
         if self._broker is None:
             return
         if farabi_batch is not None:
-            if self._broker.id == FARABI_BROKER and extra_args == ["--now"]:
+            if self._broker.id == FARABI_BROKER and (extra_args == ["--now"] or farabi_timing is not None):
                 orders, accounts = farabi_batch
-                self._start_runner(extra_args, orders, farabi_accounts=accounts)
+                options = {"timing": farabi_timing} if farabi_timing is not None else {}
+                self._start_runner(extra_args, orders, farabi_accounts=accounts, **options)
             return
         if not preview and not self._broker.supports_live_orders:
             return
