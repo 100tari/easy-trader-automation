@@ -1,4 +1,5 @@
-"""One confirmed Farabixo order from the saved Chromium profile; no retries."""
+"""Confirmed Farabixo orders from saved Chromium profiles."""
+from contextlib import aclosing, asynccontextmanager
 from dataclasses import dataclass
 from enum import StrEnum
 from pathlib import Path
@@ -21,12 +22,15 @@ class Submission:
     status: int | None = None
 
 
-def prepare_order(orders: list[dict], num_accounts: int) -> dict:
-    if num_accounts != 1:
-        raise ValueError("Farabi Run Now requires exactly one account (account #1).")
-    if len(orders) != 1:
-        raise ValueError("Farabi Run Now requires exactly one order.")
-    return get_broker(FARABI_BROKER).preview_payload(orders[0])
+def prepare_orders(orders: list[dict], num_accounts: int) -> list[dict]:
+    if num_accounts < 1:
+        raise ValueError("Farabi requires a positive account count.")
+    if not orders:
+        raise ValueError("Farabi requires at least one order.")
+    if len(orders) * num_accounts > 20:
+        raise ValueError("Farabi supports at most 20 total orders per run.")
+    broker = get_broker(FARABI_BROKER)
+    return [broker.preview_payload(order) for order in orders]
 
 
 def browser_arguments(payload: dict) -> dict:
@@ -100,23 +104,25 @@ async ({origin, storageKey, migrationUrl, orderUrl, payload}) => {
 """
 
 
-async def submit_once(payload: dict, *, root: Path | None = None) -> Submission:
-    """Call the Farabixo gateway once after checking the saved session."""
+@asynccontextmanager
+async def open_order_page(account: int, root: Path | None):
+    broker = get_broker(FARABI_BROKER)
+    profile = profile_path(broker.id, account, Path.cwd() if root is None else root)
+    async with open_login_browser(profile) as context:
+        page = context.pages[0] if context.pages else await context.new_page()
+        await page.goto(broker.portal_url, wait_until="domcontentloaded", timeout=15_000)
+        yield page
+
+
+async def submit_on_page(page, payload: dict) -> Submission:
     from playwright.async_api import Error
 
-    broker = get_broker(FARABI_BROKER)
-    profile = profile_path(broker.id, 1, Path.cwd() if root is None else root)
-    evaluating = False
     try:
-        async with open_login_browser(profile) as context:
-            page = context.pages[0] if context.pages else await context.new_page()
-            await page.goto(broker.portal_url, wait_until="domcontentloaded", timeout=15_000)
-            evaluating = True
-            result = await page.evaluate(BROWSER_SUBMIT, browser_arguments(payload))
-    except (Error, OSError):
+        result = await page.evaluate(BROWSER_SUBMIT, browser_arguments(payload))
+    except Error:
         # A closed browser can interrupt evaluation after the gateway has
         # received the request. Do not assume a failure means no order.
-        return Submission(Outcome.UNKNOWN if evaluating else Outcome.NOT_SENT)
+        return Submission(Outcome.UNKNOWN)
 
     if not isinstance(result, dict):
         return Submission(Outcome.UNKNOWN)
@@ -126,3 +132,28 @@ async def submit_once(payload: dict, *, root: Path | None = None) -> Submission:
         return Submission(Outcome.UNKNOWN)
     status = result.get("status")
     return Submission(outcome, status if type(status) is int and 100 <= status <= 599 else None)
+
+
+async def submit_batch(payloads: list[dict], num_accounts: int, *, root: Path | None = None):
+    """Send each confirmed row once per account, using that account's profile."""
+    from playwright.async_api import Error
+
+    for account in range(1, num_accounts + 1):
+        row = 1
+        try:
+            async with open_order_page(account, root) as page:
+                for row, payload in enumerate(payloads, 1):
+                    result = await submit_on_page(page, payload)
+                    yield account, row, result
+                    if result.outcome is not Outcome.ACKNOWLEDGED:
+                        return
+        except (Error, OSError):
+            yield account, row, Submission(Outcome.NOT_SENT)
+            return
+
+
+async def submit_once(payload: dict, *, root: Path | None = None) -> Submission:
+    """Submit one order from account #1."""
+    async with aclosing(submit_batch([payload], 1, root=root)) as results:
+        _, _, result = await anext(results)
+        return result

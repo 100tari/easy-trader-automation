@@ -62,6 +62,21 @@ class TestChildProcessEnv(unittest.TestCase):
 
 
 class TestTradingRunnerUtf8(unittest.TestCase):
+    def test_farabi_child_uses_confirmed_account_count_not_inherited_value(self):
+        with tempfile.TemporaryDirectory() as td:
+            script = Path(td, "child.py")
+            script.write_text('import os\nprint(os.environ["BROKER_FARABI_NUM_ACCOUNTS"])\n')
+            runner = TradingRunner(script_path=str(script), farabi_accounts=2)
+            lines, done = [], []
+            runner.log_line.connect(lines.append)
+            runner.finished.connect(done.append)
+            from unittest import mock
+            with mock.patch.dict(os.environ, {"BROKER_FARABI_NUM_ACCOUNTS": "9"}):
+                runner.start()
+                _pump_until(lambda: bool(done))
+            self.assertEqual(done, [0])
+            self.assertEqual(lines, ["2"])
+
     def test_preview_passes_draft_orders_without_tailing_trade_logs(self):
         with tempfile.TemporaryDirectory() as td:
             script = Path(td, "child.py")

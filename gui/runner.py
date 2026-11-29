@@ -18,7 +18,7 @@ class TradingRunner(QObject):
     def __init__(self, python_bin: str | None = None,
                  script_path: str | None = None,
                  extra_args: list | None = None, parent=None, *,
-                 draft_orders: str | None = None):
+                 draft_orders: str | None = None, farabi_accounts: int | None = None):
         super().__init__(parent)
         # sys.executable is the interpreter running the GUI (the venv's, in a
         # source checkout) or the frozen exe itself; see gui.paths.
@@ -26,6 +26,7 @@ class TradingRunner(QObject):
         self.script_path = script_path or TRADING_MODULE
         self.extra_args = extra_args or []
         self._draft_orders = draft_orders
+        self._farabi_accounts = farabi_accounts
         self._process = QProcess(self)
         self._process.readyReadStandardOutput.connect(self._on_stdout)
         self._process.readyReadStandardError.connect(self._on_stderr)
@@ -53,6 +54,8 @@ class TradingRunner(QObject):
             env.insert(key, value)
         if self._draft_orders is not None:
             env.insert("ORDERS_TO_PLACE", self._draft_orders)
+        if self._farabi_accounts is not None:
+            env.insert("BROKER_FARABI_NUM_ACCOUNTS", str(self._farabi_accounts))
         self._process.setProcessEnvironment(env)
         self._process.start(program, args)
         if self._log_path is not None:

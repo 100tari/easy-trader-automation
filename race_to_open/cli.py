@@ -4,6 +4,7 @@ import asyncio
 from datetime import datetime
 import json
 import time
+from contextlib import aclosing
 
 import aiohttp
 
@@ -39,31 +40,34 @@ async def acquire_tokens(config: RunConfig, horizon_epoch: float) -> list[str]:
 
 
 async def run_farabi_now(env) -> None:
-    from broker.farabi_submit import Outcome, prepare_order, submit_once
+    from broker.farabi_submit import Outcome, prepare_orders, submit_batch
 
     try:
         accounts = int(env.get("BROKER_FARABI_NUM_ACCOUNTS", "1"))
     except ValueError:
-        raise SystemExit("Error: BROKER_FARABI_NUM_ACCOUNTS must be 1 for Run Now.") from None
+        raise SystemExit("Error: BROKER_FARABI_NUM_ACCOUNTS must be a positive integer.") from None
     try:
-        payload = prepare_order(read_order_specs(env), accounts)
+        payloads = prepare_orders(read_order_specs(env), accounts)
     except ValueError as e:
         raise SystemExit(f"Error: {e}") from None
 
-    side = "buy" if payload["orderSide"] == 1 else "sell"
-    print(f"Farabi (Farabixo) — checking account #1 before one {side} order")
-    result = await submit_once(payload)
-    status = f" (HTTP {result.status})" if result.status is not None else ""
-    if result.outcome is Outcome.ACKNOWLEDGED:
-        print("Farabixo acknowledged the order. Check the portal for its current status.")
-    elif result.outcome is Outcome.LOGIN_REQUIRED:
-        raise SystemExit("Farabi: nothing sent. Log in to account #1 in the app and try again.")
-    elif result.outcome is Outcome.NOT_SENT:
-        raise SystemExit(f"Farabi: nothing sent. Could not open the session or check the account{status}.")
-    elif result.outcome is Outcome.REJECTED:
-        raise SystemExit(f"Farabixo rejected the request{status}. No retry was sent.")
-    else:
-        raise SystemExit(f"Farabi: order status unknown{status}. Check the portal before retrying.")
+    print(f"Farabi (Farabixo) — {len(payloads)} order(s) per account, {accounts} account(s)")
+    async with aclosing(submit_batch(payloads, accounts)) as results:
+        async for account, row, result in results:
+            status = f" (HTTP {result.status})" if result.status is not None else ""
+            label = f"Farabi account #{account}, order #{row}"
+            if result.outcome is Outcome.ACKNOWLEDGED:
+                print(f"{label}: acknowledged. Check the portal for its current status.")
+                continue
+            if result.outcome is Outcome.LOGIN_REQUIRED:
+                detail = "not sent; log in to this account in the app."
+            elif result.outcome is Outcome.NOT_SENT:
+                detail = f"not sent; could not open the session or check the account{status}."
+            elif result.outcome is Outcome.REJECTED:
+                detail = f"rejected{status}."
+            else:
+                detail = f"status unknown{status}; check the portal before retrying."
+            raise SystemExit(f"{label}: {detail} Remaining orders were not sent.")
 
 
 async def main(argv: list[str] | None = None) -> None:
@@ -73,7 +77,7 @@ async def main(argv: list[str] | None = None) -> None:
     mode.add_argument(
         "--now",
         action="store_true",
-        help="Submit immediately (one order for Farabi) without waiting for start time.",
+        help="Submit immediately without waiting for start time.",
     )
     mode.add_argument("--preview", action="store_true", help="Print request bodies without login or network access.")
     args = parser.parse_args(argv)

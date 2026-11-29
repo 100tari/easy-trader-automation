@@ -23,14 +23,16 @@ class TestFarabiDispatch(unittest.IsolatedAsyncioTestCase):
         with mock.patch.dict(os.environ, env, clear=True), mock.patch("race_to_open.config.load_env"), \
                 mock.patch.object(cli, "acquire_tokens") as mofid, \
                 mock.patch.object(cli, "run_open_window") as burst, \
-                mock.patch("broker.farabi_submit.submit_once", new_callable=mock.AsyncMock) as submit, \
+                mock.patch("broker.farabi_submit.submit_batch") as submit, \
                 contextlib.redirect_stdout(output):
-            submit.return_value = Submission(Outcome.ACKNOWLEDGED, 200)
+            async def results():
+                yield 1, 1, Submission(Outcome.ACKNOWLEDGED, 200)
+            submit.return_value = results()
             await cli.main(["--now"])
         mofid.assert_not_called()
         burst.assert_not_called()
-        submit.assert_awaited_once()
-        self.assertEqual(submit.await_args.args[0]["instrumentIdentification"], ORDER["symbolIsin"])
+        submit.assert_called_once()
+        self.assertEqual(submit.call_args.args[0][0]["instrumentIdentification"], ORDER["symbolIsin"])
         self.assertIn("acknowledged", output.getvalue().lower())
 
     async def test_farabi_scheduled_run_remains_unavailable(self):
@@ -39,27 +41,48 @@ class TestFarabiDispatch(unittest.IsolatedAsyncioTestCase):
                 await cli.main(["--broker", "farabi"])
         mofid.assert_not_called()
 
-    def test_immediate_order_requires_one_account_and_one_order(self):
-        from broker.farabi_submit import prepare_order
+    def test_batch_limits_are_validated_before_opening_any_browser(self):
+        from broker.farabi_submit import prepare_orders
 
         for orders, accounts, message in (
-            ([ORDER], 2, "one account"),
-            ([ORDER, ORDER], 1, "one order"),
+            ([ORDER], 0, "positive"),
+            ([], 1, "at least one order"),
+            ([ORDER] * 30, 2, "at most"),
         ):
             with self.subTest(message=message), self.assertRaisesRegex(ValueError, message):
-                prepare_order(orders, accounts)
+                prepare_orders(orders, accounts)
 
     def test_live_sell_uses_the_same_portal_order_shape_as_the_preview(self):
-        from broker.farabi_submit import prepare_order
+        from broker.farabi_submit import prepare_orders
 
-        payload = prepare_order([dict(ORDER, side="sell")], 1)
+        payload = prepare_orders([dict(ORDER, side="sell")], 1)[0]
         self.assertEqual(payload["orderSide"], 2)
         self.assertIs(payload["validateAssetOnSell"], False)
 
 
 class TestFarabiBrowser(unittest.IsolatedAsyncioTestCase):
+    async def test_batch_uses_each_account_profile_once_and_stops_on_unknown(self):
+        from broker.farabi_submit import Outcome, Submission, prepare_orders, submit_batch
+
+        opened = []
+
+        @contextlib.asynccontextmanager
+        async def browser(account, _root):
+            opened.append(account)
+            yield account
+
+        verdicts = [Submission(Outcome.ACKNOWLEDGED)] * 2 + [Submission(Outcome.UNKNOWN)]
+        with mock.patch("broker.farabi_submit.open_order_page", browser), \
+                mock.patch("broker.farabi_submit.submit_on_page", side_effect=verdicts) as send:
+            payloads = prepare_orders([ORDER, dict(ORDER, side="sell")], 2)
+            results = [r async for r in submit_batch(payloads, 2)]
+        self.assertEqual(opened, [1, 2])
+        self.assertEqual([(account, row) for account, row, _ in results], [(1, 1), (1, 2), (2, 1)])
+        self.assertEqual([(c.args[0], c.args[1]["orderSide"]) for c in send.await_args_list],
+                         [(1, 1), (1, 2), (2, 1)])
+
     async def test_ambiguous_order_response_is_not_retried(self):
-        from broker.farabi_submit import Outcome, prepare_order, submit_once
+        from broker.farabi_submit import Outcome, prepare_orders, submit_once
 
         page = SimpleNamespace(
             goto=mock.AsyncMock(),
@@ -73,7 +96,7 @@ class TestFarabiBrowser(unittest.IsolatedAsyncioTestCase):
             yield SimpleNamespace(pages=[page])
 
         with mock.patch("broker.farabi_submit.open_login_browser", browser):
-            result = await submit_once(prepare_order([ORDER], 1), root=Path("/data"))
+            result = await submit_once(prepare_orders([ORDER], 1)[0], root=Path("/data"))
         self.assertEqual(opened, [Path("/data/.playwright_session_farabi_1")])
         self.assertEqual(page.goto.await_args.args[0], "https://farabixo.irfarabi.com/")
         page.evaluate.assert_awaited_once()
@@ -83,7 +106,7 @@ class TestFarabiBrowser(unittest.IsolatedAsyncioTestCase):
 @unittest.skipUnless(shutil.which("node"), "Node.js is optional for testing the browser function")
 class TestBrowserFunction(unittest.TestCase):
     def _execute(self, responses, *, expires_in=120, origin="https://farabixo.irfarabi.com"):
-        from broker.farabi_submit import BROWSER_SUBMIT, browser_arguments, prepare_order
+        from broker.farabi_submit import BROWSER_SUBMIT, browser_arguments, prepare_orders
 
         harness = """
 const input = JSON.parse(require('node:fs').readFileSync(0, 'utf8'));
@@ -106,7 +129,7 @@ globalThis.fetch = async (url, options) => {
         check = subprocess.run(
             ["node", "-e", harness], text=True, capture_output=True, timeout=10, check=True,
             input=json.dumps({
-                "script": BROWSER_SUBMIT, "args": browser_arguments(prepare_order([ORDER], 1)),
+                "script": BROWSER_SUBMIT, "args": browser_arguments(prepare_orders([ORDER], 1)[0]),
                 "responses": responses, "expires_in": expires_in, "origin": origin,
             }),
         )

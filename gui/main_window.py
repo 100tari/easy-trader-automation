@@ -234,7 +234,7 @@ class MainWindow(QMainWindow):
         elif self._broker.id == "alvand":
             self.broker_status.setText("Live ordering disabled. Open Account Info in the portal to confirm login.")
         elif self._broker.id == FARABI_BROKER:
-            self.broker_status.setText("Run Now: one order. Open Portfolio in the portal if login stays pending.")
+            self.broker_status.setText("Open Portfolio in the portal if login stays pending.")
         elif self._broker.id == "danayan":
             self.broker_status.setText("Live ordering disabled. Open Portfolio in the portal if login stays pending.")
         else:
@@ -439,27 +439,30 @@ class MainWindow(QMainWindow):
         if self._broker is None or not self._broker.supports_run_now or self._login_workers:
             return
         if self._broker.id == FARABI_BROKER:
-            from broker.farabi_submit import prepare_order
+            from broker.farabi_submit import prepare_orders
 
             orders = self.orders_panel.get_orders()
+            num_accounts = self._num_accounts
             try:
-                payload = prepare_order(orders, self._num_accounts)
+                payloads = prepare_orders(orders, num_accounts)
             except ValueError as e:
                 QMessageBox.warning(self, "Cannot run Farabi", str(e))
                 return
-            side = "BUY" if payload["orderSide"] == 1 else "SELL"
+            accounts = "account #1" if num_accounts == 1 else f"accounts #1–#{num_accounts}"
+            details = "\n".join(
+                f"{'BUY' if p['orderSide'] == 1 else 'SELL'} {p['instrumentIdentification']}: "
+                f"{p['quantity']} @ {p['price']} rials" for p in payloads
+            )
             confirm = QMessageBox.question(
                 self, "Run Now — Farabi",
-                f"Send one {side} to Farabi account #1?\n\n"
-                f"ISIN: {payload['instrumentIdentification']}\n"
-                f"Quantity: {payload['quantity']}\n"
-                f"Price: {payload['price']} rials\n\n"
+                f"Send these orders to Farabi {accounts} ({len(payloads) * num_accounts} total)?\n\n"
+                f"{details}\n\n"
                 "If the result is unclear, check the Farabixo portal before trying again.",
                 QMessageBox.StandardButton.Yes | QMessageBox.StandardButton.No,
                 QMessageBox.StandardButton.No,
             )
             if confirm == QMessageBox.StandardButton.Yes and not self._login_workers:
-                self._launch_runner(extra_args=["--now"], confirmed_orders=dump_orders(orders))
+                self._launch_runner(extra_args=["--now"], farabi_batch=(dump_orders(orders), num_accounts))
             return
         confirm = QMessageBox.question(
             self, "Run Now",
@@ -476,16 +479,17 @@ class MainWindow(QMainWindow):
         if self._runner is not None:
             self._runner.stop()
 
-    def _launch_runner(self, extra_args: list | None = None, *, confirmed_orders: str | None = None) -> None:
+    def _launch_runner(self, extra_args: list | None = None, *, farabi_batch: tuple[str, int] | None = None) -> None:
         if self._runner is not None and self._runner.is_running():
             return  # a second process would double-submit real orders
         extra_args = extra_args or []
         preview = "--preview" in extra_args
         if self._broker is None:
             return
-        if confirmed_orders is not None:
+        if farabi_batch is not None:
             if self._broker.id == FARABI_BROKER and extra_args == ["--now"]:
-                self._start_runner(extra_args, confirmed_orders)
+                orders, accounts = farabi_batch
+                self._start_runner(extra_args, orders, farabi_accounts=accounts)
             return
         if not preview and not self._broker.supports_live_orders:
             return
@@ -501,11 +505,11 @@ class MainWindow(QMainWindow):
             os.makedirs("logs", exist_ok=True)
         self._start_runner(extra_args, dump_orders(orders) if preview else None)
 
-    def _start_runner(self, extra_args: list, draft_orders: str | None) -> None:
+    def _start_runner(self, extra_args: list, draft_orders: str | None, **runner_options) -> None:
         self.run_panel.clear_log()  # avoid stale output from a prior run looking current
         self._runner = TradingRunner(
             extra_args=["--broker", self._broker.id, *extra_args], parent=self,
-            draft_orders=draft_orders,
+            draft_orders=draft_orders, **runner_options,
         )
         self.run_panel.attach_runner(self._runner)
         self._runner.finished.connect(self._update_broker_lock)

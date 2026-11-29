@@ -130,6 +130,7 @@ class TestMainWindowTabs(unittest.TestCase):
             self.assertIn(detail, confirm.call_args.args[2])
         runner.assert_called_once_with(
             extra_args=["--broker", "farabi", "--now"], parent=win, draft_orders=json.dumps(orders),
+            farabi_accounts=1,
         )
         runner.return_value.start.assert_called_once()
         self.assertEqual(Path(self.env_path).read_text(), original)
@@ -148,6 +149,21 @@ class TestMainWindowTabs(unittest.TestCase):
                 mock.patch("gui.main_window.TradingRunner") as runner, \
                 mock.patch("gui.main_window.os.makedirs"):
             win.run_panel.run_now_button.click()
+        runner.assert_not_called()
+
+    def test_farabi_confirmation_shows_number_of_accounts_and_total_orders(self):
+        Path(self.env_path).write_text("BROKER=farabi\nBROKER_FARABI_NUM_ACCOUNTS=2\n")
+        win = MainWindow(env_path=self.env_path)
+        with mock.patch.object(win.orders_panel, "get_orders", return_value=[
+            {"symbolIsin": "IRTKMOFD0001", "price": 645139, "quantity": 10},
+            {"symbolIsin": "IRTKMOFD0002", "price": 730000, "quantity": 20, "side": "sell"},
+        ]), mock.patch("gui.main_window.QMessageBox.question", return_value=QMessageBox.StandardButton.No) as confirm, \
+                mock.patch("gui.main_window.QMessageBox.warning"), mock.patch("gui.main_window.TradingRunner") as runner:
+            win.run_panel.run_now_button.click()
+        text = confirm.call_args.args[2]
+        self.assertIn("accounts #1–#2", text)
+        self.assertIn("4 total", text)
+        self.assertIn("IRTKMOFD0002", text)
         runner.assert_not_called()
 
     def test_unknown_configured_broker_does_not_enable_mofid(self):

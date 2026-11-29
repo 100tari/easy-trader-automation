@@ -161,15 +161,15 @@ Select a broker from the desktop app's **Broker** dropdown. The selection is sav
 | Ordibehesht | `ordibehesht` | Browser login without automatic verification, offline preview |
 | Alvand | `alvand` | Browser login with an account check, offline preview |
 | Bidar Trader | `bidar` | Browser login with an account check, offline buy preview |
-| Farabi (Farabixo) | `farabi` | Browser login, **Run Now** for one buy or sell, offline previews |
+| Farabi (Farabixo) | `farabi` | Browser login, **Run Now** for buys and sells across accounts, offline previews |
 
 Scheduled and rate-shaped runs remain Mofid-only. Farabi supports the separate **Run Now** flow below. The app never falls back to Mofid when another broker is selected. An unknown configured broker must be corrected before proceeding.
 
 ### Farabi Run Now
 
-Log in to Farabi account #1 in the desktop app, add one buy or sell with an explicit ISIN, whole-rial price, and quantity, then click **Run Now**. Confirm the account, side, ISIN, quantity, and price. The app uses that account's saved Chromium profile, checks the session, and submits at most one regular order. The CLI equivalent, `python -m race_to_open --broker farabi --now`, submits a live order from the configured draft; use `--preview` to check it without submitting.
+Log in to the configured Farabi accounts in the desktop app, add buys or sells with explicit ISINs, whole-rial prices, and quantities, then click **Run Now**. The confirmation shows the accounts, every order, and the total number of submissions. Each draft row is sent once for each configured Farabi account, using its own saved Chromium profile. The CLI equivalent, `python -m race_to_open --broker farabi --now`, submits live orders from the configured draft; use `--preview` to check it without submitting.
 
-This flow requires exactly one Farabi account and one order. It does not use the burst scheduler or retry automatically. If the result is unclear or the run is interrupted, check the Farabixo portal before trying again. Stopping the app does not cancel an order the broker has received.
+This flow is sequential and allows up to 20 total submissions per run. It stops at the first order that is not clearly acknowledged. If the result is unclear or the run is interrupted, check the Farabixo portal before trying again: earlier orders may already have been received. Stopping the app does not cancel those orders.
 
 ### Offline Log Calibration (`tools/analyze_logs.py`)
 After a trading session, summarize acceptance offset, RTT distribution, and unclassified responses:
