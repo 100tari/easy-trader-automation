@@ -171,6 +171,8 @@ Log in to the configured Farabi accounts in the desktop app, add buys or sells w
 
 This flow is sequential and allows up to 20 total submissions per run. It stops at the first order that is not clearly acknowledged. If the result is unclear or the run is interrupted, check the Farabixo portal before trying again: earlier orders may already have been received. Stopping the app does not cancel those orders.
 
+A transient failure in the read-only account check is retried once before sending. The app never retries a rejected or ambiguous order POST.
+
 The run log lists any order ID returned by Farabixo. To check an order without submitting anything, run `python -m race_to_open --broker farabi --order-status ID --account 1` from the app's data directory. The lookup uses the specified account's browser profile and reports the broker state and any executed quantity.
 
 To request cancellation of a specific open order, use `python -m race_to_open --broker farabi --cancel-order ID --account 1 --confirm-cancel`. The app reads the order first and submits cancellation only if the ID matches and the order is in a recognized open state. Acknowledgement is not confirmation of cancellation; check the order status afterwards.

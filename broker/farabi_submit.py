@@ -1,4 +1,5 @@
 """Confirmed Farabixo orders from saved Chromium profiles."""
+import asyncio
 from contextlib import aclosing, asynccontextmanager
 from dataclasses import dataclass
 from enum import StrEnum
@@ -192,7 +193,14 @@ async def _evaluate_order_action(page, args: dict) -> Submission:
 
 
 async def submit_on_page(page, payload: dict) -> Submission:
-    return await _evaluate_order_action(page, browser_arguments(payload))
+    args = browser_arguments(payload)
+    result = await _evaluate_order_action(page, args)
+    # Only transient/transport errors during the read-only check can retry.
+    # The browser reports UNKNOWN for any transport failure after POST starts.
+    if result.outcome is Outcome.NOT_SENT and (result.status is None or result.status >= 500):
+        await asyncio.sleep(0.25)
+        return await _evaluate_order_action(page, args)
+    return result
 
 
 async def status_on_page(page, order_id: str) -> Submission:

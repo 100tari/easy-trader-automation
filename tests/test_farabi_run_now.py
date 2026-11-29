@@ -82,6 +82,17 @@ class TestFarabiDispatch(unittest.IsolatedAsyncioTestCase):
 
 
 class TestFarabiBrowser(unittest.IsolatedAsyncioTestCase):
+    async def test_retry_is_bounded_and_only_for_pre_submit_failures(self):
+        from broker.farabi_submit import Outcome, Submission, submit_on_page
+
+        for outcome, attempts in ((Outcome.NOT_SENT, 2), (Outcome.UNKNOWN, 1), (Outcome.REJECTED, 1)):
+            with self.subTest(outcome=outcome), \
+                    mock.patch("broker.farabi_submit._evaluate_order_action", return_value=Submission(outcome)) as evaluate, \
+                    mock.patch("broker.farabi_submit.asyncio.sleep", new_callable=mock.AsyncMock):
+                result = await submit_on_page(mock.Mock(), {})
+                self.assertEqual(result.outcome, outcome)
+                self.assertEqual(evaluate.await_count, attempts)
+
     async def test_batch_uses_each_account_profile_once_and_stops_on_unknown(self):
         from broker.farabi_submit import Outcome, Submission, prepare_orders, submit_batch
 
