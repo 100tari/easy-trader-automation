@@ -1,12 +1,9 @@
-import datetime
 from PyQt6.QtCore import pyqtSignal
 from PyQt6.QtWidgets import QWidget, QVBoxLayout, QHBoxLayout, QLabel, QPushButton, QScrollArea
 
-from broker.auth import is_token_valid, get_token_expiry
-
 
 class AccountRow(QWidget):
-    def __init__(self, account_idx: int, token: str, parent=None):
+    def __init__(self, account_idx: int, valid: bool, detail: str, parent=None):
         super().__init__(parent)
         self.account_idx = account_idx
 
@@ -21,21 +18,13 @@ class AccountRow(QWidget):
         layout.addWidget(self.detail_label, stretch=1)
         layout.addWidget(self.login_button)
 
-        self.set_status(token)
+        self.set_status(valid, detail)
 
-    def set_status(self, token: str) -> None:
-        if token and is_token_valid(token):
-            exp = get_token_expiry(token)
-            self.status_label.setProperty("role", "status-ok")
-            detail = "valid"
-            if exp:
-                detail = f"valid until {datetime.datetime.fromtimestamp(exp).strftime('%H:%M')}"
-            self.detail_label.setText(f"Account #{self.account_idx} — {detail}")
-        else:
-            self.status_label.setProperty("role", "status-fail")
-            self.detail_label.setText(f"Account #{self.account_idx} — needs login")
+    def set_status(self, valid: bool, detail: str) -> None:
+        self.status_label.setProperty("role", "status-ok" if valid else "status-fail")
         self.status_label.style().unpolish(self.status_label)
         self.status_label.style().polish(self.status_label)
+        self.detail_label.setText(f"Account #{self.account_idx} — {detail}")
 
 
 class AccountsPanel(QWidget):
@@ -43,7 +32,7 @@ class AccountsPanel(QWidget):
     add_account_requested = pyqtSignal()
     remove_account_requested = pyqtSignal()
 
-    def __init__(self, num_accounts: int, env: dict, parent=None):
+    def __init__(self, parent=None):
         super().__init__(parent)
         self.rows: dict[int, AccountRow] = {}
 
@@ -56,10 +45,6 @@ class AccountsPanel(QWidget):
         scroll.setWidgetResizable(True)
         list_widget = QWidget()
         self.list_layout = QVBoxLayout(list_widget)
-
-        for i in range(1, num_accounts + 1):
-            token = env.get(f"EASYTRADER_BEARER_TOKEN_{i}", "")
-            self._insert_row(i, token)
 
         self.list_layout.addStretch(1)
         scroll.setWidget(list_widget)
@@ -74,16 +59,21 @@ class AccountsPanel(QWidget):
         button_row.addWidget(self.remove_account_button)
         outer.addLayout(button_row)
 
-    def _insert_row(self, account_idx: int, token: str = "") -> None:
-        row = AccountRow(account_idx, token)
+    def replace_rows(self, statuses: list[tuple[bool, str]]) -> None:
+        for row in self.rows.values():
+            self.list_layout.removeWidget(row)
+            row.deleteLater()
+        self.rows.clear()
+        for account_idx, (valid, detail) in enumerate(statuses, 1):
+            self.add_row(account_idx, valid, detail)
+
+    def add_row(self, account_idx: int, valid: bool = False, detail: str = "needs login") -> None:
+        row = AccountRow(account_idx, valid, detail)
         row.login_button.clicked.connect(lambda _, idx=account_idx: self.login_requested.emit(idx))
         self.rows[account_idx] = row
         # Insert before the trailing stretch (last item once it's been added).
         insert_at = max(self.list_layout.count() - 1, 0)
         self.list_layout.insertWidget(insert_at, row)
-
-    def add_row(self, account_idx: int, token: str = "") -> None:
-        self._insert_row(account_idx, token)
 
     def remove_last_row(self) -> int | None:
         if len(self.rows) <= 1:
@@ -96,10 +86,5 @@ class AccountsPanel(QWidget):
 
     def set_account_status(self, account_idx: int, valid: bool, detail: str) -> None:
         row = self.rows.get(account_idx)
-        if row is None:
-            return
-        role = "status-ok" if valid else "status-fail"
-        row.status_label.setProperty("role", role)
-        row.status_label.style().unpolish(row.status_label)
-        row.status_label.style().polish(row.status_label)
-        row.detail_label.setText(f"Account #{account_idx} — {detail}")
+        if row is not None:
+            row.set_status(valid, detail)

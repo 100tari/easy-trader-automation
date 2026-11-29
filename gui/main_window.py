@@ -1,13 +1,19 @@
 import asyncio
+from contextlib import suppress
+from datetime import datetime
 import os
+from pathlib import Path
 
-from PyQt6.QtCore import QSignalBlocker, QThread, QTime, pyqtSignal
+from PyQt6.QtCore import QSignalBlocker, QThread, QTime, QTimer, pyqtSignal
 from PyQt6.QtWidgets import (
     QMainWindow, QWidget, QHBoxLayout, QVBoxLayout, QPushButton,
     QComboBox, QInputDialog, QLabel, QMessageBox, QTabWidget,
 )
 
-from broker.registry import BROKERS, get_broker
+from broker.auth import get_token_expiry, is_token_valid
+from broker.browser import forget_portal_profile, profile_path
+from broker.portal_login import ACCOUNT_CHECKS, LoginStatus, login_to_portal
+from broker.registry import BROKERS, DEFAULT_BROKER, get_broker
 from gui.alerts import AlertManager
 from gui.config_io import read_env, write_env, load_orders, dump_orders
 from gui.panels.accounts_panel import AccountsPanel
@@ -29,25 +35,49 @@ ENV_PATH = ".env"
 
 
 class LoginWorker(QThread):
-    finished_with_token = pyqtSignal(int, str)
+    finished_with_status = pyqtSignal(str, int, str)
 
-    def __init__(self, account_idx: int, parent=None):
+    def __init__(self, account_idx: int, parent=None, *, broker_id: str, profile_root: Path):
         super().__init__(parent)
         self.account_idx = account_idx
+        self.broker_id = broker_id
+        self.profile_root = profile_root
+
+    async def _login(self) -> LoginStatus:
+        if self.broker_id != DEFAULT_BROKER:
+            return await login_to_portal(self.broker_id, self.account_idx, self.profile_root)
+        from broker.auth import get_valid_token
+
+        token = await get_valid_token(self.account_idx)
+        return LoginStatus.SIGNED_IN if is_token_valid(token) else LoginStatus.NEEDS_LOGIN
+
+    async def _login_until_interrupted(self) -> LoginStatus:
+        task = asyncio.create_task(self._login())
+        try:
+            while not task.done():
+                if self.isInterruptionRequested():
+                    return LoginStatus.CANCELLED
+                await asyncio.wait([task], timeout=0.1)
+            return task.result()
+        finally:
+            if not task.done():
+                task.cancel()
+                with suppress(asyncio.CancelledError):
+                    await task
 
     def run(self) -> None:
-        from broker.auth import get_valid_token
         try:
-            token = asyncio.run(get_valid_token(self.account_idx)) or ""
+            status = asyncio.run(self._login_until_interrupted())
         except Exception:
-            token = ""
-        self.finished_with_token.emit(self.account_idx, token)
+            status = LoginStatus.UNVERIFIED
+        self.finished_with_status.emit(self.broker_id, self.account_idx, str(status))
 
 
 class MainWindow(QMainWindow):
     def __init__(self, env_path: str = ENV_PATH):
         super().__init__()
         self.env_path = env_path
+        self._profile_root = Path(env_path).absolute().parent
         self.setWindowTitle("EasyTrader Race-to-Open")
         self.resize(1200, 700)
 
@@ -56,10 +86,6 @@ class MainWindow(QMainWindow):
             self._broker = get_broker(env.get("BROKER"))
         except ValueError:
             self._broker = None
-        try:
-            num_accounts = int(env.get("NUM_ACCOUNTS", "1"))
-        except (ValueError, TypeError):
-            num_accounts = 1
         orders = load_orders(env)
 
         central = QWidget()
@@ -91,7 +117,7 @@ class MainWindow(QMainWindow):
         panels_layout = QHBoxLayout(panels)
         panels_layout.setContentsMargins(0, 0, 0, 0)
 
-        self.accounts_panel = AccountsPanel(num_accounts, env)
+        self.accounts_panel = AccountsPanel()
         self.orders_panel = OrdersPanel(orders)
         self.run_panel = RunPanel(env)
 
@@ -128,8 +154,10 @@ class MainWindow(QMainWindow):
 
         outer.addWidget(self.tab_widget, stretch=1)
 
-        self._num_accounts = num_accounts
+        self._num_accounts = 0
         self._login_workers: dict[int, LoginWorker] = {}
+        self._portal_statuses: dict[tuple[str, int], LoginStatus] = {}
+        self._close_after_login = False
         self._runner: TradingRunner | None = None
 
         self.save_button.clicked.connect(self._on_save)
@@ -168,7 +196,9 @@ class MainWindow(QMainWindow):
         )
 
     def _update_broker_lock(self) -> None:
-        self.broker_combo.setEnabled(not self._broker_locked())
+        locked = self._broker_locked()
+        self.broker_combo.setEnabled(not locked)
+        self.accounts_panel.setEnabled(not locked)
 
     def _on_broker_changed(self) -> None:
         broker_id = self.broker_combo.currentData()
@@ -188,15 +218,58 @@ class MainWindow(QMainWindow):
 
     def _apply_broker_selection(self) -> None:
         live = self._broker is not None and self._broker.supports_live_orders
-        self.accounts_panel.setVisible(live)
+        self.accounts_panel.setVisible(self._broker is not None)
+        self._reload_account_rows()
         self.run_panel.set_broker_availability(live=live, preview=self._broker is not None)
         self.queue_watch_panel.set_broker(self._broker.id if self._broker else None)
         if self._broker is None:
             self.broker_status.setText("Unknown configured broker. Select a broker to continue.")
-        elif not live:
-            self.broker_status.setText("Preview only — login and live ordering are not verified.")
-        else:
+        elif live:
             self.broker_status.clear()
+        elif self._broker.id not in ACCOUNT_CHECKS:
+            self.broker_status.setText("After login, close the portal. Automatic verification and live ordering are unavailable.")
+        elif self._broker.id == "alvand":
+            self.broker_status.setText("Live ordering disabled. Open Account Info in the portal to confirm login.")
+        elif self._broker.id == "danayan":
+            self.broker_status.setText("Live ordering disabled. Open Portfolio in the portal if login stays pending.")
+        else:
+            self.broker_status.setText("Browser login available. Live ordering is disabled.")
+
+    def _account_count_key(self) -> str:
+        if self._broker.id == DEFAULT_BROKER:
+            return "NUM_ACCOUNTS"
+        return f"BROKER_{self._broker.id.upper()}_NUM_ACCOUNTS"
+
+    def _reload_account_rows(self) -> None:
+        if self._broker is None:
+            self._num_accounts = 0
+            self.accounts_panel.replace_rows([])
+            return
+        env = read_env(self.env_path)
+        try:
+            self._num_accounts = max(1, int(env.get(self._account_count_key(), "1")))
+        except ValueError:
+            self._num_accounts = 1
+        broker_id = self._broker.id
+        rows = []
+        for account_idx in range(1, self._num_accounts + 1):
+            if broker_id == DEFAULT_BROKER:
+                token = env.get(f"EASYTRADER_BEARER_TOKEN_{account_idx}")
+                if not token and account_idx == 1:
+                    token = env.get("EASYTRADER_BEARER_TOKEN")
+                valid = is_token_valid(token)
+                expiry = get_token_expiry(token) if valid else None
+                detail = "valid" if valid else "needs login"
+                if expiry:
+                    detail = f"valid until {datetime.fromtimestamp(expiry):%H:%M}"
+                rows.append((valid, detail))
+            else:
+                result = self._portal_statuses.get((broker_id, account_idx))
+                if result is None:
+                    saved = profile_path(broker_id, account_idx, self._profile_root).is_dir()
+                    result = LoginStatus.CHECK_SESSION if saved else LoginStatus.NEEDS_LOGIN
+                rows.append((result is LoginStatus.SIGNED_IN, str(result)))
+        self.accounts_panel.replace_rows(rows)
 
     def _current_env_updates(self) -> dict:
         updates = self.run_panel.get_timing_config()
@@ -288,56 +361,71 @@ class MainWindow(QMainWindow):
             self.profile_combo.removeItem(index)
 
     def _on_add_account_requested(self) -> None:
-        if self._broker is None or not self._broker.supports_live_orders:
+        if self._broker is None or self._broker_locked():
             return
         new_idx = self._num_accounts + 1
-        write_env({"NUM_ACCOUNTS": str(new_idx)}, self.env_path)
+        write_env({self._account_count_key(): str(new_idx)}, self.env_path)
         self._num_accounts = new_idx
         self.accounts_panel.add_row(new_idx)
         self._on_login_requested(new_idx)
 
     def _on_remove_account_requested(self) -> None:
-        if self._broker is None or not self._broker.supports_live_orders:
+        if self._broker is None or self._broker_locked():
             return
         if self._num_accounts <= 1:
             QMessageBox.information(self, "Remove Account", "At least one account is required.")
             return
+        broker_id = self._broker.id
+        saved_artifact = "token" if broker_id == DEFAULT_BROKER else "browser session"
+        removed_idx = self._num_accounts
         confirm = QMessageBox.question(
             self, "Remove Account",
-            f"Remove account #{self._num_accounts} and its saved token?",
+            f"Remove {self._broker.name} account #{removed_idx} and its saved {saved_artifact}?",
         )
         if confirm != QMessageBox.StandardButton.Yes:
             return
-        removed_idx = self.accounts_panel.remove_last_row()
-        if removed_idx is None:
+        updates = {self._account_count_key(): str(removed_idx - 1)}
+        try:
+            if broker_id == DEFAULT_BROKER:
+                updates[f"EASYTRADER_BEARER_TOKEN_{removed_idx}"] = ""
+            else:
+                forget_portal_profile(broker_id, removed_idx, self._profile_root)
+            write_env(updates, self.env_path)
+        except OSError:
+            QMessageBox.warning(self, "Cannot remove account", "Could not clear the account or save the change.")
             return
+        self._portal_statuses.pop((broker_id, removed_idx), None)
+        self.accounts_panel.remove_last_row()
         self._num_accounts = removed_idx - 1
-        write_env({
-            "NUM_ACCOUNTS": str(self._num_accounts),
-            f"EASYTRADER_BEARER_TOKEN_{removed_idx}": "",
-        }, self.env_path)
 
     def _on_login_requested(self, account_idx: int) -> None:
-        if self._broker is None or not self._broker.supports_live_orders or account_idx in self._login_workers:
+        if self._broker is None or self._broker_locked() or account_idx not in self.accounts_panel.rows:
             return
-        worker = LoginWorker(account_idx, self)
-        worker.finished_with_token.connect(self._on_login_finished)
+        worker = LoginWorker(
+            account_idx, self, broker_id=self._broker.id, profile_root=self._profile_root,
+        )
+        self.accounts_panel.set_account_status(account_idx, False, "waiting for browser login")
+        worker.finished_with_status.connect(self._on_login_finished)
         worker.finished.connect(self._on_login_worker_finished)
         self._login_workers[account_idx] = worker
         self._update_broker_lock()
         worker.start()
 
-    def _on_login_finished(self, account_idx: int, token: str) -> None:
-        from broker.auth import is_token_valid
-        valid = bool(token) and is_token_valid(token)
-        detail = "valid" if valid else "login failed"
-        self.accounts_panel.set_account_status(account_idx, valid, detail)
+    def _on_login_finished(self, broker_id: str, account_idx: int, detail: str) -> None:
+        status = LoginStatus(detail)
+        if broker_id != DEFAULT_BROKER:
+            self._portal_statuses[(broker_id, account_idx)] = status
+        if self._broker is not None and self._broker.id == broker_id:
+            self.accounts_panel.set_account_status(account_idx, status is LoginStatus.SIGNED_IN, detail)
 
     def _on_login_worker_finished(self) -> None:
         worker = self.sender()
         self._login_workers.pop(worker.account_idx, None)
         worker.deleteLater()
         self._update_broker_lock()
+        if self._close_after_login and not self._login_workers:
+            self._close_after_login = False
+            QTimer.singleShot(0, self.close)
 
     def _on_run_clicked(self) -> None:
         self._launch_runner()  # scheduled run, no separate confirm screen
@@ -389,6 +477,13 @@ class MainWindow(QMainWindow):
         self._update_broker_lock()
 
     def closeEvent(self, event) -> None:
+        if self._login_workers:
+            self._close_after_login = True
+            for worker in self._login_workers.values():
+                worker.requestInterruption()
+            event.ignore()
+            return
+
         if self._runner is not None and self._runner.is_running():
             res = QMessageBox.question(
                 self,
@@ -418,11 +513,6 @@ class MainWindow(QMainWindow):
         if hasattr(self, "queue_watch_panel") and self.queue_watch_panel.runner.is_running():
             self.queue_watch_panel.runner.stop()
 
-        for worker in list(self._login_workers.values()):
-            if worker.isRunning():
-                worker.requestInterruption()
-                worker.quit()
-                worker.wait(150)
         if hasattr(self, "orders_panel"):
             self.orders_panel.closeEvent(event)
         super().closeEvent(event)

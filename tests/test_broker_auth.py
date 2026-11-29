@@ -1,10 +1,12 @@
 import asyncio
 import base64
+from contextlib import asynccontextmanager
 import json
 import os
 import tempfile
 import time
 import unittest
+from types import SimpleNamespace
 from unittest import mock
 
 from broker import auth as auth_helper
@@ -68,6 +70,40 @@ class TestGetValidTokenHorizon(unittest.TestCase):
     def test_default_horizon_unchanged(self):
         _, browser, _ = self._get(1800)
         browser.assert_not_called()
+
+
+class TestMofidBrowserLogin(unittest.IsolatedAsyncioTestCase):
+    async def test_claims_bearer_only_from_the_easytrader_api(self):
+        authentic = "https://api-mts.orbis.easytrader.ir/core/api/read"
+        foreign = "https://example.org/?return=api-mts.orbis.easytrader.ir"
+        for url, expected in ((authentic, "Bearer test-session"), (foreign, None)):
+            with self.subTest(url=url):
+                request = SimpleNamespace(
+                    url=url, all_headers=mock.AsyncMock(return_value={"authorization": "Bearer test-session"}),
+                )
+                handlers = {}
+                page = SimpleNamespace(on=lambda event, handler: handlers.update({event: handler}))
+                context = SimpleNamespace(pages=[page], cookies=mock.AsyncMock(return_value=[]))
+
+                async def goto(_):
+                    await handlers["request"](request)
+                    context.pages.clear()
+
+                page.goto = goto
+
+                @asynccontextmanager
+                async def browser(_):
+                    yield context
+
+                with mock.patch.object(auth_helper, "open_login_browser", browser), \
+                        mock.patch.object(auth_helper, "save_token_to_env") as save:
+                    result = await auth_helper.get_token_via_browser(2)
+                self.assertEqual(result, expected)
+                if expected:
+                    save.assert_called_once_with(expected, 2)
+                else:
+                    request.all_headers.assert_not_called()
+                    save.assert_not_called()
 
 
 class TestEnvFileEncoding(unittest.TestCase):

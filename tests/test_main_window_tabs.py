@@ -47,7 +47,8 @@ class TestMainWindowTabs(unittest.TestCase):
         )
         win.broker_combo.setCurrentIndex(win.broker_combo.findData("danayan"))
         self.assertIn("BROKER=danayan", Path(self.env_path).read_text())
-        self.assertTrue(win.accounts_panel.isHidden())
+        self.assertFalse(win.accounts_panel.isHidden())
+        self.assertTrue(win.accounts_panel.rows[1].login_button.isEnabled())
         self.assertFalse(win.run_panel.run_button.isEnabled())
         self.assertFalse(win.run_panel.run_now_button.isEnabled())
         self.assertTrue(win.run_panel.preview_button.isEnabled())
@@ -56,6 +57,54 @@ class TestMainWindowTabs(unittest.TestCase):
         win.broker_combo.setCurrentIndex(win.broker_combo.findData("mofid"))
         self.assertFalse(win.accounts_panel.isHidden())
         self.assertTrue(win.run_panel.run_button.isEnabled())
+
+    def test_account_counts_and_cached_statuses_are_broker_specific(self):
+        Path(self.env_path).write_text(
+            "NUM_ACCOUNTS=2\nBROKER_BIDAR_NUM_ACCOUNTS=3\nEASYTRADER_BEARER_TOKEN_1=test-mofid\n"
+        )
+        Path(self.td.name, ".playwright_session_bidar_2").mkdir()
+        win = MainWindow(env_path=self.env_path)
+        self.assertEqual(len(win.accounts_panel.rows), 2)
+        self.assertIn("valid", win.accounts_panel.rows[1].detail_label.text())
+        win.broker_combo.setCurrentIndex(win.broker_combo.findData("bidar"))
+        self.assertEqual(len(win.accounts_panel.rows), 3)
+        self.assertIn("needs login", win.accounts_panel.rows[1].detail_label.text())
+        self.assertIn("check saved session", win.accounts_panel.rows[2].detail_label.text())
+
+        with mock.patch.object(win, "_on_login_requested") as login:
+            win._on_add_account_requested()
+        login.assert_called_once_with(4)
+        config = Path(self.env_path).read_text()
+        self.assertIn("BROKER_BIDAR_NUM_ACCOUNTS=4\n", config)
+        self.assertIn("NUM_ACCOUNTS=2\n", config)
+
+    def test_removing_candidate_account_forgets_only_its_profile(self):
+        Path(self.env_path).write_text("BROKER=bmi\nBROKER_BMI_NUM_ACCOUNTS=2\n")
+        first = Path(self.td.name, ".playwright_session_bmi_1")
+        removed = Path(self.td.name, ".playwright_session_bmi_2")
+        other = Path(self.td.name, ".playwright_session_ordibehesht_2")
+        for profile in (first, removed, other):
+            profile.mkdir()
+        win = MainWindow(env_path=self.env_path)
+        with mock.patch("PyQt6.QtWidgets.QMessageBox.question", return_value=QMessageBox.StandardButton.Yes):
+            win._on_remove_account_requested()
+        self.assertTrue(first.is_dir())
+        self.assertTrue(other.is_dir())
+        self.assertFalse(removed.exists())
+        self.assertEqual(list(win.accounts_panel.rows), [1])
+        self.assertIn("BROKER_BMI_NUM_ACCOUNTS=1\n", Path(self.env_path).read_text())
+
+    def test_login_click_passes_broker_and_account_without_enabling_trading(self):
+        Path(self.env_path).write_text("BROKER=danayan\n")
+        win = MainWindow(env_path=self.env_path)
+        with mock.patch("gui.main_window.LoginWorker") as worker:
+            win.accounts_panel.rows[1].login_button.click()
+        worker.assert_called_once_with(
+            1, win, broker_id="danayan", profile_root=Path(self.td.name),
+        )
+        worker.return_value.start.assert_called_once()
+        self.assertFalse(win.broker_combo.isEnabled())
+        self.assertFalse(win.run_panel.run_now_button.isEnabled())
 
     def test_unknown_configured_broker_does_not_enable_mofid(self):
         Path(self.env_path).write_text("BROKER=mofidd\n")

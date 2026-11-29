@@ -155,14 +155,14 @@ Select a broker from the desktop app's **Broker** dropdown. The selection is sav
 
 | Broker | ID | Available now |
 |---|---|---|
-| Mofid (EasyTrader) | `mofid` | Live ordering and offline preview |
-| BMI Bourse | `bmi` | Offline preview |
-| Danayan | `danayan` | Offline preview |
-| Ordibehesht | `ordibehesht` | Offline preview |
-| Alvand | `alvand` | Offline preview |
-| Bidar Trader | `bidar` | Offline buy preview |
+| Mofid (EasyTrader) | `mofid` | Browser login, live ordering, offline preview |
+| BMI Bourse | `bmi` | Browser login without automatic verification, offline preview |
+| Danayan | `danayan` | Browser login with an account check, offline preview |
+| Ordibehesht | `ordibehesht` | Browser login without automatic verification, offline preview |
+| Alvand | `alvand` | Browser login with an account check, offline preview |
+| Bidar Trader | `bidar` | Browser login with an account check, offline buy preview |
 
-The five candidate brokers cannot log in or send live orders from this app yet. They never fall back to Mofid. An unknown configured broker must be corrected before proceeding.
+The five additional brokers cannot send live orders from this app. Logging in does not enable trading, and the app never falls back to Mofid. An unknown configured broker must be corrected before proceeding.
 
 ### Offline Log Calibration (`tools/analyze_logs.py`)
 After a trading session, summarize acceptance offset, RTT distribution, and unclassified responses:
@@ -190,6 +190,14 @@ Instead of editing `.env` and running the script from a terminal, you can use th
 ```
 
 It reads/writes the same `.env` file the CLI script uses, manages per-account login, and launches/monitors runs.
+
+### Log in to a broker
+
+1. Select the broker, then click **Log in** beside an account. Complete credentials, CAPTCHA, and MFA on the broker's own site in the Chromium window.
+2. **Danayan, Alvand, and Bidar:** The app closes the window when it sees a verified account response. If needed, open **Portfolio** in Danayan or **Account Info** in Alvand to trigger the account read. **BMI and Ordibehesht:** Close the window after reaching your account. The app saves the browser profile but reports **Couldn't verify** because an authenticated read-only check is not known for those brokers.
+3. Click **Log in** again to check or reuse a saved session. A saved profile does not guarantee the broker session is still active.
+
+Each additional broker/account pair uses its own `.playwright_session_<broker>_<account>` folder next to `.env`. New broker sessions stay in Chromium; only account counts (`BROKER_<ID>_NUM_ACCOUNTS`) are saved to `.env`. Do not share browser profile folders. Mofid retains its existing profile names and token settings.
 
 ## Running a Prebuilt Executable or Windows Installer
 
@@ -331,7 +339,9 @@ Credential-free reachability checks on 2026-11-29:
 
 Danayan's public portal returned `200`; Alvand's returned `302`. Those results and the CORS checks do not verify authenticated order submission. No order `POST` was made.
 
-To add a broker, register its ID and fixed endpoints, then add a pure order mapping and tests in [`tests/test_multi_broker.py`](tests/test_multi_broker.py). Before adding live support, verify the account session, each supported side, rate limits, and accepted/rejected responses through broker documentation or a sandbox. Add a broker-specific session and response classifier rather than reusing EasyTrader credentials or treating HTTP 200 as acceptance. Keep ambiguous responses from releasing reserved order capacity.
+To add a broker, register its ID and fixed endpoints, then add a pure order mapping and tests in [`tests/test_multi_broker.py`](tests/test_multi_broker.py). For browser login, use [`broker/browser.py`](broker/browser.py) and add an account check in [`broker/portal_login.py`](broker/portal_login.py) only when the official portal issues a known, read-only account request and expects an authenticated response shape. Danayan's asset request and Bidar's account-info request returned `401` in unauthenticated checks; Alvand's customer-info request returned `440`. The success shapes come from the portals' public client code and are tested offline, not yet with authorized broker accounts.
+
+Before adding live support, verify the account session, each supported side, rate limits, and accepted/rejected order responses through broker documentation or a sandbox. Add a broker-specific session and response classifier rather than reusing EasyTrader credentials or treating HTTP 200 as order acceptance. Keep ambiguous responses from releasing reserved order capacity.
 
 ## 1. Authentication Interception Details
 

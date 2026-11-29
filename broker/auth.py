@@ -3,6 +3,11 @@ import time
 import json
 import base64
 import asyncio
+from pathlib import Path
+from urllib.parse import urlsplit
+
+from broker.browser import open_login_browser, profile_path
+from broker.registry import DEFAULT_BROKER
 
 
 def _write_env_file(path: str, content: str) -> None:
@@ -144,28 +149,18 @@ def save_cookie_to_env(cookie_str, account_idx=1):
 
 async def get_token_via_browser(account_idx=1, min_valid_seconds=300):
     """Launches Playwright headed browser to intercept the token from EasyTrader."""
-    from playwright.async_api import async_playwright
-
     token = None
+    profile = profile_path(DEFAULT_BROKER, account_idx, Path.cwd())
+    print(f"[{account_idx}] Launching browser with session dir: {profile}")
 
-    async with async_playwright() as p:
-        user_data_dir = os.path.join(os.getcwd(), f".playwright_session_{account_idx}")
-        print(f"[{account_idx}] Launching browser with session dir: {user_data_dir}")
-
-        # Use persistent context to preserve cookies/login session
-        context = await p.chromium.launch_persistent_context(
-            user_data_dir=user_data_dir,
-            headless=False,
-            viewport={"width": 1200, "height": 800}
-        )
-
+    async with open_login_browser(profile) as context:
         page = context.pages[0] if context.pages else await context.new_page()
 
         async def handle_request(request):
             nonlocal token
             try:
-                # Intercept any requests to the EasyTrader order/core API
-                if "api-mts.orbis.easytrader.ir" in request.url:
+                target = urlsplit(request.url)
+                if target.scheme == "https" and target.netloc == "api-mts.orbis.easytrader.ir":
                     headers = await request.all_headers()
                     auth = headers.get("authorization")
                     if auth and auth.lower().startswith("bearer "):
@@ -204,28 +199,27 @@ async def get_token_via_browser(account_idx=1, min_valid_seconds=300):
         except Exception:
             pass
 
-        await context.close()
-        
-        if token:
-            print(f"[{account_idx}] Successfully intercepted a valid OIDC Bearer token!")
-            save_token_to_env(token, account_idx)
-            if cookies:
-                # Only persist cookies that the Lightstreamer host would
-                # actually receive. Host-only cookies for d.easytrader.ir or
-                # other subdomains must not be replayed to ls.easytrader.ir.
-                ls_host = "ls.easytrader.ir"
-                et_cookies = [
-                    c for c in cookies
-                    if _cookie_matches_host(c.get("domain", ""), ls_host)
-                ]
-                if et_cookies:
-                    cookie_str = "; ".join(f"{c['name']}={c['value']}" for c in et_cookies)
-                    save_cookie_to_env(cookie_str, account_idx)
-                    print(f"[{account_idx}] Captured session cookies for Lightstreamer.")
-            return token
-        else:
-            print(f"[{account_idx}] Error: Could not retrieve a valid token within the timeout.")
-            return None
+    # Persist Mofid's existing .env session artifacts after the browser closes.
+    if token:
+        print(f"[{account_idx}] Successfully intercepted a valid OIDC Bearer token!")
+        save_token_to_env(token, account_idx)
+        if cookies:
+            # Only persist cookies that the Lightstreamer host would
+            # actually receive. Host-only cookies for d.easytrader.ir or
+            # other subdomains must not be replayed to ls.easytrader.ir.
+            ls_host = "ls.easytrader.ir"
+            et_cookies = [
+                c for c in cookies
+                if _cookie_matches_host(c.get("domain", ""), ls_host)
+            ]
+            if et_cookies:
+                cookie_str = "; ".join(f"{c['name']}={c['value']}" for c in et_cookies)
+                save_cookie_to_env(cookie_str, account_idx)
+                print(f"[{account_idx}] Captured session cookies for Lightstreamer.")
+        return token
+    else:
+        print(f"[{account_idx}] Error: Could not retrieve a valid token within the timeout.")
+        return None
 
 async def get_valid_token(account_idx=1, min_valid_seconds=300):
     """
@@ -260,5 +254,3 @@ if __name__ == "__main__":
         print(f"Success! Token expires at: {get_token_expiry(token)}")
     else:
         print("Failed to get token.")
-
-
