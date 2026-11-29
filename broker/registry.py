@@ -86,6 +86,8 @@ BROKERS = {
                preview_sell=False),
         Broker(FARABI_BROKER, "Farabi (Farabixo)", "https://farabixo.irfarabi.com/",
                "https://gateway.farabixo.com/api/v2/orders", candidate_orders.farabixo),
+        Broker("mobin", "Mobin Sarmaye (Online Plus)", "https://online.mobinsb.ir/",
+               "https://api3.mobinsb.ir/Web/V1/Order/Post", candidate_orders.web_v1),
     )
 }
 

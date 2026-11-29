@@ -43,7 +43,7 @@ class TestMainWindowTabs(unittest.TestCase):
         self.assertEqual(win.broker_combo.currentData(), "mofid")
         self.assertEqual(
             [win.broker_combo.itemData(i) for i in range(win.broker_combo.count())],
-            ["mofid", "bmi", "danayan", "ordibehesht", "alvand", "bidar", "farabi"],
+            ["mofid", "bmi", "danayan", "ordibehesht", "alvand", "bidar", "farabi", "mobin"],
         )
         win.broker_combo.setCurrentIndex(win.broker_combo.findData("danayan"))
         self.assertIn("BROKER=danayan", Path(self.env_path).read_text())

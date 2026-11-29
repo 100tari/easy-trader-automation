@@ -40,6 +40,21 @@ class TestBrokerSelection(unittest.TestCase):
 
 
 class TestBrokerPreview(unittest.TestCase):
+    def test_mobin_preview_uses_the_tadbir_day_order_mapping(self):
+        from broker.registry import get_broker
+
+        broker = get_broker("mobin")
+        self.assertEqual(broker.portal_url, "https://online.mobinsb.ir/")
+        self.assertEqual(broker.resolve_order_url("https://wrong.invalid"), "https://api3.mobinsb.ir/Web/V1/Order/Post")
+        for side, expected in (("buy", 65), ("sell", 86)):
+            with self.subTest(side=side):
+                payload = broker.preview_payload(dict(ORDER, side=side, authorization="never-copy"))
+                self.assertEqual(payload["orderSide"], expected)
+                self.assertEqual(payload["orderValidity"], 74)
+                self.assertEqual(payload["orderCount"], ORDER["quantity"])
+                self.assertNotIn("authorization", payload)
+        self.assertFalse(broker.supports_run_now)
+
     def test_farabi_maps_day_buy_and_sell_to_the_helium_order_contract(self):
         from broker.registry import get_broker
 
@@ -129,7 +144,7 @@ class TestBrokerRouting(unittest.IsolatedAsyncioTestCase):
         lookup.assert_not_called()
 
     async def test_unverified_brokers_do_not_reach_auth_or_http(self):
-        for broker_id in ("bmi", "danayan", "ordibehesht", "alvand", "bidar"):
+        for broker_id in ("bmi", "danayan", "ordibehesht", "alvand", "bidar", "mobin"):
             with self.subTest(broker_id=broker_id), \
                     mock.patch("race_to_open.config.load_env"), \
                     mock.patch.object(cli, "acquire_tokens") as login, \

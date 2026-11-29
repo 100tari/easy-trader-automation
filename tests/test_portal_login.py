@@ -155,12 +155,13 @@ class TestPortalLogin(unittest.IsolatedAsyncioTestCase):
                 result, _, _ = await self._visit("farabi", [reply])
                 self.assertEqual(result, expected)
 
-    async def test_bmi_and_ordibehesht_open_the_portal_without_claiming_verification(self):
+    async def test_unverified_portal_login_uses_a_separate_account_profile(self):
         from broker.portal_login import LoginStatus
 
         for broker, portal in (
             ("bmi", "https://online.bmibourse.ir"),
             ("ordibehesht", "https://online.oibourse.ir"),
+            ("mobin", "https://online.mobinsb.ir/"),
         ):
             with self.subTest(broker=broker):
                 result, profiles, page = await self._visit(broker, close=True)

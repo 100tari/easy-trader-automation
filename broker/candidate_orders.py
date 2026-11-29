@@ -3,7 +3,7 @@ from datetime import UTC, datetime
 
 
 def web_v1(order: dict) -> dict:
-    """BMI and Ordibehesht use the same documented Web/V1 order body."""
+    """Tadbir Online Plus day-order body; Mobin uses it for candidate previews."""
     return {
         "IsSymbolCautionAgreement": False,
         "CautionAgreementSelected": False,

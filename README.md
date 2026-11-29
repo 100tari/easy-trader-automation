@@ -162,6 +162,7 @@ Select a broker from the desktop app's **Broker** dropdown. The selection is sav
 | Alvand | `alvand` | Browser login with an account check, offline preview |
 | Bidar Trader | `bidar` | Browser login with an account check, offline buy preview |
 | Farabi (Farabixo) | `farabi` | Browser login, **Run Now** for buys and sells across accounts, offline previews |
+| Mobin Sarmaye (Online Plus) | `mobin` | Browser login without automatic verification, offline buy and sell previews, public queue alerts |
 
 Farabi supports **Run Now** and a scheduled, rate-limited batch. The app never falls back to Mofid when another broker is selected. An unknown configured broker must be corrected before proceeding.
 
@@ -209,7 +210,7 @@ It reads/writes the same `.env` file the CLI script uses, manages per-account lo
 ### Log in to a broker
 
 1. Select the broker, then click **Log in** beside an account. Complete credentials, CAPTCHA, and MFA on the broker's own site in the Chromium window.
-2. **Danayan, Alvand, Bidar, and Farabi:** The app closes the window when it sees a verified account response. If needed, open **Portfolio** in Danayan or Farabi, or **Account Info** in Alvand. **BMI and Ordibehesht:** Close the window after reaching your account. The app saves the browser profile but reports **Couldn't verify** because an authenticated read-only check is not known for those brokers.
+2. **Danayan, Alvand, Bidar, and Farabi:** The app closes the window when it sees a verified account response. If needed, open **Portfolio** in Danayan or Farabi, or **Account Info** in Alvand. **BMI, Ordibehesht, and Mobin:** Close the window after reaching your account. The app saves the browser profile but reports **Couldn't verify** because the authenticated response needed to confirm login has not been verified.
 3. Click **Log in** again to check or reuse a saved session. A saved profile does not guarantee the broker session is still active.
 
 Each additional broker/account pair uses its own `.playwright_session_<broker>_<account>` folder next to `.env`. New broker sessions stay in Chromium; only account counts (`BROKER_<ID>_NUM_ACCOUNTS`) are saved to `.env`. Do not share browser profile folders. Mofid retains its existing profile names and token settings.
@@ -371,6 +372,12 @@ Danayan's public portal returned `200`; Alvand's returned `302`. Those results a
 The portal handles OIDC. Login observes the portfolio response; Run Now uses the bearer inside the same browser profile and does not export it. The trading-system check must succeed before the app submits any order. The gateway preflights allowed the required headers. The response handling uses the public client's `result.orderId`, `result.busyForResponse`, and rule fields and was exercised with offline fixtures. No live account was used and no order `POST` was sent during development.
 
 To add a broker, register its ID and fixed endpoints, then add a pure order mapping and tests in [`tests/test_multi_broker.py`](tests/test_multi_broker.py). For browser login, use [`broker/browser.py`](broker/browser.py) and add an account check in [`broker/portal_login.py`](broker/portal_login.py) only when the official portal issues a known, read-only account request and expects an authenticated response shape. Danayan's asset request and Bidar's account-info request returned `401` in unauthenticated checks; Alvand's customer-info request returned `440`. The success shapes come from the portals' public client code and are tested offline, not yet with authorized broker accounts.
+
+### Mobin Sarmaye (Online Plus)
+
+The [official portal](https://online.mobinsb.ir/) identifies `https://api3.mobinsb.ir` as its API host. The candidate order route `/Web/V1/Order/Post` returns `405` with `Allow: POST` on `HEAD` and `204` to a portal-origin CORS preflight that allows credentials and an authorization header. The public portal exposes authenticated account settings, but a credential-free read redirects to the login page. Neither check confirms the authenticated response shape.
+
+Use `python -m race_to_open --broker mobin --preview` to see the candidate Tadbir day-order payload, based on other Online Plus brokers. No live Mobin order was submitted. **Run**, **Run Now**, status lookup, cancellation, and Queue Watch trading stay disabled until the Mobin-specific contracts can be verified from a broker-provided sandbox, documentation, or sanitized captures from an authorized session.
 
 Before adding live support, verify the account session, each supported side, rate limits, and accepted/rejected order responses through broker documentation or a sandbox. Add a broker-specific session and response classifier rather than reusing EasyTrader credentials or treating HTTP 200 as order acceptance. Keep ambiguous responses from releasing reserved order capacity.
 
