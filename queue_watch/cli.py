@@ -13,7 +13,7 @@ from typing import Any, Callable
 
 import aiohttp
 
-from broker.registry import BROKERS, DEFAULT_BROKER, get_broker
+from broker.registry import BROKERS, DEFAULT_BROKER, FARABI_BROKER, get_broker
 from queue_watch.broker_stream import BrokerStreamFeed, StreamAuth
 from queue_watch.composite import CompositeFeed
 from queue_watch.config import GlobalSettings, globals_from_dict, watch_from_dict
@@ -97,9 +97,11 @@ def main(argv: list[str] | None = None) -> int:
     args = parser.parse_args(argv)
 
     state_path = Path(args.state)
+    state_broker = DEFAULT_BROKER
     if state_path.is_file():
         try:
             raw = json.loads(state_path.read_text(encoding="utf-8"))
+            state_broker = raw.get("broker", DEFAULT_BROKER)
             g = globals_from_dict(raw.get("globals", {}))
             watches = [watch_from_dict(w) for w in raw.get("watches", [])]
         except Exception as e:
@@ -210,7 +212,13 @@ def main(argv: list[str] | None = None) -> int:
         print(f"Error: {e}", file=sys.stderr)
         return 1
 
-    allow_trades = broker.id == DEFAULT_BROKER
+    mofid = broker.id == DEFAULT_BROKER
+    farabi = broker.id == FARABI_BROKER
+    allow_trades = mofid or farabi
+    if state_broker != broker.id:
+        for watch in watches:
+            if watch.action != "alarm":
+                watch.armed = False
     if not allow_trades:
         print(f"{broker.name}: Queue Watch uses public TSETMC alerts only. Trade watches are disabled.")
 
@@ -220,12 +228,17 @@ def main(argv: list[str] | None = None) -> int:
     async def _run_live():
         async with aiohttp.ClientSession(trust_env=False) as session:
             live_feed = LiveFeed(session)
+            farabi_broker = None
             rest_feed = None
-            if allow_trades and not args.no_rest:
+            if farabi:
+                from queue_watch.farabi import FarabiWatchBroker
+
+                farabi_broker = FarabiWatchBroker(Path(args.env).absolute().parent, data_account)
+            if mofid and not args.no_rest:
                 rest_feed = BrokerRestFeed(session, lambda n: read_token(n, args.env), data_account)
 
             stream_feed = None
-            if allow_trades and not args.no_stream:
+            if mofid and not args.no_stream:
                 tok = read_token(data_account, args.env)
                 now = time.time()
                 if token_valid_for(tok, 60.0, now) and customer_isin(tok):
@@ -245,7 +258,7 @@ def main(argv: list[str] | None = None) -> int:
                         payload={"account": data_account, "reason": "missing_or_expired_for_stream"},
                     ))
 
-            composite = CompositeFeed(stream_feed, rest_feed, live_feed)
+            composite = CompositeFeed(stream_feed, rest_feed or (farabi_broker if not args.no_rest else None), live_feed)
             rec = Recorder(default_path)
             watcher = Watcher(
                 g,
@@ -253,11 +266,13 @@ def main(argv: list[str] | None = None) -> int:
                 composite,
                 on_event=_append_event,
                 recorder=rec,
-                session=session if allow_trades else None,
-                token_reader=(lambda n: read_token(n, args.env)) if allow_trades else None,
+                session=session if mofid else None,
+                token_reader=(lambda n: read_token(n, args.env)) if mofid else None,
                 rest_feed=rest_feed,
                 state_path=args.state,
                 allow_trades=allow_trades,
+                broker_id=broker.id,
+                trade_handler=farabi_broker.trade if farabi_broker else None,
             )
 
             stop_event = asyncio.Event()
@@ -274,6 +289,8 @@ def main(argv: list[str] | None = None) -> int:
             try:
                 await watcher.run(stop_event)
             finally:
+                if farabi_broker is not None:
+                    await farabi_broker.close()
                 if stream_feed is not None:
                     await stream_feed.stop()
 

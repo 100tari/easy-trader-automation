@@ -64,7 +64,7 @@ def browser_arguments(payload: dict) -> dict:
 # raw response bodies from the browser. A preflight failure never sends a
 # POST, and a failure during/after the POST is never automatically retried.
 BROWSER_SUBMIT = """
-async ({origin, storageKey, migrationUrl, orderUrl, payload, action = "submit", orderId, deadline}) => {
+async ({origin, storageKey, migrationUrl, orderUrl, payload, action = "submit", orderId, deadline, isin}) => {
     if (location.origin !== origin) return {outcome: "login_required"};
 
     let session;
@@ -80,6 +80,22 @@ async ({origin, storageKey, migrationUrl, orderUrl, payload, action = "submit", 
 
     const headers = {Authorization: `Bearer ${session.access_token}`, Accept: "application/json"};
     const options = {credentials: "omit", redirect: "error", cache: "no-store"};
+    if (action === "snapshot") {
+        if (!/^[A-Z0-9]{12}$/.test(isin)) return {outcome: "not_sent"};
+        try {
+            const url = new URL(`/api/v2/stockwatch/${isin}/simple`, orderUrl);
+            const response = await fetch(url, {
+                ...options, method: "GET", headers, signal: AbortSignal.timeout(3500),
+            });
+            if (!response.ok) return {outcome: "not_sent", status: response.status};
+            const {isin: symbol, lowerPriceThreshold, upperPriceThreshold, maximumOrderQuantity,
+                   instrumentStateCode, bidAsk} = await response.json();
+            return {snapshot: {isin: symbol, lowerPriceThreshold, upperPriceThreshold,
+                               maximumOrderQuantity, instrumentStateCode, bidAsk}};
+        } catch {
+            return {outcome: "not_sent"};
+        }
+    }
     let isMigrated;
     try {
         const response = await fetch(migrationUrl, {

@@ -242,7 +242,9 @@ A few things to expect:
 
 Queue Watch monitors Tehran Stock Exchange (TSE) buy and sell queues through the authenticated EasyTrader session and TSETMC public data. When a queue collapses (falls sharply from its peak, drops rapidly, or breaks), it fires an audio alarm or executes an automated sell or buy order.
 
-Live Queue Watch trades require Mofid. With another broker selected, Queue Watch uses only the public TSETMC feed and runs alarm watches; it does not use Mofid credentials. Switching away from Mofid disarms any armed trade watches. The daemon also enforces this restriction when started directly.
+Live Queue Watch trades are available for Mofid and Farabi. Farabi reads its authenticated order book, falls back to TSETMC for alerts, and requires fresh Farabixo limits before trading. After a submission it looks up the broker order ID when available. It does not use Mofid credentials. Other brokers remain alarm-only. Changing brokers disarms trade watches, and a watcher will not arm a trade saved for a different broker.
+
+Stop Farabi Queue Watch before launching a separate Farabi run or order-management command that needs the same saved browser profile.
 
 ### Features & Safety Controls
 - **Dry-run by default:** `dry_run` is always ON by default. Real orders can only be submitted when explicitly disabled and each watch is confirmed.

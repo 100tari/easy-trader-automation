@@ -14,6 +14,7 @@ from typing import Any, Callable
 STOP_MARKER = ".watcher-stop"
 
 from broker.orders import order_url
+from broker.registry import DEFAULT_BROKER
 from queue_watch.composite import CompositeFeed
 from queue_watch.config import (
     GlobalSettings,
@@ -58,6 +59,8 @@ class Watcher:
         state_path: str | None = None,
         *,
         allow_trades: bool = True,
+        broker_id: str = DEFAULT_BROKER,
+        trade_handler=None,
     ):
         self.settings = copy.deepcopy(settings)
         self.watches = [copy.deepcopy(w) for w in watches]
@@ -68,6 +71,8 @@ class Watcher:
         self.token_reader = token_reader
         self.rest_feed = rest_feed
         self._allow_trades = allow_trades
+        self._broker_id = broker_id
+        self._trade_handler = trade_handler
         self.clock = clock
         self.sleep = sleep
         self._state_path = Path(state_path) if state_path else None
@@ -162,6 +167,7 @@ class Watcher:
             self._last_state.pop(wid, None)
 
         self.watches = new_watches
+        same_broker = raw.get("broker", DEFAULT_BROKER) == self._broker_id
         for w in self.watches:
             if w.id in self._fired_arm_ids:
                 if w.armed and w.arm_id == self._fired_arm_ids[w.id]:
@@ -171,7 +177,7 @@ class Watcher:
                     armed = bool(w.armed)
             else:
                 armed = bool(w.armed)
-            armed = self._can_arm(w) and armed
+            armed = self._can_arm(w) and armed and (w.action == "alarm" or same_broker)
 
             spec = self._engine_spec(w, self.settings)
             existing = self._engines.get(w.id)
@@ -406,6 +412,9 @@ class Watcher:
                 )
 
     async def _execute_trade(self, w: WatchSettings, lim: Limits | None, now: float) -> None:
+        if self._trade_handler is not None:
+            await self._trade_handler(w, lim, now, self.settings, self._emit_fields)
+            return
         await execute_watch_trade(
             w,
             lim,

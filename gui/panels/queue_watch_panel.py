@@ -21,7 +21,8 @@ from PyQt6.QtWidgets import (
     QWidget,
 )
 
-from broker.registry import DEFAULT_BROKER
+from broker.browser import profile_path
+from broker.registry import DEFAULT_BROKER, FARABI_BROKER
 from gui.panels.watch_edit_dialog import WatchEditDialog
 from gui.paths import default_queue_events_path, default_queue_state_path
 from gui.watcher_runner import WatcherRunner
@@ -111,7 +112,7 @@ class QueueWatchPanel(QWidget):
 
         self.dry_run_cb = QCheckBox("Dry-run", self)
         self.dry_run_cb.setChecked(True)
-        self.dry_run_cb.toggled.connect(self._on_control_changed)
+        self.dry_run_cb.toggled.connect(self._on_dry_run_changed)
         ctrl_layout.addWidget(self.dry_run_cb)
 
         ctrl_layout.addWidget(QLabel("Session:", self))
@@ -160,6 +161,19 @@ class QueueWatchPanel(QWidget):
     def _on_control_changed(self) -> None:
         self._update_start_button_state()
 
+    def _on_dry_run_changed(self, dry_run: bool) -> None:
+        if self._broker_id == FARABI_BROKER and not dry_run:
+            # A dry-run arming must never silently become a live Farabi trade.
+            changed = False
+            for watch in self.watches:
+                if watch.armed and watch.action != "alarm":
+                    watch.armed, watch.arm_id = False, 0
+                    changed = True
+            if changed:
+                self.render_table()
+                self.save_state()
+        self._update_start_button_state()
+
     def get_globals(self) -> GlobalSettings:
         g = copy.deepcopy(self._globals)
         g.dry_run = self.dry_run_cb.isChecked()
@@ -180,8 +194,17 @@ class QueueWatchPanel(QWidget):
         if self._broker_id == broker_id:
             return
         self._broker_id = broker_id
+        if broker_id == FARABI_BROKER:
+            self.broker_notice.setText("Farabi: authenticated order book with TSETMC fallback; trade watches require a saved login.")
+        else:
+            self.broker_notice.setText("This broker uses public TSETMC alerts only. Trading is disabled.")
         self.broker_notice.setVisible(broker_id != DEFAULT_BROKER)
-        disarming = broker_id != DEFAULT_BROKER and any(w.armed and w.action != "alarm" for w in self.watches)
+        disarming = False
+        for watch in self.watches:
+            if watch.armed and watch.action != "alarm":
+                watch.armed = False
+                watch.arm_id = 0
+                disarming = True
         self.render_table()
         if disarming:
             self.save_state()
@@ -192,7 +215,7 @@ class QueueWatchPanel(QWidget):
         self._arm_checkboxes.clear()
 
         for row, w in enumerate(self.watches):
-            can_arm = self._broker_id == DEFAULT_BROKER or w.action == "alarm"
+            can_arm = self._broker_id in (DEFAULT_BROKER, FARABI_BROKER) or w.action == "alarm"
             if not can_arm:
                 w.armed = False
                 w.arm_id = 0
@@ -264,7 +287,7 @@ class QueueWatchPanel(QWidget):
         if not (0 <= row < len(self.watches)):
             return
         w = self.watches[row]
-        if checked and w.action != "alarm" and self._broker_id != DEFAULT_BROKER:
+        if checked and w.action != "alarm" and self._broker_id not in (DEFAULT_BROKER, FARABI_BROKER):
             self.render_table()
             return
         if checked:
@@ -279,12 +302,18 @@ class QueueWatchPanel(QWidget):
                 return
 
             if w.action in ("sell", "buy"):
-                tok = read_token(w.account, self.env_path)
-                if not token_valid_for(tok, seconds=60.0, now=time.time()):
+                if self._broker_id == FARABI_BROKER:
+                    verified = self.dry_run_cb.isChecked() or profile_path(
+                        FARABI_BROKER, w.account, Path(self.env_path).absolute().parent,
+                    ).is_dir()
+                else:
+                    tok = read_token(w.account, self.env_path)
+                    verified = token_valid_for(tok, seconds=60.0, now=time.time())
+                if not verified:
                     QMessageBox.warning(
                         self,
                         "Authentication Required",
-                        f"Account #{w.account} has no valid session token (missing or expires in <60s).\n\n"
+                        f"Account #{w.account} has no usable saved session.\n\n"
                         f"Please log in to Account #{w.account} on the Accounts tab before arming a trade watch.",
                     )
                     cb = self.get_arm_checkbox(row)
@@ -320,6 +349,7 @@ class QueueWatchPanel(QWidget):
 
         msg = (
             f"Are you sure you want to arm live {w.action.upper()} for {w.symbol}?\n\n"
+            f"Broker: {self._broker_id}\n"
             f"Symbol: {w.symbol} ({w.isin})\n"
             f"Action: {w.action.upper()}\n"
             f"Order Size: {qty:,} shares\n"
@@ -368,6 +398,7 @@ class QueueWatchPanel(QWidget):
         target_path.parent.mkdir(parents=True, exist_ok=True)
 
         data = {
+            "broker": self._broker_id,
             "globals": globals_to_dict(self.get_globals()),
             "watches": [watch_to_dict(w) for w in self.watches],
         }
