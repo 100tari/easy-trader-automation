@@ -234,7 +234,7 @@ class MainWindow(QMainWindow):
         elif self._broker.id == "alvand":
             self.broker_status.setText("Live ordering disabled. Open Account Info in the portal to confirm login.")
         elif self._broker.id == FARABI_BROKER:
-            self.broker_status.setText("Run Now: one buy only. Open Portfolio in the portal if login stays pending.")
+            self.broker_status.setText("Run Now: one order. Open Portfolio in the portal if login stays pending.")
         elif self._broker.id == "danayan":
             self.broker_status.setText("Live ordering disabled. Open Portfolio in the portal if login stays pending.")
         else:
@@ -447,9 +447,10 @@ class MainWindow(QMainWindow):
             except ValueError as e:
                 QMessageBox.warning(self, "Cannot run Farabi", str(e))
                 return
+            side = "BUY" if payload["orderSide"] == 1 else "SELL"
             confirm = QMessageBox.question(
                 self, "Run Now — Farabi",
-                f"Send one BUY to Farabi account #1?\n\n"
+                f"Send one {side} to Farabi account #1?\n\n"
                 f"ISIN: {payload['instrumentIdentification']}\n"
                 f"Quantity: {payload['quantity']}\n"
                 f"Price: {payload['price']} rials\n\n"

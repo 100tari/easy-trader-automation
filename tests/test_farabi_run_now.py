@@ -39,16 +39,22 @@ class TestFarabiDispatch(unittest.IsolatedAsyncioTestCase):
                 await cli.main(["--broker", "farabi"])
         mofid.assert_not_called()
 
-    def test_immediate_order_requires_one_account_and_one_buy(self):
+    def test_immediate_order_requires_one_account_and_one_order(self):
         from broker.farabi_submit import prepare_order
 
         for orders, accounts, message in (
             ([ORDER], 2, "one account"),
             ([ORDER, ORDER], 1, "one order"),
-            ([dict(ORDER, side="sell")], 1, "buy"),
         ):
             with self.subTest(message=message), self.assertRaisesRegex(ValueError, message):
                 prepare_order(orders, accounts)
+
+    def test_live_sell_uses_the_same_portal_order_shape_as_the_preview(self):
+        from broker.farabi_submit import prepare_order
+
+        payload = prepare_order([dict(ORDER, side="sell")], 1)
+        self.assertEqual(payload["orderSide"], 2)
+        self.assertIs(payload["validateAssetOnSell"], False)
 
 
 class TestFarabiBrowser(unittest.IsolatedAsyncioTestCase):

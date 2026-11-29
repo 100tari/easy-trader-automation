@@ -1,4 +1,4 @@
-"""One confirmed Farabixo buy from the saved Chromium profile; no retries."""
+"""One confirmed Farabixo order from the saved Chromium profile; no retries."""
 from dataclasses import dataclass
 from enum import StrEnum
 from pathlib import Path
@@ -26,10 +26,7 @@ def prepare_order(orders: list[dict], num_accounts: int) -> dict:
         raise ValueError("Farabi Run Now requires exactly one account (account #1).")
     if len(orders) != 1:
         raise ValueError("Farabi Run Now requires exactly one order.")
-    payload = get_broker(FARABI_BROKER).preview_payload(orders[0])
-    if payload["orderSide"] != 1:
-        raise ValueError("Farabi Run Now supports buy orders only; sells are preview-only.")
-    return payload
+    return get_broker(FARABI_BROKER).preview_payload(orders[0])
 
 
 def browser_arguments(payload: dict) -> dict:

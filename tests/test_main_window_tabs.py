@@ -121,12 +121,12 @@ class TestMainWindowTabs(unittest.TestCase):
         original = "BROKER=farabi\n"
         Path(self.env_path).write_text(original)
         win = MainWindow(env_path=self.env_path)
-        orders = [{"symbolIsin": "IRTKMOFD0001", "price": 645139, "quantity": 10}]
+        orders = [{"symbolIsin": "IRTKMOFD0001", "price": 645139, "quantity": 10, "side": "sell"}]
         with mock.patch.object(win.orders_panel, "get_orders", return_value=orders), \
                 mock.patch("gui.main_window.QMessageBox.question", return_value=QMessageBox.StandardButton.Yes) as confirm, \
                 mock.patch("gui.main_window.TradingRunner") as runner:
             win.run_panel.run_now_button.click()
-        for detail in ("account #1", "IRTKMOFD0001", "645139", "10", "BUY"):
+        for detail in ("account #1", "IRTKMOFD0001", "645139", "10", "SELL"):
             self.assertIn(detail, confirm.call_args.args[2])
         runner.assert_called_once_with(
             extra_args=["--broker", "farabi", "--now"], parent=win, draft_orders=json.dumps(orders),

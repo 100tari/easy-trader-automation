@@ -50,7 +50,8 @@ async def run_farabi_now(env) -> None:
     except ValueError as e:
         raise SystemExit(f"Error: {e}") from None
 
-    print("Farabi (Farabixo) — checking account #1 before one buy order")
+    side = "buy" if payload["orderSide"] == 1 else "sell"
+    print(f"Farabi (Farabixo) — checking account #1 before one {side} order")
     result = await submit_once(payload)
     status = f" (HTTP {result.status})" if result.status is not None else ""
     if result.outcome is Outcome.ACKNOWLEDGED:
@@ -72,7 +73,7 @@ async def main(argv: list[str] | None = None) -> None:
     mode.add_argument(
         "--now",
         action="store_true",
-        help="Submit immediately (one buy for Farabi) without waiting for start time.",
+        help="Submit immediately (one order for Farabi) without waiting for start time.",
     )
     mode.add_argument("--preview", action="store_true", help="Print request bodies without login or network access.")
     args = parser.parse_args(argv)
