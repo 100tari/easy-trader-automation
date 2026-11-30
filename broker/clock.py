@@ -11,7 +11,7 @@ import email.utils
 import socket
 import struct
 import time
-from typing import Any
+from typing import Any, NamedTuple
 
 NTP_DELTA = 2208988800  # seconds between 1900-01-01 and 1970-01-01
 DEFAULT_NTP_HOSTS = ("time.google.com", "pool.ntp.org", "ir.pool.ntp.org")
@@ -185,7 +185,7 @@ async def query_server_time(
     except (KeyError, TypeError, ValueError) as e:
         raise ValueError(f"server-time body missing numeric serverTimestamp/diff: {data!r}") from e
 
-    offset_seconds = (server_ms - (sent_ms + rtt / 2.0)) / 1000.0
+    offset_seconds = (diff_ms - rtt / 2.0) / 1000.0
     return ServerTime(
         server_ms=server_ms,
         diff_ms=diff_ms,
@@ -203,6 +203,96 @@ def mts_base_from_order_url(order_url: str) -> str:
     return order_url.rstrip("/")
 
 
+def best_offset(samples: list[tuple[float, float]]) -> tuple[float, float, float]:
+    """Choose sample with minimum RTT and compute offset spread across lowest-RTT samples.
+
+    Returns:
+        (offset_seconds, rtt_seconds, spread_seconds)
+    """
+    if not samples:
+        raise ValueError("No clock offset samples")
+    if len(samples) == 1:
+        return samples[0][0], samples[0][1], 0.0
+
+    best = min(samples, key=lambda s: s[1])
+    # Compute spread on the lowest-RTT samples (up to 3 best) to avoid outlier distortion
+    top_samples = sorted(samples, key=lambda s: s[1])[:min(len(samples), 3)]
+    spread = max(s[0] for s in top_samples) - min(s[0] for s in top_samples)
+    return best[0], best[1], spread
+
+
+async def sample_server_time(
+    session: Any,
+    base_url: str,
+    token: str | None = None,
+    n: int = 8,
+    spacing: float = 0.15,
+    timeout: float | None = None,
+) -> list[tuple[float, float]]:
+    """Sample broker server-time repeatedly after a warm-up throwaway query.
+
+    Returns:
+        List of (offset_seconds, rtt_seconds) for each successful query.
+    """
+    deadline = (time.monotonic() + timeout) if timeout is not None else None
+
+    # Discard cold warm-up query
+    try:
+        query_timeout = 1.0
+        if deadline is not None:
+            query_timeout = max(0.05, min(1.0, deadline - time.monotonic()))
+        await query_server_time(session, base_url, token=token, timeout=query_timeout)
+    except Exception:
+        pass
+
+    samples = []
+    for i in range(n):
+        if deadline is not None and time.monotonic() >= deadline:
+            break
+        try:
+            query_timeout = 1.0
+            if deadline is not None:
+                query_timeout = max(0.05, min(1.0, deadline - time.monotonic()))
+            st = await query_server_time(session, base_url, token=token, timeout=query_timeout)
+            samples.append((st.offset_seconds, st.rtt_seconds))
+        except Exception:
+            pass
+        if spacing > 0 and i < n - 1:
+            if deadline is not None and time.monotonic() + spacing >= deadline:
+                break
+            await asyncio.sleep(spacing)
+    return samples
+
+
+class ClockSyncResult(tuple):
+    """3-tuple (offset_seconds, rtt_seconds, source) with optional extra stats."""
+
+    offset_seconds: float
+    rtt_seconds: float
+    source: str
+    samples: int | None
+    best_rtt_ms: float | None
+    spread_ms: float | None
+
+    def __new__(
+        cls,
+        offset_seconds: float,
+        rtt_seconds: float,
+        source: str,
+        samples: int | None = None,
+        best_rtt_ms: float | None = None,
+        spread_ms: float | None = None,
+    ) -> "ClockSyncResult":
+        inst = super().__new__(cls, (offset_seconds, rtt_seconds, source))
+        inst.offset_seconds = offset_seconds
+        inst.rtt_seconds = rtt_seconds
+        inst.source = source
+        inst.samples = samples
+        inst.best_rtt_ms = best_rtt_ms
+        inst.spread_ms = spread_ms
+        return inst
+
+
 async def get_clock_offset(
     session: Any = None,
     url: str | None = None,
@@ -210,30 +300,62 @@ async def get_clock_offset(
     ntp_hosts: tuple[str, ...] = DEFAULT_NTP_HOSTS,
     base_url: str | None = None,
     token: str | None = None,
-) -> tuple[float, float, str]:
+    sample_count: int = 8,
+    max_spread_seconds: float = 0.040,
+    sample_spacing: float = 0.15,
+    timeout: float | None = None,
+) -> ClockSyncResult:
     """Determine best clock offset.
 
-    Preference order: broker server-time (ms, no NTP needed) -> NTP -> HTTP Date.
-    Returns (offset_seconds, rtt_seconds, source_description).
+    Preference order: broker server-time (ms, multi-sample warm) -> NTP -> HTTP Date.
+    Returns ClockSyncResult (unpacks as offset_seconds, rtt_seconds, source_description).
     """
+    server_time_fallback = None
     if session is not None and base_url:
         try:
-            st = await query_server_time(session, base_url, token=token)
-            return st.offset_seconds, st.rtt_seconds, f"server-time:{base_url}"
+            samples = await sample_server_time(
+                session,
+                base_url,
+                token=token,
+                n=sample_count,
+                spacing=sample_spacing,
+                timeout=timeout,
+            )
+            if samples:
+                best_off, best_rtt, spread = best_offset(samples)
+                res = ClockSyncResult(
+                    best_off,
+                    best_rtt,
+                    f"server-time:{base_url}",
+                    samples=len(samples),
+                    best_rtt_ms=best_rtt * 1000.0,
+                    spread_ms=spread * 1000.0,
+                )
+                if spread > max_spread_seconds:
+                    print(
+                        f"[clock] Warning: server-time sample spread ({spread*1000:.1f}ms) "
+                        f"exceeds threshold ({max_spread_seconds*1000:.1f}ms)."
+                    )
+                if spread <= max_spread_seconds or not prefer_ntp:
+                    return res
+                server_time_fallback = res
         except Exception:
             pass  # Fall back to NTP/HTTP below
 
     if prefer_ntp:
         try:
             offset, rtt, host = await asyncio.to_thread(query_ntp_pools, hosts=ntp_hosts)
-            return offset, rtt, f"ntp:{host}"
+            return ClockSyncResult(offset, rtt, f"ntp:{host}")
         except Exception:
             pass  # Fall back to HTTP below
+
+    if server_time_fallback is not None:
+        return server_time_fallback
 
     if session is not None and url:
         try:
             offset, rtt = await query_http_date(session, url)
-            return offset, rtt, f"http:{url}"
+            return ClockSyncResult(offset, rtt, f"http:{url}")
         except Exception as e:
             raise OSError(f"Clock offset detection failed (HTTP error: {e})") from e
 

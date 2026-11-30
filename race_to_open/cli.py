@@ -26,6 +26,7 @@ from race_to_open.runner import (
     warm_up_connections,
 )
 from race_to_open.scheduling import (
+    first_slot,
     parse_time_today,
     resolve_run_epochs,
     sleep_until,
@@ -113,6 +114,10 @@ async def _run_live(now_mode: bool, state_path: Path, confirmed_target: float | 
     clock_offset = 0.0
     clock_source = "local"
     clock_rtt = None
+    clock_samples = None
+    clock_best_rtt_ms = None
+    clock_spread_ms = None
+    lead_seconds = 0.0
     if now_mode:
         horizon_epoch = time.time()
     else:
@@ -163,38 +168,6 @@ async def _run_live(now_mode: bool, state_path: Path, confirmed_target: float | 
             print("--now mode submits live orders after warm-up.")
             warmup_budget = 2.0
         else:
-            if cfg.auto_clock_sync:
-                now = time.time()
-                warmup_target = ramp_epoch - cfg.warmup_lead_seconds
-                max_sync_s = min(2.0, max(0.0, warmup_target - now))
-                if max_sync_s > 0.1:
-                    try:
-                        measured_offset, clock_rtt, clk_src = await asyncio.wait_for(
-                            get_clock_offset(
-                                session,
-                                cfg.url,
-                                base_url=mts_base_from_order_url(cfg.url),
-                                token=headers_list[0].get("authorization") if headers_list else None,
-                            ),
-                            timeout=max_sync_s,
-                        )
-                        if clk_src.startswith(("ntp:", "server-time:")):
-                            clock_source = clk_src
-                            clock_offset = measured_offset
-                            ramp_epoch -= clock_offset
-                            target_epoch -= clock_offset
-                            if cfg.send_end_epoch is not None:
-                                cfg.send_end_epoch -= clock_offset
-                            print(f"[clock] Sync via {clock_source}: offset={clock_offset*1000:+.1f}ms, "
-                                  f"rtt={clock_rtt*1000:.1f}ms")
-                        else:
-                            clock_source = "http-date"
-                            print("[clock] HTTP Date too coarse for dispatch; using unadjusted local clock.")
-                    except Exception as e:
-                        print(f"[clock] Sync skipped ({e}); using unadjusted local clock.")
-                else:
-                    print("[clock] Sync skipped (insufficient time before warm-up/ramp); using unadjusted local clock.")
-
             warmup_epoch = ramp_epoch - cfg.warmup_lead_seconds
             if warmup_epoch > time.time():
                 print(f"Waiting until warm-up time (~{cfg.warmup_lead_seconds:.1f}s before ramp start)...")
@@ -210,6 +183,53 @@ async def _run_live(now_mode: bool, state_path: Path, confirmed_target: float | 
                 )
             except TimeoutError:
                 print("[warmup] Deadline reached; warm connection not confirmed.")
+
+        if not now_mode and cfg.auto_clock_sync:
+            now = time.time()
+            sync_budget = min(max(1.0, cfg.warmup_lead_seconds - 1.0), max(0.0, max(ramp_epoch, target_epoch) - now - 0.2))
+            if sync_budget > 0.1:
+                try:
+                    sync_res = await get_clock_offset(
+                        session,
+                        cfg.url,
+                        base_url=mts_base_from_order_url(cfg.url),
+                        token=headers_list[0].get("authorization") if headers_list else None,
+                        sample_count=cfg.clock_samples,
+                        max_spread_seconds=cfg.clock_max_spread_ms / 1000.0,
+                        timeout=sync_budget,
+                    )
+                    measured_offset, clock_rtt, clk_src = sync_res[:3]
+                    clock_samples = getattr(sync_res, "samples", None)
+                    clock_best_rtt_ms = getattr(sync_res, "best_rtt_ms", None)
+                    clock_spread_ms = getattr(sync_res, "spread_ms", None)
+                    if clk_src.startswith(("ntp:", "server-time:")):
+                        clock_source = clk_src
+                        clock_offset = measured_offset
+                        order_path_rtt = clock_rtt if clk_src.startswith("server-time:") else None
+                        comp_target, lead_seconds = first_slot(
+                            target_epoch,
+                            clock_offset=clock_offset,
+                            best_rtt=order_path_rtt,
+                            margin=cfg.lead_margin_ms / 1000.0,
+                            lead_max=cfg.lead_max_ms / 1000.0,
+                            enabled=cfg.lead_compensation,
+                        )
+                        ramp_epoch -= clock_offset + lead_seconds
+                        target_epoch = comp_target
+                        if cfg.send_end_epoch is not None:
+                            cfg.send_end_epoch -= clock_offset
+                        print(f"[clock] Sync via {clock_source}: offset={clock_offset*1000:+.1f}ms, "
+                              f"rtt={clock_rtt*1000:.1f}ms")
+                        if lead_seconds > 0:
+                            print(f"[clock] Lead compensation: {lead_seconds*1000:+.1f}ms before server open")
+                    else:
+                        clock_source = "http-date"
+                        print("[clock] HTTP Date too coarse for dispatch; using unadjusted local clock.")
+                except Exception as e:
+                    print(f"[clock] Sync skipped ({e}); using unadjusted local clock.")
+            else:
+                print("[clock] Sync skipped (insufficient time before ramp); using unadjusted local clock.")
+
         if now_mode:
             ramp_epoch = target_epoch = time.time()
 
@@ -218,8 +238,18 @@ async def _run_live(now_mode: bool, state_path: Path, confirmed_target: float | 
             f"{MIN_DISPATCH_GAP_SECONDS * 1000:.0f} ms minimum dispatch gap."
         )
         try:
-            log_run_meta(ramp_epoch, target_epoch, cfg, clock_offset=clock_offset,
-                         clock_source=clock_source, clock_rtt=clock_rtt)
+            log_run_meta(
+                ramp_epoch,
+                target_epoch,
+                cfg,
+                clock_offset=clock_offset,
+                clock_source=clock_source,
+                clock_rtt=clock_rtt,
+                clock_samples=clock_samples,
+                clock_best_rtt_ms=clock_best_rtt_ms,
+                clock_spread_ms=clock_spread_ms,
+                lead_ms=round(lead_seconds * 1000.0, 1),
+            )
         except Exception as e:
             print(f"log_run_meta failed (non-fatal): {e}")
         if batch_create:
@@ -233,6 +263,7 @@ async def _run_live(now_mode: bool, state_path: Path, confirmed_target: float | 
                 print(f"[batch-create] failed ({e}); falling back to concurrent send.")
                 _, accepted_counts = await run_open_window(
                     session, ramp_epoch, target_epoch, orders, headers_list, config=cfg, raise_on_uncertain=True,
+                    clock_offset=clock_offset,
                 )
             else:
                 accepted_counts = [1 if r["verdict"] == "accepted" else 0 for r in results]
@@ -244,12 +275,14 @@ async def _run_live(now_mode: bool, state_path: Path, confirmed_target: float | 
                     print("[batch-create] no accepted batch results; falling back to concurrent send.")
                     _, accepted_counts = await run_open_window(
                         session, ramp_epoch, target_epoch, orders, headers_list, config=cfg, raise_on_uncertain=True,
+                        clock_offset=clock_offset,
                     )
         else:
             _, accepted_counts = await run_open_window(
                 session, ramp_epoch, target_epoch, orders, headers_list, config=cfg, raise_on_uncertain=True,
                 before_first_dispatch=partial(persist_opening_run, state_path, cfg, orders,
                                               None if now_mode else horizon_epoch),
+                clock_offset=clock_offset,
             )
 
         print("Done.")

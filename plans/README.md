@@ -14,3 +14,4 @@ The repository has grown from a 2-script utility into a modular trading automati
 - `docs/superpowers/plans/2026-10-30-queue-watch.md`: Queue Watch implementation plan.
 - `docs/superpowers/specs/2026-10-29-queue-watch-design.md`: Queue Watch design specification.
 - `docs/superpowers/specs/2026-11-16-broker-rest-findings.md`: Live broker REST endpoint audit findings.
+- `plans/003-opening-dispatch-timing.md`: Opening-window dispatch timing (non-blocking dispatch, robust clock sync, latency-compensated first shot).

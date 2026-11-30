@@ -19,6 +19,8 @@ class AttemptRecord:
     error_codes: tuple[int, ...]
     wall_epoch: float | None
     rtt_ms: float | None
+    send_mono_offset_ms: float | None = None
+    send_server_epoch_ms: float | None = None
 
 
 @dataclass
@@ -53,6 +55,8 @@ def _replay(entry: dict) -> AttemptRecord:
             verdict = "unverified"
     historical = entry.get("classification")
     rtt = entry.get("rtt_ms")
+    mono_off = entry.get("send_mono_offset_ms")
+    server_epoch = entry.get("send_server_epoch_ms")
     return AttemptRecord(
         account=account_from_label(entry.get("label")),
         verdict=verdict,
@@ -60,6 +64,8 @@ def _replay(entry: dict) -> AttemptRecord:
         error_codes=order_error_codes(response) if verdict != "accepted" else (),
         wall_epoch=parse_iso(entry.get("wall_time")),
         rtt_ms=rtt if type(rtt) in (int, float) and math.isfinite(rtt) else None,
+        send_mono_offset_ms=float(mono_off) if type(mono_off) in (int, float) and math.isfinite(mono_off) else None,
+        send_server_epoch_ms=float(server_epoch) if type(server_epoch) in (int, float) and math.isfinite(server_epoch) else None,
     )
 
 

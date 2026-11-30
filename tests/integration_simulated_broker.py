@@ -30,7 +30,7 @@ class TestSimulatedBrokerHTTP(unittest.IsolatedAsyncioTestCase):
                         _, accepted = await run_open_window(
                             client, time.time(), target,
                             [{"symbolIsin": "SIM", "symbolName": "Simulated", "quantity": 1, "price": 100}],
-                            [{}, {}], config=cfg, log_fn=lambda *args: attempts.append(args),
+                            [{}, {}], config=cfg, log_fn=lambda *args, **kwargs: attempts.append(args),
                         )
                 self.assertEqual(accepted, [1, 1])
                 self.assertEqual([row[-1] for row in attempts], ["accepted", "accepted"])

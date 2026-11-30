@@ -103,6 +103,27 @@ class TestOrderCapHolds(unittest.TestCase):
         self.assertEqual(accepted, [2])
         self.assertEqual(session.sent, 3)
 
+    def test_cap_not_exceeded_with_overlapping_in_flight_sends(self):
+        # T1.2: When RTT > min_dispatch_gap, multiple orders are in-flight concurrently,
+        # but in_flight counts against order_cap so total sent never exceeds order_cap.
+        async def go():
+            open_event = asyncio.Event()
+            open_event.set()
+            # RTT of 0.8s with gap of 0.35s allows overlapping in-flight sends
+            session = _FakeSession(0.8, open_event)
+            orders = [{"price": 10, "quantity": 1, "side": 0, "symbolIsin": "X", "symbolName": "Y"}]
+            now = time.time()
+            sent, accepted = await run_open_window(
+                session, now, now, orders, [{}], config=self.cfg, log_fn=lambda *a, **kw: None
+            )
+            return session, sent, accepted
+
+        session, sent, accepted = asyncio.run(go())
+        self.assertEqual(accepted, [2])
+        self.assertEqual(session.accepted, 2)
+        self.assertEqual(session.sent, 2)
+        self.assertGreaterEqual(session.max_in_flight, 2)
+
 
 if __name__ == "__main__":
     unittest.main()

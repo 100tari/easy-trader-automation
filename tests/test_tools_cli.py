@@ -76,6 +76,56 @@ class TestToolsPackage(unittest.TestCase):
             self.assertIn("1 run(s) identified", out)
             self.assertIn("+100.0 ms", out)
 
+    def test_analyze_logs_opening_timing_handles_out_of_order_completion(self):
+        """Review: In non-blocking dispatch, log lines may complete out of order.
+
+        Earliest send is determined by send_mono_offset_ms / send_server_epoch_ms,
+        not the first row in the run attempts list.
+        """
+        from tools import analyze_logs
+
+        with tempfile.TemporaryDirectory() as td:
+            log_file = Path(td) / "run-2026-11-30.jsonl"
+            log_file.write_text(
+                json.dumps({
+                    "type": "run_meta",
+                    "ramp_time": "2026-11-30T08:44:57.000",
+                    "target_time": "2026-11-30T08:45:00.000+03:30",
+                    "clock_offset_ms": 100.0,
+                    "lead_ms": 20.0,
+                }) + "\n"
+                # Row 1 in file: completed fast (rtt=50ms), but sent second at offset 400ms
+                + json.dumps({
+                    "label": "acc#1-req#2",
+                    "wall_time": "2026-11-30T08:45:00.450",
+                    "send_mono_offset_ms": 400.0,
+                    "send_server_epoch_ms": 1796015700500.0,
+                    "rtt_ms": 50.0,
+                    "status": 200,
+                    "classification": "accepted",
+                    "response": {"isSuccessful": True, "id": "2"},
+                }) + "\n"
+                # Row 2 in file: completed slow (rtt=1200ms), but sent first at offset 0ms
+                + json.dumps({
+                    "label": "acc#1-req#1",
+                    "wall_time": "2026-11-30T08:45:01.200",
+                    "send_mono_offset_ms": 0.0,
+                    "send_server_epoch_ms": 1796015700100.0,
+                    "rtt_ms": 1200.0,
+                    "status": 200,
+                    "classification": "accepted",
+                    "response": {"isSuccessful": True, "id": "1"},
+                }) + "\n",
+                encoding="utf-8",
+            )
+            buf = io.StringIO()
+            with contextlib.redirect_stdout(buf):
+                analyze_logs.analyze([str(log_file)])
+            out = buf.getvalue()
+            # First send was req#1 at server epoch 1764481500100.0
+            # Target server is target_epoch + offset(100) + lead(20)
+            self.assertIn("First send vs target: -20.0 ms", out)
+
     def test_replay_keeps_file_boundaries_and_skips_damaged_evidence(self):
         from tools import analyze_logs
 

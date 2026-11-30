@@ -38,7 +38,10 @@ class TestOpenCLI(unittest.IsolatedAsyncioTestCase):
             patch("race_to_open.cli.aiohttp.ClientSession", return_value=session),
             patch("race_to_open.cli.time", SimpleNamespace(time=lambda: now)),
             patch("race_to_open.cli.sleep_until"),
-            patch("race_to_open.cli.get_clock_offset", return_value=(0.4, 0.025, sync_source)),
+            patch(
+                "race_to_open.cli.get_clock_offset",
+                return_value=sync_source if hasattr(sync_source, "samples") else (0.4, 0.025, sync_source),
+            ),
             patch("race_to_open.cli.warm_up_connections", new=AsyncMock(side_effect=warm_up)),
             patch("race_to_open.cli.log_run_meta") as log,
             patch("race_to_open.cli.run_open_window", return_value=(1, [1])) as run,
@@ -62,6 +65,19 @@ class TestOpenCLI(unittest.IsolatedAsyncioTestCase):
         self.assertAlmostEqual(target, 1011.6)
         self.assertEqual(meta["clock_source"], "ntp:example")
         self.assertEqual(meta["clock_rtt"], 0.025)
+
+    async def test_cli_logs_clock_samples_and_stats(self):
+        """T2.3: cli logs clock_samples, clock_best_rtt_ms, clock_spread_ms from ClockSyncResult."""
+        from broker.clock import ClockSyncResult
+
+        res = ClockSyncResult(
+            0.150, 0.040, "server-time:https://example",
+            samples=8, best_rtt_ms=40.0, spread_ms=15.0
+        )
+        _, meta, _ = await self.simulate([], res)
+        self.assertEqual(meta["clock_samples"], 8)
+        self.assertEqual(meta["clock_best_rtt_ms"], 40.0)
+        self.assertEqual(meta["clock_spread_ms"], 15.0)
 
 
     async def test_server_time_sync_receives_auth_token(self):

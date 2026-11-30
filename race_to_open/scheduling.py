@@ -21,6 +21,33 @@ def sleep_until(target_epoch_time: float, spin_wait_window: float = 0.015) -> No
             return
 
 
+def first_slot(
+    target_epoch: float,
+    clock_offset: float = 0.0,
+    best_rtt: float | None = None,
+    *,
+    margin: float = 0.010,
+    lead_max: float = 0.060,
+    enabled: bool = False,
+) -> tuple[float, float]:
+    """Compute (compensated_target_epoch, lead_seconds).
+
+    When enabled and best_rtt is known:
+        one_way = best_rtt / 2.0
+        lead = clamp(one_way - margin, 0, lead_max)
+    Otherwise lead = 0.0.
+
+    compensated_target = (target_epoch - clock_offset) - lead
+    Returns (compensated_target, lead).
+    """
+    if not enabled or best_rtt is None or best_rtt <= 0:
+        return target_epoch - clock_offset, 0.0
+
+    one_way = best_rtt / 2.0
+    lead = max(0.0, min(one_way - margin, lead_max))
+    return (target_epoch - clock_offset) - lead, lead
+
+
 def parse_time_today(time_str: str, now: datetime) -> datetime:
     """Parse HH:MM[:SS[.fraction]] on `now`'s date without rolling to tomorrow."""
     parts = time_str.strip().split(":")

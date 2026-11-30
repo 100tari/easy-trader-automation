@@ -104,6 +104,12 @@ Configure your parameters inside `.env`:
 | `SEND_END_TIME` | _(empty)_ | Optional hard stop for new sends (`HH:MM:SS[.fff]`, same day as `TARGET_OPEN_TIME`, must be after it). Empty = only the tail window ends the run. |
 | `MAX_SENDS` | `0` | Stop scheduling after this many send ticks. `0` = off. |
 | `ACCOUNT_STAGGER_MS` | `0` | Extra lower bound for an account's start within a tick (zero-based index × value). `0` removes this bound, not shared pacing. |
+| `CLOCK_SAMPLES` | `8` | Number of broker server-time queries sampled over a warm connection during preparation. |
+| `CLOCK_MAX_SPREAD_MS` | `40.0` | Maximum acceptable offset spread (ms) across warm clock samples before falling back to NTP or issuing a warning. |
+| `IN_FLIGHT_DRAIN_SECONDS` | `5.0` | Hard deadline for in-flight requests to complete when the cutoff is reached or a stop condition fires. |
+| `LEAD_COMPENSATION` | `0` | Latency compensation for the first shot. `1` offsets the first slot by estimated one-way latency (`rtt/2 - LEAD_MARGIN_MS`). Default `0` (disabled). |
+| `LEAD_MARGIN_MS` | `10.0` | Safety margin (ms) subtracted from one-way delay to avoid early arrival (broker rejection). |
+| `LEAD_MAX_MS` | `60.0` | Upper limit (ms) on lead compensation. |
 | `VOLUME_STEP` | `0` | Lower the quantity by this much each tick (floor 1, never above the order quantity) so repeated orders differ. **Untested against the broker.** `0` = off. |
 | `VOLUME_STEP_RESET` | `0` | Return to full quantity every N ticks. `0` = never. |
 | `NUM_ACCOUNTS` | `2` | Number of trading accounts to login and submit orders for. |
@@ -148,7 +154,7 @@ If an opening attempt has an uncertain outcome, the next run is blocked. Check t
 ```
 
 ### Offline Log Calibration (`tools/analyze_logs.py`)
-After a trading session, replay broker verdicts, summarize client timing, and compare reclassified results against historical labels without printing broker payloads:
+After a trading session, replay broker verdicts, summarize client timing, print per-run first send delta vs target open time and response arrival, and compare reclassified results against historical labels without printing broker payloads:
 ```bash
 .venv/bin/python -m tools.analyze_logs
 ```
@@ -157,10 +163,10 @@ After a trading session, replay broker verdicts, summarize client timing, and co
 1. **Multi-User Token Check:** The script validates your existing Bearer tokens (`EASYTRADER_BEARER_TOKEN_1`, `EASYTRADER_BEARER_TOKEN_2`, etc.) based on `NUM_ACCOUNTS`.
 2. **Sequential Browser Login Prompts:** For any accounts with missing or expired tokens, a headed Chromium browser window pops up using a distinct local user profile (e.g. `./.playwright_session_1`, `./.playwright_session_2`). Log in and enter OTP.
 3. **Session Interception:** Once logged in, the script intercepts the token, saves it to `.env` under the correct index, closes the browser, and proceeds to check the next account.
-4. **Prepare:** Connections warm up with a bounded read-only request. New orders wait until the target.
-5. **Dispatch:** One order at a time. Starts are at least 350 ms apart across accounts in this process. This local safety margin is not a statement of broker policy.
-6. **Stop:** Each account has an acceptance cap and failure limit. An interval or hours rejection stops the run. A transport failure or ambiguous verdict stops submissions and requires checking order status at the broker before running again.
-7. **Logging:** Detailed JSON logs are written to `logs/run-YYYY-MM-DD.jsonl`.
+4. **Prepare:** Connections warm up with a bounded read-only request. When `AUTO_CLOCK_SYNC` is active, multiple samples of broker server-time are collected over the warm connection to establish a tight offset and RTT error bound.
+5. **Dispatch:** Non-blocking monotonic pacing. Starts are at least 350 ms apart across accounts in this process (`MIN_DISPATCH_GAP_SECONDS`). Subsequent slot dispatches are not blocked by slow in-flight responses, while in-flight requests count strictly against `ORDER_CAP`. Optional `LEAD_COMPENSATION=1` offsets the first send by measured one-way latency.
+6. **Stop:** Each account has an acceptance cap and failure limit. An interval or hours rejection stops the run. A transport failure or ambiguous verdict stops submissions, drains in-flight work with a hard deadline (`IN_FLIGHT_DRAIN_SECONDS`), and requires checking order status at the broker before running again.
+7. **Logging:** Detailed JSON logs with per-attempt send mono offsets and server timestamps are written to `logs/run-YYYY-MM-DD.jsonl`.
  
 ---
 
