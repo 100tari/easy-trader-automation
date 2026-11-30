@@ -14,12 +14,15 @@ from broker.drafts import batch_create_orders, stage_drafts
 from broker.clock import mts_base_from_order_url
 from race_to_open.config import RunConfig
 from race_to_open.scheduling import (
+    accounts_to_send,
     compute_send_interval,
     next_slot,
     step_quantity,
 )
 from race_to_open.verdict import classify_open_attempt
 
+
+import asyncio as _real_asyncio
 
 # The observed broker minimum was 300 ms. Neither its scope nor its arrival
 # clock is established, so use a conservative run-wide client dispatch floor.
@@ -215,15 +218,92 @@ async def run_open_window(
     accepted_counts = [0] * num_accs
     consecutive_failures = [0] * num_accs
     active_accounts = set(range(num_accs)) if cfg.order_cap > 0 else set()
+    in_flight = [0] * num_accs
+    in_flight_tasks = set()
+    stop_scheduling = False
+    terminal_exception = None
+    uncertain_message = None
 
     async def wait_for_slot(slot):
-        if slot >= cutoff:
+        if stop_scheduling or slot >= cutoff:
             return False
-        while (remaining := slot - time.perf_counter()) > 0:
+        while not stop_scheduling and (remaining := slot - time.perf_counter()) > 0:
             await asyncio.sleep(remaining)
-        return time.perf_counter() < cutoff
+            await _real_asyncio.sleep(0)
+        return not stop_scheduling and time.perf_counter() < cutoff
 
-    while active_accounts and (not cfg.max_sends or sent_count < cfg.max_sends):
+    async def _dispatch_order(
+        idx: int,
+        order_spec: dict,
+        headers: dict,
+        label: str,
+        dispatch_mono: float,
+        mono_offset_ms: float,
+        server_epoch_ms: float,
+    ) -> None:
+        nonlocal stop_scheduling, terminal_exception, uncertain_message
+        wall_send_time = time.time()
+        try:
+            status, data = await _send(session, order_spec, headers, label)
+        except Exception as e:
+            status, data = None, str(e)
+        finally:
+            in_flight[idx] -= 1
+
+        elapsed = time.perf_counter() - dispatch_mono
+        classification = classify_open_attempt(status, data)
+        try:
+            try:
+                _log(
+                    label,
+                    wall_send_time,
+                    elapsed,
+                    status,
+                    data,
+                    classification,
+                    send_mono_offset_ms=mono_offset_ms,
+                    send_server_epoch_ms=server_epoch_ms,
+                )
+            except TypeError:
+                _log(label, wall_send_time, elapsed, status, data, classification)
+        except Exception as e:
+            print(f"[{label}] log_attempt failed: {e}")
+
+        if classification in ("network_error", "unknown"):
+            msg = (f"[{label}] Outcome uncertain ({classification}). "
+                   "Reconcile this order with the broker before running again.")
+            uncertain_message = msg
+            stop_scheduling = True
+            if raise_on_uncertain:
+                terminal_exception = OpeningStateError(msg)
+        elif classification in ("order_interval", "submission_hours"):
+            print(f"[{label}] Broker rejected submission ({classification}); stopping this run.")
+            stop_scheduling = True
+        elif classification == "invalid_price":
+            print(f"[{label}] Broker rejected the price; check the order's price band before rerunning.")
+            active_accounts.discard(idx)
+        elif classification == "accepted":
+            accepted_counts[idx] += 1
+            consecutive_failures[idx] = 0
+            if accepted_counts[idx] >= cfg.order_cap:
+                active_accounts.discard(idx)
+        elif classification == "real_failure":
+            consecutive_failures[idx] += 1
+            if consecutive_failures[idx] >= cfg.max_consecutive_real_failures:
+                print(f"[{label}] Account reached the failure limit; stopping submissions for it.")
+                active_accounts.discard(idx)
+
+    # ponytail: non-blocking monotonic dispatch; in-flight tasks drain with timeout.
+    while not stop_scheduling and active_accounts and (not cfg.max_sends or sent_count < cfg.max_sends):
+        available = accounts_to_send(active_accounts, accepted_counts, in_flight, cfg.order_cap)
+        if not available:
+            if in_flight_tasks:
+                done, pending = await asyncio.wait(in_flight_tasks, return_when=asyncio.FIRST_COMPLETED)
+                in_flight_tasks = pending
+                continue
+            else:
+                break
+
         tick_start = max(next_tick, next_dispatch)
         if not await wait_for_slot(tick_start):
             break
@@ -237,70 +317,46 @@ async def run_open_window(
                 ),
             )
         tick_counted = False
-        for idx in sorted(active_accounts):
+        available = accounts_to_send(active_accounts, accepted_counts, in_flight, cfg.order_cap)
+        for idx in available:
+            if stop_scheduling:
+                break
+            if accepted_counts[idx] + in_flight[idx] >= cfg.order_cap:
+                continue
             slot = max(next_dispatch, tick_start + idx * cfg.account_stagger_seconds)
             if not await wait_for_slot(slot):
-                return sent_count, accepted_counts
+                stop_scheduling = True
+                break
             if before_first_dispatch is not None:
                 before_first_dispatch()
                 before_first_dispatch = None
                 if time.perf_counter() >= cutoff:
-                    return sent_count, accepted_counts
+                    stop_scheduling = True
+                    break
             if not tick_counted:
                 sent_count += 1
                 tick_counted = True
             label = f"acc#{idx+1}-req#{sent_count}"
-            wall_send_time = time.time()
             started = time.perf_counter()
             next_dispatch = started + MIN_DISPATCH_GAP_SECONDS
             mono_offset_ms = (started - mono_start) * 1000.0
-            server_epoch_ms = (wall_send_time + clock_offset) * 1000.0
-            try:
-                status, data = await _send(session, order_spec, headers_list[idx], label)
-            except Exception as e:
-                status, data = None, str(e)
-            elapsed = time.perf_counter() - started
-            classification = classify_open_attempt(status, data)
-            try:
-                try:
-                    _log(
-                        label,
-                        wall_send_time,
-                        elapsed,
-                        status,
-                        data,
-                        classification,
-                        send_mono_offset_ms=mono_offset_ms,
-                        send_server_epoch_ms=server_epoch_ms,
-                    )
-                except TypeError:
-                    _log(label, wall_send_time, elapsed, status, data, classification)
-            except Exception as e:
-                print(f"[{label}] log_attempt failed: {e}")
+            server_epoch_ms = (time.time() + clock_offset) * 1000.0
 
-            if classification in ("network_error", "unknown"):
-                message = (f"[{label}] Outcome uncertain ({classification}). "
-                           "Reconcile this order with the broker before running again.")
-                if raise_on_uncertain:
-                    raise OpeningStateError(message)
-                print(message)
-                return sent_count, accepted_counts
-            if classification in ("order_interval", "submission_hours"):
-                print(f"[{label}] Broker rejected submission ({classification}); stopping this run.")
-                return sent_count, accepted_counts
-            if classification == "invalid_price":
-                print(f"[{label}] Broker rejected the price; check the order's price band before rerunning.")
-                active_accounts.discard(idx)
-            elif classification == "accepted":
-                accepted_counts[idx] += 1
-                consecutive_failures[idx] = 0
-                if accepted_counts[idx] >= cfg.order_cap:
-                    active_accounts.discard(idx)
-            elif classification == "real_failure":
-                consecutive_failures[idx] += 1
-                if consecutive_failures[idx] >= cfg.max_consecutive_real_failures:
-                    print(f"[{label}] Account reached the failure limit; stopping submissions for it.")
-                    active_accounts.discard(idx)
+            in_flight[idx] += 1
+            task = asyncio.create_task(
+                _dispatch_order(
+                    idx,
+                    order_spec,
+                    headers_list[idx],
+                    label,
+                    started,
+                    mono_offset_ms,
+                    server_epoch_ms,
+                )
+            )
+            in_flight_tasks.add(task)
+            task.add_done_callback(in_flight_tasks.discard)
+            await _real_asyncio.sleep(0)
 
         next_tick = next_slot(
             tick_start,
@@ -317,6 +373,33 @@ async def run_open_window(
             time.perf_counter(),
             cfg.skip_missed_slots,
         )
+
+    drain_timeout = getattr(cfg, "in_flight_drain_seconds", 5.0)
+    cancelled_exc = None
+    if in_flight_tasks:
+        try:
+            while in_flight_tasks:
+                done, pending = await asyncio.wait(in_flight_tasks, timeout=drain_timeout)
+                in_flight_tasks = pending
+                for t in done:
+                    if t.cancelled():
+                        cancelled_exc = asyncio.CancelledError()
+                    else:
+                        exc = t.exception()
+                        if isinstance(exc, (asyncio.CancelledError, KeyboardInterrupt)):
+                            cancelled_exc = exc
+                if not done:
+                    print("[drain] Timeout waiting for in-flight requests to complete.")
+                    break
+        except Exception as e:
+            print(f"[drain] Error during task drain: {e}")
+
+    if cancelled_exc is not None:
+        raise cancelled_exc
+    if terminal_exception is not None:
+        raise terminal_exception
+    if uncertain_message is not None:
+        print(uncertain_message)
 
     return sent_count, accepted_counts
 
