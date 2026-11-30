@@ -17,6 +17,7 @@ class PriceWidget(QWidget):
         super().__init__(parent)
         self._sta_min: float | None = None
         self._sta_max: float | None = None
+        self._closing_price: float | None = None
 
         layout = QVBoxLayout(self)
         layout.setContentsMargins(2, 2, 2, 2)
@@ -48,8 +49,16 @@ class PriceWidget(QWidget):
         self.max_chip.setCursor(Qt.CursorShape.PointingHandCursor)
         self.max_chip.clicked.connect(self._on_max_clicked)
 
+        self.tal_chip = QPushButton("TAL: —")
+        self.tal_chip.setProperty("role", "range-chip-tal")
+        self.tal_chip.setEnabled(False)
+        self.tal_chip.setToolTip("TAL (no price change) closing price — Click to apply")
+        self.tal_chip.setCursor(Qt.CursorShape.PointingHandCursor)
+        self.tal_chip.clicked.connect(self._on_tal_clicked)
+
         chips_layout.addWidget(self.min_chip)
         chips_layout.addWidget(self.max_chip)
+        chips_layout.addWidget(self.tal_chip)
         layout.addLayout(chips_layout)
 
         if initial_price:
@@ -80,9 +89,16 @@ class PriceWidget(QWidget):
             self.price_input.setText(str(price))
         self._validate_range()
 
-    def set_range(self, sta_min: float | int | None, sta_max: float | int | None) -> None:
+    def set_range(
+        self,
+        sta_min: float | int | None,
+        sta_max: float | int | None,
+        closing_price: float | int | None = None,
+        is_tal: bool = False,
+    ) -> None:
         self._sta_min = float(sta_min) if sta_min is not None and sta_min > 0 else None
         self._sta_max = float(sta_max) if sta_max is not None and sta_max > 0 else None
+        self._closing_price = float(closing_price) if closing_price is not None and closing_price > 0 else None
 
         if self._sta_min is not None:
             self.min_chip.setText(f"▼ {int(self._sta_min):,}")
@@ -100,10 +116,24 @@ class PriceWidget(QWidget):
             self.max_chip.setText("Max: —")
             self.max_chip.setEnabled(False)
 
+        if self._closing_price is not None:
+            self.tal_chip.setText(f"TAL {int(self._closing_price):,}")
+            self.tal_chip.setEnabled(True)
+            self.tal_chip.setToolTip(f"Closing price: {int(self._closing_price):,} Rials (Click to fill)")
+        else:
+            self.tal_chip.setText("TAL: —")
+            self.tal_chip.setEnabled(False)
+
         self._validate_range()
+
+        if is_tal and self._closing_price is not None:
+            self.set_price(self._closing_price)
 
     def get_range(self) -> tuple[float | None, float | None]:
         return self._sta_min, self._sta_max
+
+    def get_closing_price(self) -> float | None:
+        return self._closing_price
 
     def _on_min_clicked(self) -> None:
         if self._sta_min is not None:
@@ -112,6 +142,10 @@ class PriceWidget(QWidget):
     def _on_max_clicked(self) -> None:
         if self._sta_max is not None:
             self.set_price(self._sta_max)
+
+    def _on_tal_clicked(self) -> None:
+        if self._closing_price is not None:
+            self.set_price(self._closing_price)
 
     def _on_text_changed(self, text: str) -> None:
         self._validate_range()
