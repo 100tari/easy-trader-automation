@@ -151,6 +151,97 @@ class TestNonblockingDispatch(unittest.IsolatedAsyncioTestCase):
                 raise_on_uncertain=True,
             )
 
+    async def test_drain_timeout_cancels_pending_tasks_and_raises_uncertain(self):
+        """Review: Drain deadline is hard-bounded; tasks pending at timeout are cancelled and flagged uncertain."""
+        task_cancelled = False
+
+        async def hung_send(session, order_spec, headers, label=""):
+            nonlocal task_cancelled
+            try:
+                await asyncio.sleep(5.0)
+            except asyncio.CancelledError:
+                task_cancelled = True
+                raise
+            return 200, {"isSuccessful": True, "id": "hung"}
+
+        cfg = RunConfig(
+            order_cap=1,
+            tail_min_seconds=0.1,
+            in_flight_drain_seconds=0.1,
+        )
+        now = time.time()
+        orders = [{"price": 100, "quantity": 10}]
+        headers = [{}]
+
+        t0 = time.monotonic()
+        with self.assertRaises(OpeningStateError) as ctx:
+            await run_open_window(
+                None,
+                now,
+                now,
+                orders,
+                headers,
+                config=cfg,
+                send_fn=hung_send,
+                log_fn=lambda *a, **k: None,
+                raise_on_uncertain=True,
+            )
+        elapsed = time.monotonic() - t0
+        self.assertLess(elapsed, 1.0, f"Drain did not respect timeout: elapsed {elapsed:.2f}s")
+        self.assertTrue(task_cancelled, "Pending task was not cancelled on drain timeout")
+        self.assertIn("timed out", str(ctx.exception).lower())
+
+    async def test_invalid_price_discards_account(self):
+        """Review: invalid_price classification discards the account from active accounts."""
+        async def bad_price_send(session, order_spec, headers, label=""):
+            return 200, {"isSuccessful": False, "omsError": [{"code": 7003}], "message": "invalid price"}
+
+        cfg = RunConfig(
+            order_cap=5,
+            tail_min_seconds=1.0,
+        )
+        now = time.time()
+        sent, accepted = await run_open_window(
+            None,
+            now,
+            now,
+            [{"price": 100}],
+            [{}],
+            config=cfg,
+            send_fn=bad_price_send,
+            log_fn=lambda *a, **k: None,
+        )
+        self.assertEqual(sent, 1)
+        self.assertEqual(accepted, [0])
+
+    async def test_real_failure_limit_discards_account(self):
+        """Review: consecutive real failures reaching max_consecutive_real_failures stops submissions."""
+        send_count = 0
+
+        async def fail_send(session, order_spec, headers, label=""):
+            nonlocal send_count
+            send_count += 1
+            return 200, {"isSuccessful": False, "message": "حداقل سفارش خرید"}
+
+        cfg = RunConfig(
+            order_cap=10,
+            max_consecutive_real_failures=2,
+            tail_min_seconds=2.0,
+        )
+        now = time.time()
+        sent, accepted = await run_open_window(
+            None,
+            now,
+            now,
+            [{"price": 100}],
+            [{}],
+            config=cfg,
+            send_fn=fail_send,
+            log_fn=lambda *a, **k: None,
+        )
+        self.assertEqual(sent, 2)
+        self.assertEqual(accepted, [0])
+
 
 if __name__ == "__main__":
     unittest.main()

@@ -21,9 +21,6 @@ from race_to_open.scheduling import (
 )
 from race_to_open.verdict import classify_open_attempt
 
-
-import asyncio as _real_asyncio
-
 # The observed broker minimum was 300 ms. Neither its scope nor its arrival
 # clock is established, so use a conservative run-wide client dispatch floor.
 MIN_DISPATCH_GAP_SECONDS = 0.350
@@ -213,7 +210,7 @@ async def run_open_window(
     if cfg.send_end_epoch is not None:
         deadline = min(deadline, cfg.send_end_epoch)
     cutoff = mono_start + (deadline - wall_start)
-    next_tick = mono_start + max(0.0, max(ramp_epoch, target_epoch) - wall_start)
+    next_tick = mono_start + max(0.0, target_epoch - wall_start)
     next_dispatch = mono_start
     sent_count = 0
     num_accs = len(headers_list)
@@ -231,7 +228,6 @@ async def run_open_window(
             return False
         while not stop_scheduling and (remaining := slot - time.perf_counter()) > 0:
             await asyncio.sleep(remaining)
-            await _real_asyncio.sleep(0)
         return not stop_scheduling and time.perf_counter() < cutoff
 
     async def _dispatch_order(
@@ -255,19 +251,16 @@ async def run_open_window(
         elapsed = time.perf_counter() - dispatch_mono
         classification = classify_open_attempt(status, data)
         try:
-            try:
-                _log(
-                    label,
-                    wall_send_time,
-                    elapsed,
-                    status,
-                    data,
-                    classification,
-                    send_mono_offset_ms=mono_offset_ms,
-                    send_server_epoch_ms=server_epoch_ms,
-                )
-            except TypeError:
-                _log(label, wall_send_time, elapsed, status, data, classification)
+            _log(
+                label,
+                wall_send_time,
+                elapsed,
+                status,
+                data,
+                classification,
+                send_mono_offset_ms=mono_offset_ms,
+                send_server_epoch_ms=server_epoch_ms,
+            )
         except Exception as e:
             print(f"[{label}] log_attempt failed: {e}")
 
@@ -295,13 +288,25 @@ async def run_open_window(
                 print(f"[{label}] Account reached the failure limit; stopping submissions for it.")
                 active_accounts.discard(idx)
 
-    # ponytail: non-blocking monotonic dispatch; in-flight tasks drain with timeout.
+    # ponytail: non-blocking monotonic dispatch; in-flight tasks drain with hard timeout.
     while not stop_scheduling and active_accounts and (not cfg.max_sends or sent_count < cfg.max_sends):
         available = accounts_to_send(active_accounts, accepted_counts, in_flight, cfg.order_cap)
         if not available:
             if in_flight_tasks:
-                done, pending = await asyncio.wait(in_flight_tasks, return_when=asyncio.FIRST_COMPLETED)
-                in_flight_tasks = pending
+                remaining_cutoff = max(0.0, cutoff - time.perf_counter())
+                if remaining_cutoff <= 0:
+                    break
+                done, _ = await asyncio.wait(
+                    in_flight_tasks, timeout=remaining_cutoff, return_when=asyncio.FIRST_COMPLETED
+                )
+                if not done:
+                    break
+                in_flight_tasks.difference_update(done)
+                for t in done:
+                    if not t.cancelled():
+                        exc = t.exception()
+                        if exc is not None:
+                            print(f"[runner] In-flight task error: {exc}")
                 continue
             else:
                 break
@@ -358,7 +363,7 @@ async def run_open_window(
             )
             in_flight_tasks.add(task)
             task.add_done_callback(in_flight_tasks.discard)
-            await _real_asyncio.sleep(0)
+            await asyncio.sleep(0)
 
         next_tick = next_slot(
             tick_start,
@@ -376,13 +381,22 @@ async def run_open_window(
             cfg.skip_missed_slots,
         )
 
-    drain_timeout = getattr(cfg, "in_flight_drain_seconds", 5.0)
+    drain_deadline = time.perf_counter() + cfg.in_flight_drain_seconds
     cancelled_exc = None
     if in_flight_tasks:
         try:
             while in_flight_tasks:
-                done, pending = await asyncio.wait(in_flight_tasks, timeout=drain_timeout)
-                in_flight_tasks = pending
+                remaining_drain = max(0.0, drain_deadline - time.perf_counter())
+                if remaining_drain <= 0:
+                    print("[drain] Timeout waiting for in-flight requests to complete.")
+                    break
+                done, _ = await asyncio.wait(
+                    in_flight_tasks, timeout=remaining_drain, return_when=asyncio.FIRST_COMPLETED
+                )
+                if not done:
+                    print("[drain] Timeout waiting for in-flight requests to complete.")
+                    break
+                in_flight_tasks.difference_update(done)
                 for t in done:
                     if t.cancelled():
                         cancelled_exc = asyncio.CancelledError()
@@ -390,11 +404,22 @@ async def run_open_window(
                         exc = t.exception()
                         if isinstance(exc, (asyncio.CancelledError, KeyboardInterrupt)):
                             cancelled_exc = exc
-                if not done:
-                    print("[drain] Timeout waiting for in-flight requests to complete.")
-                    break
+                        elif exc is not None:
+                            print(f"[drain] In-flight task error: {exc}")
         except Exception as e:
             print(f"[drain] Error during task drain: {e}")
+
+    if in_flight_tasks:
+        for t in in_flight_tasks:
+            t.cancel()
+        await asyncio.wait(in_flight_tasks)
+        msg = (
+            f"[drain] {len(in_flight_tasks)} in-flight request(s) timed out during shutdown. "
+            "Reconcile with broker before running again."
+        )
+        uncertain_message = msg
+        if raise_on_uncertain:
+            terminal_exception = OpeningStateError(msg)
 
     if cancelled_exc is not None:
         raise cancelled_exc

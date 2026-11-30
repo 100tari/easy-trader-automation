@@ -38,7 +38,7 @@ class TestOpenPolicy(unittest.IsolatedAsyncioTestCase):
         ):
             count = await run_open_window(
                 None, 1000, 1001, [{"quantity": 100}], [{} for _ in range(accounts)],
-                config=cfg, send_fn=send, log_fn=lambda *args: attempts.append(args),
+                config=cfg, send_fn=send, log_fn=lambda *args, **kwargs: attempts.append(args),
             )
         return starts, attempts, count, stdout.getvalue()
 
