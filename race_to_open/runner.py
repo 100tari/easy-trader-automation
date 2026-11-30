@@ -110,7 +110,17 @@ async def warm_up_connections(session, headers_list: list[dict], url: str) -> No
     await asyncio.gather(*(_warm(h, i) for i, h in enumerate(headers_list)))
 
 
-def log_attempt(label, wall_send_time, rtt, status, data, classification) -> None:
+def log_attempt(
+    label,
+    wall_send_time,
+    rtt,
+    status,
+    data,
+    classification,
+    *,
+    send_mono_offset_ms: float | None = None,
+    send_server_epoch_ms: float | None = None,
+) -> None:
     os.makedirs("logs", exist_ok=True)
     entry = {
         "label": label,
@@ -120,6 +130,10 @@ def log_attempt(label, wall_send_time, rtt, status, data, classification) -> Non
         "classification": classification,
         "response": data,
     }
+    if send_mono_offset_ms is not None:
+        entry["send_mono_offset_ms"] = round(send_mono_offset_ms, 1)
+    if send_server_epoch_ms is not None:
+        entry["send_server_epoch_ms"] = round(send_server_epoch_ms, 1)
     date_str = datetime.now().strftime("%Y-%m-%d")
     with open(f"logs/run-{date_str}.jsonl", "a", encoding="utf-8") as f:
         f.write(json.dumps(entry, ensure_ascii=False) + "\n")
@@ -133,6 +147,9 @@ def log_run_meta(
     *,
     clock_source: str = "local",
     clock_rtt: float | None = None,
+    clock_samples: int | None = None,
+    clock_best_rtt_ms: float | None = None,
+    clock_spread_ms: float | None = None,
 ) -> None:
     """Log one metadata line per run_open_window invocation for offline calibration."""
     os.makedirs("logs", exist_ok=True)
@@ -156,6 +173,9 @@ def log_run_meta(
         "clock_offset_ms": round(clock_offset * 1000, 1),
         "clock_source": clock_source,
         "clock_rtt_ms": None if clock_rtt is None else round(clock_rtt * 1000, 1),
+        "clock_samples": clock_samples,
+        "clock_best_rtt_ms": None if clock_best_rtt_ms is None else round(clock_best_rtt_ms, 1),
+        "clock_spread_ms": None if clock_spread_ms is None else round(clock_spread_ms, 1),
         "min_dispatch_gap_ms": round(MIN_DISPATCH_GAP_SECONDS * 1000),
     }
     date_str = datetime.now().strftime("%Y-%m-%d")
@@ -175,6 +195,7 @@ async def run_open_window(
     log_fn=None,
     raise_on_uncertain: bool = False,
     before_first_dispatch=None,
+    clock_offset: float = 0.0,
 ) -> tuple[int, list[int]]:
     """Dispatch serially from the target until the monotonic cutoff."""
     cfg = config if config is not None else RunConfig()
@@ -232,6 +253,8 @@ async def run_open_window(
             wall_send_time = time.time()
             started = time.perf_counter()
             next_dispatch = started + MIN_DISPATCH_GAP_SECONDS
+            mono_offset_ms = (started - mono_start) * 1000.0
+            server_epoch_ms = (wall_send_time + clock_offset) * 1000.0
             try:
                 status, data = await _send(session, order_spec, headers_list[idx], label)
             except Exception as e:
@@ -239,7 +262,19 @@ async def run_open_window(
             elapsed = time.perf_counter() - started
             classification = classify_open_attempt(status, data)
             try:
-                _log(label, wall_send_time, elapsed, status, data, classification)
+                try:
+                    _log(
+                        label,
+                        wall_send_time,
+                        elapsed,
+                        status,
+                        data,
+                        classification,
+                        send_mono_offset_ms=mono_offset_ms,
+                        send_server_epoch_ms=server_epoch_ms,
+                    )
+                except TypeError:
+                    _log(label, wall_send_time, elapsed, status, data, classification)
             except Exception as e:
                 print(f"[{label}] log_attempt failed: {e}")
 

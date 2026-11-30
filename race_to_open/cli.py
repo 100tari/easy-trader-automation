@@ -233,6 +233,7 @@ async def _run_live(now_mode: bool, state_path: Path, confirmed_target: float | 
                 print(f"[batch-create] failed ({e}); falling back to concurrent send.")
                 _, accepted_counts = await run_open_window(
                     session, ramp_epoch, target_epoch, orders, headers_list, config=cfg, raise_on_uncertain=True,
+                    clock_offset=clock_offset,
                 )
             else:
                 accepted_counts = [1 if r["verdict"] == "accepted" else 0 for r in results]
@@ -244,12 +245,14 @@ async def _run_live(now_mode: bool, state_path: Path, confirmed_target: float | 
                     print("[batch-create] no accepted batch results; falling back to concurrent send.")
                     _, accepted_counts = await run_open_window(
                         session, ramp_epoch, target_epoch, orders, headers_list, config=cfg, raise_on_uncertain=True,
+                        clock_offset=clock_offset,
                     )
         else:
             _, accepted_counts = await run_open_window(
                 session, ramp_epoch, target_epoch, orders, headers_list, config=cfg, raise_on_uncertain=True,
                 before_first_dispatch=partial(persist_opening_run, state_path, cfg, orders,
                                               None if now_mode else horizon_epoch),
+                clock_offset=clock_offset,
             )
 
         print("Done.")

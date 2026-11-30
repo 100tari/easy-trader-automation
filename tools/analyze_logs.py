@@ -53,6 +53,38 @@ def analyze(paths):
 
     print(f"Parsed {entry_count} log lines across {len(paths)} file(s), {len(runs)} run(s) identified.\n")
 
+    print("--- Per-run opening timing ---")
+    for i, run in enumerate(runs, 1):
+        target_iso = (run.meta or {}).get("target_time", "no-meta")
+        if not run.attempts:
+            continue
+        first_att = run.attempts[0]
+        clock_offset_ms = (run.meta or {}).get("clock_offset_ms", 0.0) or 0.0
+        target_epoch = parse_iso((run.meta or {}).get("target_time"))
+
+        first_send_str = "n/a"
+        if target_epoch is not None:
+            if first_att.send_server_epoch_ms is not None:
+                first_send_diff = first_att.send_server_epoch_ms - (target_epoch * 1000.0 + clock_offset_ms)
+                first_send_str = f"{first_send_diff:+.1f} ms"
+            elif first_att.wall_epoch is not None:
+                first_send_diff = (first_att.wall_epoch - target_epoch) * 1000.0
+                first_send_str = f"{first_send_diff:+.1f} ms"
+
+        first_accept = next((a for a in run.attempts if a.verdict == "accepted"), None)
+        if first_accept and first_accept.rtt_ms is not None:
+            accept_rtt = f"{first_accept.rtt_ms:.1f} ms"
+            if target_epoch is not None and first_accept.wall_epoch is not None:
+                resp_arrival = ((first_accept.wall_epoch + first_accept.rtt_ms / 1000.0) - target_epoch) * 1000.0
+                accept_str = f"{accept_rtt} (resp at {resp_arrival:+.1f} ms vs target)"
+            else:
+                accept_str = accept_rtt
+        else:
+            accept_str = "none accepted"
+
+        print(f"  Run #{i} ({target_iso}): First send vs target: {first_send_str} | First accepted response: {accept_str}")
+    print()
+
     print("--- Client start offset for first acknowledged order vs. TARGET_OPEN_TIME ---")
     if offsets:
         print(f"  samples: {len(offsets)}")
