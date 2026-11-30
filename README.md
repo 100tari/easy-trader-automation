@@ -157,10 +157,10 @@ After a trading session, replay broker verdicts, summarize client timing, and co
 1. **Multi-User Token Check:** The script validates your existing Bearer tokens (`EASYTRADER_BEARER_TOKEN_1`, `EASYTRADER_BEARER_TOKEN_2`, etc.) based on `NUM_ACCOUNTS`.
 2. **Sequential Browser Login Prompts:** For any accounts with missing or expired tokens, a headed Chromium browser window pops up using a distinct local user profile (e.g. `./.playwright_session_1`, `./.playwright_session_2`). Log in and enter OTP.
 3. **Session Interception:** Once logged in, the script intercepts the token, saves it to `.env` under the correct index, closes the browser, and proceeds to check the next account.
-4. **Prepare:** Connections warm up with a bounded read-only request. New orders wait until the target.
-5. **Dispatch:** One order at a time. Starts are at least 350 ms apart across accounts in this process. This local safety margin is not a statement of broker policy.
-6. **Stop:** Each account has an acceptance cap and failure limit. An interval or hours rejection stops the run. A transport failure or ambiguous verdict stops submissions and requires checking order status at the broker before running again.
-7. **Logging:** Detailed JSON logs are written to `logs/run-YYYY-MM-DD.jsonl`.
+4. **Prepare:** Connections warm up with a bounded read-only request. When `AUTO_CLOCK_SYNC` is active, multiple samples of broker server-time are collected over the warm connection to establish a tight offset and RTT error bound.
+5. **Dispatch:** Non-blocking monotonic pacing. Starts are at least 350 ms apart across accounts in this process (`MIN_DISPATCH_GAP_SECONDS`). Subsequent slot dispatches are not blocked by slow in-flight responses, while in-flight requests count strictly against `ORDER_CAP`. Optional `LEAD_COMPENSATION=1` lands the first order within milliseconds after market open.
+6. **Stop:** Each account has an acceptance cap and failure limit. An interval or hours rejection stops the run. A transport failure or ambiguous verdict stops submissions, drains in-flight work, and requires checking order status at the broker before running again.
+7. **Logging:** Detailed JSON logs with per-attempt send mono offsets and server timestamps are written to `logs/run-YYYY-MM-DD.jsonl`.
  
 ---
 

@@ -1,6 +1,6 @@
 # Plan 003: Opening-window dispatch timing
 
-Status: proposed (2026-11-30). Owner: unassigned.
+Status: implemented (Phases 0-3, 5 complete; 2026-11-30). Owner: unassigned.
 Scope: `race_to_open/`, `broker/clock.py`, `tools/analyze_logs.py`, tests, README.
 
 ## 1. Problem
