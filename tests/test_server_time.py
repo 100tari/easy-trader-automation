@@ -119,6 +119,73 @@ class TestClockOffsetPreference(unittest.TestCase):
         self.assertEqual(source, "ntp:pool.ntp.org")
 
 
+class TestBestOffset(unittest.TestCase):
+    def test_empty_samples_raises_value_error(self):
+        with self.assertRaises(ValueError):
+            broker_clock.best_offset([])
+
+    def test_single_sample_returns_zero_spread(self):
+        offset, rtt, spread = broker_clock.best_offset([(0.15, 0.05)])
+        self.assertAlmostEqual(offset, 0.15)
+        self.assertAlmostEqual(rtt, 0.05)
+        self.assertAlmostEqual(spread, 0.0)
+
+    def test_selects_sample_with_min_rtt_and_computes_spread(self):
+        samples = [
+            (0.180, 0.240),  # cold / slow
+            (0.045, 0.035),  # fast / warm - lowest RTT
+            (0.060, 0.080),  # medium
+        ]
+        offset, rtt, spread = broker_clock.best_offset(samples)
+        self.assertAlmostEqual(offset, 0.045)
+        self.assertAlmostEqual(rtt, 0.035)
+        self.assertAlmostEqual(spread, 0.180 - 0.045)
+
+
+class TestSampleServerTime(unittest.IsolatedAsyncioTestCase):
+    async def test_discards_first_warmup_and_samples_n_times(self):
+        queries = []
+
+        async def fake_query(session, base_url, token=None, **kwargs):
+            queries.append(len(queries))
+            idx = len(queries)
+            return broker_clock.ServerTime(
+                server_ms=1000.0 + idx,
+                diff_ms=10.0,
+                offset_seconds=0.05 + idx * 0.001,
+                rtt_seconds=0.20 if idx == 1 else 0.04,
+            )
+
+        with unittest.mock.patch("broker.clock.query_server_time", side_effect=fake_query):
+            samples = await broker_clock.sample_server_time(None, "https://x", n=4, spacing=0.0)
+
+        # 1 discard + 4 samples = 5 queries
+        self.assertEqual(len(queries), 5)
+        self.assertEqual(len(samples), 4)
+        # Verify the first call (rtt=0.20) was discarded
+        self.assertAlmostEqual(samples[0][1], 0.04)
+
+    async def test_tolerates_failures_and_returns_available(self):
+        calls = 0
+
+        async def fake_query(session, base_url, token=None, **kwargs):
+            nonlocal calls
+            calls += 1
+            if calls == 2:
+                raise OSError("socket closed")
+            return broker_clock.ServerTime(
+                server_ms=1000.0,
+                diff_ms=10.0,
+                offset_seconds=0.05,
+                rtt_seconds=0.04,
+            )
+
+        with unittest.mock.patch("broker.clock.query_server_time", side_effect=fake_query):
+            samples = await broker_clock.sample_server_time(None, "https://x", n=3, spacing=0.0)
+
+        self.assertEqual(len(samples), 2)
+
+
 import unittest.mock  # noqa: E402
 
 if __name__ == "__main__":

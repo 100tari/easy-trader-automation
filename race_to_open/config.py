@@ -39,6 +39,8 @@ class RunConfig:
     send_jitter_pct: float = 0.0
     ramp_lead_sends: int = 0
     in_flight_drain_seconds: float = 5.0
+    clock_samples: int = 8
+    clock_max_spread_ms: float = 40.0
     orders_to_place: list[dict] = field(default_factory=list)
 
     @classmethod
@@ -81,6 +83,8 @@ class RunConfig:
             send_jitter_pct=float(env.get("SEND_JITTER_PCT", "0")),
             ramp_lead_sends=0 if now_mode else int(env.get("RAMP_LEAD_SENDS", "0")),
             in_flight_drain_seconds=float(env.get("IN_FLIGHT_DRAIN_SECONDS", "5.0")),
+            clock_samples=int(env.get("CLOCK_SAMPLES", "8")),
+            clock_max_spread_ms=float(env.get("CLOCK_MAX_SPREAD_MS", "40.0")),
             orders_to_place=orders,
         )
 

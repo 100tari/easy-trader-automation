@@ -113,6 +113,9 @@ async def _run_live(now_mode: bool, state_path: Path, confirmed_target: float | 
     clock_offset = 0.0
     clock_source = "local"
     clock_rtt = None
+    clock_samples = None
+    clock_best_rtt_ms = None
+    clock_spread_ms = None
     if now_mode:
         horizon_epoch = time.time()
     else:
@@ -163,38 +166,6 @@ async def _run_live(now_mode: bool, state_path: Path, confirmed_target: float | 
             print("--now mode submits live orders after warm-up.")
             warmup_budget = 2.0
         else:
-            if cfg.auto_clock_sync:
-                now = time.time()
-                warmup_target = ramp_epoch - cfg.warmup_lead_seconds
-                max_sync_s = min(2.0, max(0.0, warmup_target - now))
-                if max_sync_s > 0.1:
-                    try:
-                        measured_offset, clock_rtt, clk_src = await asyncio.wait_for(
-                            get_clock_offset(
-                                session,
-                                cfg.url,
-                                base_url=mts_base_from_order_url(cfg.url),
-                                token=headers_list[0].get("authorization") if headers_list else None,
-                            ),
-                            timeout=max_sync_s,
-                        )
-                        if clk_src.startswith(("ntp:", "server-time:")):
-                            clock_source = clk_src
-                            clock_offset = measured_offset
-                            ramp_epoch -= clock_offset
-                            target_epoch -= clock_offset
-                            if cfg.send_end_epoch is not None:
-                                cfg.send_end_epoch -= clock_offset
-                            print(f"[clock] Sync via {clock_source}: offset={clock_offset*1000:+.1f}ms, "
-                                  f"rtt={clock_rtt*1000:.1f}ms")
-                        else:
-                            clock_source = "http-date"
-                            print("[clock] HTTP Date too coarse for dispatch; using unadjusted local clock.")
-                    except Exception as e:
-                        print(f"[clock] Sync skipped ({e}); using unadjusted local clock.")
-                else:
-                    print("[clock] Sync skipped (insufficient time before warm-up/ramp); using unadjusted local clock.")
-
             warmup_epoch = ramp_epoch - cfg.warmup_lead_seconds
             if warmup_epoch > time.time():
                 print(f"Waiting until warm-up time (~{cfg.warmup_lead_seconds:.1f}s before ramp start)...")
@@ -210,6 +181,44 @@ async def _run_live(now_mode: bool, state_path: Path, confirmed_target: float | 
                 )
             except TimeoutError:
                 print("[warmup] Deadline reached; warm connection not confirmed.")
+
+        if not now_mode and cfg.auto_clock_sync:
+            now = time.time()
+            max_sync_s = min(2.0, max(0.0, max(ramp_epoch, target_epoch) - now))
+            if max_sync_s > 0.1:
+                try:
+                    sync_res = await asyncio.wait_for(
+                        get_clock_offset(
+                            session,
+                            cfg.url,
+                            base_url=mts_base_from_order_url(cfg.url),
+                            token=headers_list[0].get("authorization") if headers_list else None,
+                            sample_count=cfg.clock_samples,
+                            max_spread_seconds=cfg.clock_max_spread_ms / 1000.0,
+                        ),
+                        timeout=max_sync_s,
+                    )
+                    measured_offset, clock_rtt, clk_src = sync_res[:3]
+                    clock_samples = getattr(sync_res, "samples", None)
+                    clock_best_rtt_ms = getattr(sync_res, "best_rtt_ms", None)
+                    clock_spread_ms = getattr(sync_res, "spread_ms", None)
+                    if clk_src.startswith(("ntp:", "server-time:")):
+                        clock_source = clk_src
+                        clock_offset = measured_offset
+                        ramp_epoch -= clock_offset
+                        target_epoch -= clock_offset
+                        if cfg.send_end_epoch is not None:
+                            cfg.send_end_epoch -= clock_offset
+                        print(f"[clock] Sync via {clock_source}: offset={clock_offset*1000:+.1f}ms, "
+                              f"rtt={clock_rtt*1000:.1f}ms")
+                    else:
+                        clock_source = "http-date"
+                        print("[clock] HTTP Date too coarse for dispatch; using unadjusted local clock.")
+                except Exception as e:
+                    print(f"[clock] Sync skipped ({e}); using unadjusted local clock.")
+            else:
+                print("[clock] Sync skipped (insufficient time before ramp); using unadjusted local clock.")
+
         if now_mode:
             ramp_epoch = target_epoch = time.time()
 
@@ -218,8 +227,17 @@ async def _run_live(now_mode: bool, state_path: Path, confirmed_target: float | 
             f"{MIN_DISPATCH_GAP_SECONDS * 1000:.0f} ms minimum dispatch gap."
         )
         try:
-            log_run_meta(ramp_epoch, target_epoch, cfg, clock_offset=clock_offset,
-                         clock_source=clock_source, clock_rtt=clock_rtt)
+            log_run_meta(
+                ramp_epoch,
+                target_epoch,
+                cfg,
+                clock_offset=clock_offset,
+                clock_source=clock_source,
+                clock_rtt=clock_rtt,
+                clock_samples=clock_samples,
+                clock_best_rtt_ms=clock_best_rtt_ms,
+                clock_spread_ms=clock_spread_ms,
+            )
         except Exception as e:
             print(f"log_run_meta failed (non-fatal): {e}")
         if batch_create:
