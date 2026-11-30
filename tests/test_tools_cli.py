@@ -90,7 +90,7 @@ class TestToolsPackage(unittest.TestCase):
                 json.dumps({
                     "type": "run_meta",
                     "ramp_time": "2026-11-30T08:44:57.000",
-                    "target_time": "2026-11-30T08:45:00.000",
+                    "target_time": "2026-11-30T08:45:00.000+03:30",
                     "clock_offset_ms": 100.0,
                     "lead_ms": 20.0,
                 }) + "\n"
