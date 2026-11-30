@@ -1,6 +1,6 @@
 [project]
 name = "easytrader-race-to-open"
-version = "0.2.2"
+version = "0.3.0"
 requires-python = ">=3.13"
 dependencies = [
     "pyqt6==6.11.0",

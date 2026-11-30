@@ -3,10 +3,11 @@ import threading
 from PyQt6.QtCore import Qt, QTimer
 from PyQt6.QtWidgets import (
     QWidget, QVBoxLayout, QHBoxLayout, QLabel, QPushButton,
-    QTableWidget, QHeaderView, QLineEdit,
+    QCheckBox, QTableWidget, QHeaderView, QLineEdit,
 )
 
 from broker.tse import normalize_symbol
+from gui.i18n import tr
 from gui.tse_pool import POOL, SymbolResolveTask
 from gui.widgets.buy_sell_switch import BuySellSwitch
 from gui.widgets.price_widget import PriceWidget
@@ -28,26 +29,31 @@ class OrdersPanel(QWidget):
         outer.setContentsMargins(8, 8, 8, 8)
 
         header_layout = QHBoxLayout()
-        header_title = QLabel("Target Orders")
-        header_title.setProperty("role", "section-header")
-        header_layout.addWidget(header_title)
+        self.header_title = QLabel(tr("Target Orders"))
+        self.header_title.setProperty("role", "section-header")
+        header_layout.addWidget(self.header_title)
         header_layout.addStretch(1)
-
-        self.refresh_button = QPushButton("🔄 Refresh TSE")
-        self.refresh_button.setToolTip("Re-fetch latest TSE prices, limits, and details for all orders")
-        self.refresh_button.clicked.connect(self._refresh_all_symbols)
-        header_layout.addWidget(self.refresh_button)
-
-        self.add_button = QPushButton("+ Add Order")
-        self.remove_button = QPushButton("- Remove Selected")
-        self.add_button.clicked.connect(self._add_blank_row)
-        self.remove_button.clicked.connect(self._remove_selected_row)
-        header_layout.addWidget(self.add_button)
-        header_layout.addWidget(self.remove_button)
+        self.show_isin = QCheckBox(tr("Show ISIN"))
+        header_layout.addWidget(self.show_isin)
         outer.addLayout(header_layout)
 
+        toolbar = QHBoxLayout()
+        self.refresh_button = QPushButton(tr("🔄 Refresh TSE"))
+        self.refresh_button.setToolTip(tr("Re-fetch latest TSE prices, limits, and details for all orders"))
+        self.refresh_button.clicked.connect(self._refresh_all_symbols)
+        toolbar.addWidget(self.refresh_button)
+
+        self.add_button = QPushButton(tr("+ Add Order"))
+        self.remove_button = QPushButton(tr("- Remove Selected"))
+        self.add_button.clicked.connect(self._add_blank_row)
+        self.remove_button.clicked.connect(self._remove_selected_row)
+        toolbar.addWidget(self.add_button)
+        toolbar.addWidget(self.remove_button)
+        toolbar.addStretch()
+        outer.addLayout(toolbar)
+
         self.table = QTableWidget(0, len(COLUMNS))
-        self.table.setHorizontalHeaderLabels(COLUMNS)
+        self.table.setHorizontalHeaderLabels([tr(c) for c in COLUMNS])
         self.table.verticalHeader().setDefaultSectionSize(48)
         self.table.verticalHeader().setVisible(False)
 
@@ -64,13 +70,15 @@ class OrdersPanel(QWidget):
         # data -- it's just hidden from the visible table; Symbol alone is
         # enough for the user to work from.
         self.table.setColumnHidden(1, True)
+        self.table.setColumnHidden(2, True)
+        self.show_isin.toggled.connect(lambda visible: self.table.setColumnHidden(2, not visible))
 
         self.table.setColumnWidth(0, 115)
         self.table.setColumnWidth(2, 135)
-        self.table.setColumnWidth(3, 160)
-        self.table.setColumnWidth(4, 100)
-        self.table.setColumnWidth(5, 115)
-        self.table.setColumnWidth(6, 42)
+        self.table.setColumnWidth(3, 148)
+        self.table.setColumnWidth(4, 80)
+        self.table.setColumnWidth(5, 110)
+        self.table.setColumnWidth(6, 38)
 
         outer.addWidget(self.table)
 
@@ -83,7 +91,6 @@ class OrdersPanel(QWidget):
         layout.setContentsMargins(4, 2, 4, 2)
         layout.setAlignment(Qt.AlignmentFlag.AlignCenter)
         switch = BuySellSwitch(initial_side=side, parent=container)
-        switch.side_changed.connect(lambda s, sw=switch: self._on_switch_side_changed(sw, s))
         layout.addWidget(switch)
         return container, switch
 
@@ -108,6 +115,8 @@ class OrdersPanel(QWidget):
 
         symbol_val = order.get("symbol", "")
         isin_val = order.get("symbolIsin", "")
+        if isin_val and not symbol_val:
+            self.show_isin.setChecked(True)
         name_val = order.get("symbolName", "")
         price_val = order.get("price", "")
         qty_val = str(order.get("quantity", "")) if order.get("quantity") is not None else ""
@@ -264,15 +273,10 @@ class OrdersPanel(QWidget):
             isin_w.setText(resolved_isin)
             isin_w.setToolTip(resolved_isin)
 
-        # Update PriceWidget with limits & auto-fill ceiling for Buy or floor for Sell
+        # Show current bands without changing the operator's limit.
         pw = self.table.cellWidget(target_row, 3)
         if isinstance(pw, PriceWidget):
-            current_side = self._get_row_side(target_row)
-            pw.set_range(
-                sta_min=data.get("sta_min"),
-                sta_max=data.get("sta_max"),
-                auto_fill_side=current_side,
-            )
+            pw.set_range(data.get("sta_min"), data.get("sta_max"))
 
     def _on_symbol_failed(self, row_id: int, symbol: str, error_msg: str) -> None:
         self._active_resolvers.pop(row_id, None)
@@ -310,18 +314,7 @@ class OrdersPanel(QWidget):
             isin_w.setToolTip("")
         pw = self.table.cellWidget(row, 3)
         if isinstance(pw, PriceWidget):
-            pw.set_range(None, None, auto_fill_side=self._get_row_side(row))
-
-    def _on_switch_side_changed(self, switch: BuySellSwitch, side: int) -> None:
-        row = self._find_row_for_widget(switch)
-        if row >= 0:
-            pw = self.table.cellWidget(row, 3)
-            if isinstance(pw, PriceWidget):
-                sta_min, sta_max = pw.get_range()
-                if side == 0 and sta_max:
-                    pw.set_price(sta_max)
-                elif side == 1 and sta_min:
-                    pw.set_price(sta_min)
+            pw.set_range(None, None)
 
     def _add_blank_row(self) -> None:
         self._add_row({})
@@ -426,6 +419,32 @@ class OrdersPanel(QWidget):
 
             orders.append(order_dict)
         return orders
+
+    def retranslate_ui(self) -> None:
+        self.header_title.setText(tr("Target Orders"))
+        self.show_isin.setText(tr("Show ISIN"))
+        self.refresh_button.setText(tr("🔄 Refresh TSE"))
+        self.refresh_button.setToolTip(tr("Re-fetch latest TSE prices, limits, and details for all orders"))
+        self.add_button.setText(tr("+ Add Order"))
+        self.remove_button.setText(tr("- Remove Selected"))
+        self.table.setHorizontalHeaderLabels([tr(c) for c in COLUMNS])
+        for row in range(self.table.rowCount()):
+            sym_w = self.table.cellWidget(row, 0)
+            if isinstance(sym_w, QLineEdit):
+                sym_w.setPlaceholderText(tr("Symbol"))
+            pw = self.table.cellWidget(row, 3)
+            if isinstance(pw, PriceWidget):
+                pw.price_input.setPlaceholderText(tr("Price"))
+            del_w = self.table.cellWidget(row, 6)
+            if del_w:
+                btn = del_w.findChild(QPushButton)
+                if btn:
+                    btn.setToolTip(tr("Delete this order"))
+            switch_w = self.table.cellWidget(row, 5)
+            if switch_w:
+                sw = switch_w.findChild(BuySellSwitch)
+                if sw:
+                    sw.update()
 
     def closeEvent(self, event) -> None:
         for cancel_event in list(self._active_resolvers.values()):

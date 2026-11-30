@@ -276,6 +276,55 @@ class TestWatcherCore(unittest.IsolatedAsyncioTestCase):
         await watcher.cycle()
         self.assertEqual(watcher._limits_cache[WatchKey("ISIN1", "INS1")][0], self.lim)
 
+    async def test_expired_limits_failure_blocks_fresh_collapse_until_recovery(self):
+        watch = self._make_watch()
+        feed = _FakeCompositeFeed(books={"ISIN1": self.book_queue}, limits={"ISIN1": self.lim})
+        settings = GlobalSettings(max_poll_age_s=2.0, session_start="00:00:00", session_end="23:59:59")
+        events = []
+        watcher = Watcher(settings, [watch], feed, on_event=events.append, clock=lambda: self.now)
+        await watcher.cycle()
+
+        feed.limits_dict["ISIN1"] = FeedError("limits down")
+        for _ in range(2):
+            self.now += 3.0
+            feed.books["ISIN1"] = Book(self.now, self.book_collapsed.bids, ())
+            await watcher.cycle()
+            self.assertTrue(watcher.is_armed(watch.id))
+            self.assertNotIn("fired", [e.event for e in events])
+
+        self.assertEqual([e.payload["error"] for e in events if e.event == "stale"], ["limits unavailable"])
+
+        feed.limits_dict["ISIN1"] = self.lim
+        self.now += 1.0
+        feed.books["ISIN1"] = Book(self.now, self.book_queue.bids, ())
+        await watcher.cycle()
+        self.assertIn("recovered", [e.event for e in events])
+        self.assertTrue(watcher.is_armed(watch.id))
+
+        self.now += 1.0
+        feed.books["ISIN1"] = Book(self.now, self.book_collapsed.bids, ())
+        await watcher.cycle()
+        self.assertEqual([e.event for e in events].count("fired"), 1)
+        self.assertFalse(watcher.is_armed(watch.id))
+
+    async def test_limits_expiring_during_book_fetch_do_not_trigger(self):
+        watch = self._make_watch()
+        feed = _FakeCompositeFeed(books={"ISIN1": self.book_queue}, limits={"ISIN1": self.lim})
+        settings = GlobalSettings(max_poll_age_s=2.0, session_start="00:00:00", session_end="23:59:59")
+        events = []
+        watcher = Watcher(settings, [watch], feed, on_event=events.append, clock=lambda: self.now)
+        await watcher.cycle()
+        self.now += 1.0
+
+        async def slow_book(_):
+            self.now += 2.0
+            return Book(self.now, self.book_collapsed.bids, ())
+
+        feed.book = slow_book
+        await watcher.cycle()
+        self.assertNotIn("fired", [e.event for e in events])
+        self.assertTrue(watcher.is_armed(watch.id))
+
     async def test_unarmed_watches_ignored(self):
         w_unarmed = self._make_watch(wid="w1", isin="ISIN1", ins="INS1", armed=False)
         feed = _FakeCompositeFeed(books={}, limits={})

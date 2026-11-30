@@ -1,9 +1,11 @@
 """Configuration loading and order spec resolution for race-to-open runs."""
 from dataclasses import dataclass, field
+from decimal import Decimal, InvalidOperation
 import json
 import os
 
 from broker.auth import load_env
+from broker.tse import normalize_symbol, resolve_tse_ticker_cancellable
 
 DEFAULT_ORDER_URL = "https://api-mts.orbis.easytrader.ir/core/api/v2/order"
 
@@ -39,7 +41,7 @@ class RunConfig:
     orders_to_place: list[dict] = field(default_factory=list)
 
     @classmethod
-    def from_env(cls, env: dict[str, str] | None = None) -> "RunConfig":
+    def from_env(cls, env: dict[str, str] | None = None, *, now_mode: bool = False) -> "RunConfig":
         if env is None:
             load_env()
             env = os.environ
@@ -63,10 +65,10 @@ class RunConfig:
             peak_rate_per_sec=float(env.get("PEAK_RATE_PER_SEC", str(safe_rate))),
             peak_hold_seconds=float(env.get("PEAK_HOLD_SECONDS", "0.3")),
             rate_taper_seconds=float(env.get("RATE_TAPER_SECONDS", "1.0")),
-            warmup_lead_seconds=float(env.get("WARMUP_LEAD_SECONDS", "5.0")),
+            warmup_lead_seconds=5.0 if now_mode else float(env.get("WARMUP_LEAD_SECONDS", "5.0")),
             connector_keepalive_seconds=float(env.get("CONNECTOR_KEEPALIVE_SECONDS", "30.0")),
             token_margin_seconds=float(env.get("TOKEN_MARGIN_SECONDS", "120")),
-            token_refresh_lead_seconds=float(env.get("TOKEN_REFRESH_LEAD_SECONDS", "300")),
+            token_refresh_lead_seconds=300.0 if now_mode else float(env.get("TOKEN_REFRESH_LEAD_SECONDS", "300")),
             num_accounts=int(env.get("NUM_ACCOUNTS", "1")),
             skip_missed_slots=env.get("SKIP_MISSED_SLOTS", "1") != "0",
             send_end_time=env.get("SEND_END_TIME", "").strip(),
@@ -76,83 +78,147 @@ class RunConfig:
             volume_step_reset=int(env.get("VOLUME_STEP_RESET", "0")),
             auto_clock_sync=env.get("AUTO_CLOCK_SYNC", "1") != "0",
             send_jitter_pct=float(env.get("SEND_JITTER_PCT", "0")),
-            ramp_lead_sends=int(env.get("RAMP_LEAD_SENDS", "0")),
+            ramp_lead_sends=0 if now_mode else int(env.get("RAMP_LEAD_SENDS", "0")),
             orders_to_place=orders,
         )
 
 
-def _normalize_side(side) -> int:
+def positive_whole(value, field_name: str) -> int:
+    try:
+        number = Decimal(str(value))
+        if number.is_finite() and number > 0 and number == number.to_integral_value():
+            return int(number)
+    except (InvalidOperation, ValueError):
+        pass
+    raise ValueError(f"{field_name} must be a positive whole number")
+
+
+def order_price_intent(order: dict) -> tuple[int, int | None]:
+    """Return the authorized side and fixed price; None means explicit daily limit."""
+    side = order.get("side", 0)
     if isinstance(side, str):
-        low = side.lower()
-        if low == "buy":
-            return 0
-        if low == "sell":
-            return 1
-    return side
+        side = {"buy": 0, "sell": 1}.get(side.strip().lower())
+    if type(side) is not int or side not in (0, 1):
+        raise ValueError("side must be Buy or Sell")
+
+    price = order.get("price")
+    mode = order.get("price_mode")
+    if mode not in (None, "fixed", "daily_limit"):
+        raise ValueError("price_mode must be fixed or daily_limit")
+    if mode != "fixed" and price in ("max_limit", "min_limit"):
+        if price != ("max_limit" if side == 0 else "min_limit"):
+            raise ValueError("the selected daily price limit does not match the order side")
+        mode = "daily_limit"
+    return side, None if mode == "daily_limit" else positive_whole(price, "price")
 
 
-def resolve_orders(orders_list: list[dict]) -> list[dict]:
-    """Resolve symbolIsin, symbolName, and price limits for order specs
-    that specify a "symbol" without pre-resolved instrument metadata.
-    """
-    resolved_list = []
-    for order in orders_list:
-        resolved = dict(order)
-        if "symbol" in resolved:
-            symbol = resolved["symbol"]
-            side = _normalize_side(resolved.get("side", 0))
-            resolved["side"] = side
+def _pytse_instrument(symbol: str) -> dict | None:
+    """Look up by exact bundled index, then verify the symbol from live metadata."""
+    from pytse_client.symbols_data import get_ticker_index
+    from pytse_client.ticker.api_extractors import get_instrument_info
 
-            needs_lookup = (
-                "symbolIsin" not in resolved
-                or "symbolName" not in resolved
-                or "price" not in resolved
-                or resolved.get("price") in ("max_limit", "min_limit")
-            )
+    symbol = normalize_symbol(symbol)
+    try:
+        index = get_ticker_index(symbol)
+        if not index:
+            return None
+        info = get_instrument_info(index)
+        if normalize_symbol(info.l_val18_afc) != symbol:
+            return None
+        band = info.static_threshold or {}
+        return {
+            "symbolIsin": info.instrument_id,
+            "symbolName": info.l_val30,
+            "sta_min": band.get("psGelStaMin"),
+            "sta_max": band.get("psGelStaMax"),
+        }
+    except Exception:
+        return None
 
-            if not needs_lookup:
-                resolved["price"] = int(resolved["price"])
-                print(
-                    f"[TSE] Using already-resolved details for {symbol} -> "
-                    f"{resolved['symbolName']} ({resolved['symbolIsin']}) | Price: {resolved['price']}"
-                )
-                resolved_list.append(resolved)
-                continue
 
-            print(f"[TSE] Resolving details for symbol: {symbol} using pytse-client...")
-            try:
-                import pytse_client as tse
+def is_tal_window(target_open_time: str | None) -> bool:
+    """True if target_open_time falls within the TAL (Trading At Last) window: 12:44:00 - 13:00:00."""
+    if not target_open_time:
+        return False
+    t = str(target_open_time).strip()
+    if "T" in t:
+        t = t.split("T")[1]
+    if "+" in t:
+        t = t.split("+")[0]
+    parts = t.split(":")
+    if len(parts) < 2:
+        return False
+    try:
+        h = int(parts[0])
+        m = int(parts[1])
+        s = float(parts[2]) if len(parts) > 2 else 0.0
+        sec = h * 3600 + m * 60 + s
+        return 45840 <= sec <= 46800
+    except (ValueError, TypeError):
+        return False
 
-                ticker = tse.Ticker(symbol)
 
-                if "symbolIsin" not in resolved:
-                    if hasattr(ticker, "instrument_id") and ticker.instrument_id:
-                        resolved["symbolIsin"] = ticker.instrument_id
+def resolve_orders(orders_list: list[dict], target_open_time: str | None = None) -> list[dict]:
+    """Resolve an explicitly authorized order without altering its fixed price."""
+    if not isinstance(orders_list, list) or not orders_list:
+        raise SystemExit("Error: Add at least one order.")
+    result = []
+    tal_active = is_tal_window(target_open_time)
+    for n, order in enumerate(orders_list, 1):
+        try:
+            if not isinstance(order, dict):
+                raise ValueError("order must be an object")
+            side, fixed_price = order_price_intent(order)
+            quantity = positive_whole(order.get("quantity"), "quantity")
+            resolved = dict(order, side=side, quantity=quantity, price=fixed_price)
+            symbol = resolved.get("symbol")
+            if symbol:
+                if not isinstance(symbol, str) or not normalize_symbol(symbol):
+                    raise ValueError("ticker symbol is invalid")
+                info = resolve_tse_ticker_cancellable(symbol) or _pytse_instrument(symbol)
+                if not info or not info.get("symbolIsin") or not info.get("symbolName"):
+                    raise ValueError(f"Cannot verify symbol {symbol} details from TSE")
+
+                # Handle TAL (Trading At Last) window auto-conversion
+                in_tal = tal_active or is_tal_window(order.get("target_open_time")) or info.get("is_tal", False)
+                if in_tal and info["symbolIsin"].endswith("0001") and info.get("closing_price"):
+                    tal_isin = info["symbolIsin"][:-4] + "0003"
+                    closing_p = info["closing_price"]
+                    info = dict(info, symbolIsin=tal_isin, sta_min=closing_p, sta_max=closing_p, is_tal=True)
+                    if fixed_price is None:
+                        resolved["price"] = int(closing_p)
+
+                if resolved.get("symbolIsin") not in (None, "", info["symbolIsin"]):
+                    # If target is TAL session and saved isin was the base 0001, allow adaptation
+                    if in_tal and resolved.get("symbolIsin") == info["symbolIsin"][:-4] + "0001":
+                        pass
                     else:
-                        raise ValueError(f"Ticker {symbol} has no valid instrument_id.")
-
-                if "symbolName" not in resolved:
-                    resolved["symbolName"] = ticker.title if ticker.title else symbol
-
-                if "price" not in resolved or resolved["price"] in ("max_limit", "min_limit"):
-                    resolved["price"] = int(ticker.sta_max) if side == 0 else int(ticker.sta_min)
-                else:
-                    resolved["price"] = int(resolved["price"])
-
-                print(
-                    f"[TSE] Resolved {symbol} -> {resolved['symbolName']} "
-                    f"({resolved['symbolIsin']}) | Price: {resolved['price']}"
-                )
-            except Exception as e:
-                raise SystemExit(f"Error: Failed to resolve symbol {symbol} details: {e}")
-        else:
-            for field_name in ("symbolIsin", "symbolName", "price", "quantity"):
-                if field_name not in resolved:
-                    raise SystemExit(
-                        f"Error: Order spec must contain either 'symbol' or '{field_name}' key."
+                        raise ValueError(f"Saved ISIN does not match the current TSE instrument for {symbol}")
+                resolved.update(symbolIsin=info["symbolIsin"], symbolName=info["symbolName"])
+                try:
+                    minimum = positive_whole(info.get("sta_min"), "floor")
+                    maximum = positive_whole(info.get("sta_max"), "ceiling")
+                    if minimum > maximum:
+                        raise ValueError()
+                except ValueError:
+                    raise ValueError(f"Cannot determine daily price limits for {symbol}") from None
+                if fixed_price is None:
+                    resolved["price"] = maximum if side == 0 else minimum
+                elif in_tal and info.get("is_tal") and fixed_price != minimum:
+                    # In TAL, the price must be the closing price
+                    resolved["price"] = minimum
+                elif not minimum <= fixed_price <= maximum:
+                    raise ValueError(
+                        f"Fixed price {fixed_price} for {symbol} is outside today's valid range "
+                        f"[{minimum}, {maximum}]; change the price or explicitly select a daily limit"
                     )
-            resolved["side"] = _normalize_side(resolved.get("side", 0))
-            resolved["price"] = int(resolved["price"])
-
-        resolved_list.append(resolved)
-    return resolved_list
+            else:
+                if fixed_price is None:
+                    raise ValueError("a ticker symbol is required for a daily price limit")
+                if not resolved.get("symbolIsin") or not resolved.get("symbolName"):
+                    raise ValueError("a ticker symbol or both symbolIsin and symbolName are required")
+            print(f"[order] {resolved['symbolName']} ({resolved['symbolIsin']}) | Price: {resolved['price']}")
+            result.append(resolved)
+        except ValueError as exc:
+            raise SystemExit(f"Error: Order {n}: {exc}.") from None
+    return result

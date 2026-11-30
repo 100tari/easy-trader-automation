@@ -7,6 +7,45 @@ from pathlib import Path
 
 
 class TestToolsPackage(unittest.TestCase):
+    def test_replay_reclassifies_historical_rejections_and_hides_payloads(self):
+        from tools import analyze_logs
+
+        def attempt(code, historical="real_failure"):
+            return {
+                "label": "acc#1-req#1", "wall_time": "2026-11-25T08:44:59.000",
+                "rtt_ms": 25.0, "status": 200, "classification": historical,
+                "response": {"isSuccessful": False, "id": "REDACT-ME",
+                             "omsError": [{"code": code}]},
+            }
+
+        rows = [
+            {"type": "run_meta", "target_time": "2026-11-25T08:45:00",
+             "ramp_time": "2026-11-25T08:44:57"},
+            *[attempt(7003, "accepted") for _ in range(2)],
+            *[attempt(13021, "accepted") for _ in range(6)],
+            {"type": "run_meta", "target_time": "2026-11-25T08:45:00",
+             "ramp_time": "2026-11-25T08:44:57"},
+            *[attempt(13021) for _ in range(87)],
+            *[attempt(11000, "not_yet_open") for _ in range(10)],
+            attempt(8701, "unknown"),
+            attempt(99999, "unknown"),
+        ]
+        with tempfile.TemporaryDirectory() as td:
+            log = Path(td) / "replay.jsonl"
+            log.write_text("".join(json.dumps(row) + "\n" for row in rows), encoding="utf-8")
+            output = io.StringIO()
+            with contextlib.redirect_stdout(output):
+                analyze_logs.analyze([str(log)])
+
+        report = output.getvalue()
+        self.assertIn("No accepted attempts", report)
+        self.assertRegex(report, r"(?m)^  13021: 93$")
+        self.assertRegex(report, r"(?m)^  7003: 2$")
+        self.assertRegex(report, r"(?m)^  11000: 10$")
+        self.assertRegex(report, r"(?m)^  8701: 1$")
+        self.assertIn("accepted -> order_interval: 6", report)
+        self.assertNotIn("REDACT-ME", report)
+
     def test_analyze_logs_module_and_summary(self):
         from tools import analyze_logs
 
@@ -36,6 +75,41 @@ class TestToolsPackage(unittest.TestCase):
             out = buf.getvalue()
             self.assertIn("1 run(s) identified", out)
             self.assertIn("+100.0 ms", out)
+
+    def test_replay_keeps_file_boundaries_and_skips_damaged_evidence(self):
+        from tools import analyze_logs
+
+        with tempfile.TemporaryDirectory() as td:
+            first = Path(td) / "run-first.jsonl"
+            second = Path(td) / "run-second.jsonl"
+            first.write_text(json.dumps({
+                "type": "run_meta", "target_time": "2026-11-18T08:45:00",
+            }) + "\n", encoding="utf-8")
+            second.write_text("\n".join(map(json.dumps, [
+                {"label": "req#1", "status": 200, "wall_time": "2026-11-18T08:45:00.100",
+                 "response": {"isSuccessful": True, "id": "fake-first"}},
+                {"type": "run_meta", "target_time": "bad time"},
+                {"label": "req#1", "status": "invalid", "classification": "accepted",
+                 "response": {"id": "REDACT-ME"}, "rtt_ms": "invalid"},
+                {"label": "req#2", "status": 200, "classification": "accepted"},
+                {"label": "req#3", "status": 429},
+                {"label": "req#4", "classification": "accepted"},
+                ["not a record"],
+            ])) + "\n{broken\n", encoding="utf-8")
+            output = io.StringIO()
+            with contextlib.redirect_stdout(output):
+                analyze_logs.analyze([str(first), str(second), str(second.with_name("missing"))])
+
+        report = output.getvalue()
+        self.assertIn("Parsed 7 log lines across 3 file(s), 3 run(s) identified.", report)
+        self.assertIn("No accepted attempts with a known run_meta target", report)
+        self.assertRegex(report, r"(?m)^  accepted: 1$")
+        self.assertRegex(report, r"(?m)^  order_interval: 1$")
+        self.assertRegex(report, r"(?m)^  unverified: 3$")
+        self.assertIn("accepted -> unverified: 3", report)
+        self.assertIn("skipping unparseable line", report)
+        self.assertIn("could not read", report)
+        self.assertNotIn("REDACT-ME", report)
 
     def test_clock_check_module_importable(self):
         from tools import clock_check

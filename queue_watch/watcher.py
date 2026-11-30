@@ -22,7 +22,7 @@ from queue_watch.config import (
     watch_from_dict,
 )
 from queue_watch.engine import WatchEngine, WatchState
-from queue_watch.feed import BrokerRestFeed
+from queue_watch.feed import BrokerRestFeed, ReplayFeed
 from queue_watch.models import Book, Limits, Side, WatchKey, detect_queue
 from queue_watch.recorder import Recorder
 from queue_watch.trade import execute_watch_trade
@@ -231,7 +231,8 @@ class Watcher:
 
         # 1. Fetch missing or stale limits concurrently and cache valid responses.
         limits_now = self.clock()
-        ttl = self.settings.max_poll_age_s
+        # Replay limits describe the fixture, not observations aging in live time.
+        ttl = float("inf") if isinstance(self.feed, ReplayFeed) else self.settings.max_poll_age_s
         missing_keys = [
             k for k in distinct_keys
             if k not in self._limits_cache
@@ -249,6 +250,8 @@ class Watcher:
             for k, lim in lim_results:
                 if lim is not None:
                     self._limits_cache[k] = (lim, limits_now)
+                else:
+                    self._limits_cache.pop(k, None)
 
         # 2. Fetch books concurrently, tracking source per fetch.
         async def _fetch_book(k: WatchKey):
@@ -277,7 +280,7 @@ class Watcher:
             b = books.get(k)
             err = errors.get(k)
             cached = self._limits_cache.get(k)
-            lim = cached[0] if cached else None
+            lim = cached[0] if cached and now - cached[1] <= ttl else None
             current_source = sources.get(k, "")
 
             engine = self._engines[w.id]
@@ -295,7 +298,10 @@ class Watcher:
                         event="stale",
                         watch_id=w.id,
                         symbol=w.symbol,
-                        payload={"age_s": elapsed, "error": str(err)},
+                        payload={
+                            "age_s": elapsed,
+                            "error": "limits unavailable" if lim is None and err is None else str(err),
+                        },
                     ))
             else:
                 self._unhealthy_since[w.id] = None

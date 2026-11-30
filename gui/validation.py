@@ -1,5 +1,9 @@
 """Pre-run checks for the GUI. Pure functions, no Qt, so they are unit-testable."""
 
+import math
+
+from race_to_open.config import order_price_intent, positive_whole
+
 
 def _valid_time(text: str) -> bool:
     """HH:MM[:SS[.fraction]] with in-range fields (same grammar as
@@ -41,22 +45,24 @@ def _positive_int(text: str) -> bool:
 
 def _positive_float(text: str) -> bool:
     try:
-        return float(text.strip()) > 0
+        value = float(text.strip())
+        return math.isfinite(value) and value > 0
     except ValueError:
         return False
 
 
-def validate_timing(timing: dict) -> list[str]:
+def validate_timing(timing: dict, *, now_mode: bool = False) -> list[str]:
     errors = []
-    ramp_valid = _valid_time(timing.get("RAMP_START_TIME", ""))
-    target_valid = _valid_time(timing.get("TARGET_OPEN_TIME", ""))
-    if not ramp_valid:
-        errors.append("Ramp start must look like HH:MM:SS or HH:MM:SS.mmm")
-    if not target_valid:
-        errors.append("Target open must look like HH:MM:SS or HH:MM:SS.mmm")
-    if ramp_valid and target_valid:
-        if _parse_seconds(timing["RAMP_START_TIME"]) > _parse_seconds(timing["TARGET_OPEN_TIME"]):
-            errors.append("Ramp start time must be before target open time")
+    if not now_mode:
+        ramp_valid = _valid_time(timing.get("RAMP_START_TIME", ""))
+        target_valid = _valid_time(timing.get("TARGET_OPEN_TIME", ""))
+        if not ramp_valid:
+            errors.append("Ramp start must look like HH:MM:SS or HH:MM:SS.mmm")
+        if not target_valid:
+            errors.append("Target open must look like HH:MM:SS or HH:MM:SS.mmm")
+        if ramp_valid and target_valid:
+            if _parse_seconds(timing["RAMP_START_TIME"]) > _parse_seconds(timing["TARGET_OPEN_TIME"]):
+                errors.append("Ramp start time must be before target open time")
     if not _positive_float(timing.get("SAFE_RATE_PER_SEC", "")):
         errors.append("Rate/sec must be a number greater than 0")
     if not _positive_int(timing.get("ORDER_CAP", "")):
@@ -72,16 +78,19 @@ def validate_orders(orders: list) -> list[str]:
     errors = []
     for n, order in enumerate(orders, 1):
         label = f"Order {n}"
+        if not isinstance(order, dict):
+            errors.append(f"{label}: order must be an object")
+            continue
         if not order.get("symbol") and not order.get("symbolIsin"):
             errors.append(f"{label}: symbol or ISIN is required")
         try:
-            if float(order.get("price", 0)) <= 0:
-                errors.append(f"{label}: price must be greater than 0")
-        except (TypeError, ValueError):
-            errors.append(f"{label}: price is not a number")
+            _, fixed_price = order_price_intent(order)
+            if fixed_price is None and not order.get("symbol") and order.get("symbolIsin"):
+                errors.append(f"{label}: a ticker symbol is required for a daily price limit")
+        except ValueError as exc:
+            errors.append(f"{label}: {exc}")
         try:
-            if int(order.get("quantity", 0)) <= 0:
-                errors.append(f"{label}: quantity must be greater than 0")
-        except (TypeError, ValueError):
-            errors.append(f"{label}: quantity is not a number")
+            positive_whole(order.get("quantity"), "quantity")
+        except ValueError as exc:
+            errors.append(f"{label}: {exc}")
     return errors

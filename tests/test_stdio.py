@@ -92,10 +92,10 @@ class TestDirectCliUtf8EndToEnd(unittest.TestCase):
         # before any order is sent.
         with tempfile.TemporaryDirectory() as td:
             Path(td, ".env").write_text(
-                'ORDERS_TO_PLACE=[{"symbol":"کاوان","symbolIsin":"IRO1KVAN0001",'
+                'ORDERS_TO_PLACE=[{"symbolIsin":"IRO1KVAN0001",'
                 '"symbolName":"مس کاوان نماد","price":37150,"quantity":1,"side":0}]\n'
                 "EASYTRADER_BEARER_TOKEN_1=test-token\n"
-                "URL=http://127.0.0.1:1\n",
+                "URL=offline://broker\n",
                 encoding="utf-8",
             )
             env = dict(os.environ, **HOSTILE_ENV)

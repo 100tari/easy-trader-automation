@@ -36,6 +36,19 @@ class Limits:
 
 
 @dataclass(frozen=True)
+class OrderPlace:
+    """Native queue placement for one order (SLE_ADAPTER orderplace stream).
+
+    order_place = rank in queue (live maps `placement`); volume_ahead = shares
+    ahead (live `volume-ahead`). Verified schema ["isin","volume-ahead","placement"].
+    """
+    isin: str
+    order_id: str
+    volume_ahead: int
+    order_place: int
+
+
+@dataclass(frozen=True)
 class WatchKey:
     isin: str  # the broker stream needs this
     ins_code: str  # TSETMC needs this

@@ -8,6 +8,7 @@ from queue_watch.config import GlobalSettings, WatchSettings
 from queue_watch.feed import BrokerRestFeed
 from queue_watch.models import Book, Level, Limits, WatchKey
 from queue_watch.signals import SignalConfig
+from queue_watch.trade import execute_watch_trade
 from queue_watch.watcher import Event, Watcher
 
 
@@ -308,11 +309,8 @@ class TestWatcherTrade(unittest.IsolatedAsyncioTestCase):
                          "orders() must be called with the watch's account (2), "
                          f"not the startup account (got {rest_feed.last_account})")
 
-    async def test_fill_report_reports_all_idless_matching_orders(self):
-        # CORE-12: ID-less split trade must report every matching order,
-        # not just the first.
+    async def test_fill_report_does_not_attribute_idless_chunks_to_other_orders(self):
         w = self._make_sell_watch(account=1, qty_value=100_000)
-        # Chunks return success WITHOUT an "id" field -> order_id is None
         session = _FakeSession(response_body={"isSuccessful": True})
         feed = _FakeFeed(self.book_queue, self.lim)
         valid_jwt = make_test_jwt(self.now + 3600)
@@ -340,11 +338,54 @@ class TestWatcherTrade(unittest.IsolatedAsyncioTestCase):
             await watcher.cycle()
         await watcher.drain_trade_tasks()
 
-        statuses = [e for e in events if e.event == "order_status"]
-        self.assertEqual(len(statuses), 2,
-                         f"expected 2 order_status events for id-less split, got {len(statuses)}")
-        executed_qties = sorted(s.payload["executed_qty"] for s in statuses)
-        self.assertEqual(executed_qties, [50_000, 50_000])
+        statuses = [e.payload for e in events if e.event == "order_status"]
+        self.assertEqual(statuses, [
+            {"index": i, "error": "Fill status unresolved: broker did not return an order ID"}
+            for i in range(2)
+        ])
+        self.assertIsNone(rest_feed.last_account)
+
+    async def test_fill_report_matches_acknowledged_id_and_flags_only_unresolved_attempts(self):
+        watch = self._make_sell_watch(qty_value=300_000, holding=300_000)
+        responses = [
+            {"isSuccessful": True, "id": "123"},
+            {"message": "Unexpected response"},
+            TimeoutError("timed out waiting for broker reply"),
+            {"isSuccessful": False, "message": "PriceIsNotInRangeError"},
+            {"isSuccessful": False, "message": "GroupStateNotAllowError"},
+            {"isSuccessful": False, "id": "rejection-tracking-id", "message": "Order refused"},
+        ]
+
+        def respond(count):
+            response = responses[count - 1]
+            if isinstance(response, Exception):
+                raise response
+            return response
+
+        for rest_feed in (_FakeRestFeed(orders=[
+            {"id": "1234", "executedQuantity": 50_000},
+            {"id": "rejection-tracking-id", "executedQuantity": 50_000},
+            {"orderId": 123, "executedQuantity": 25_000, "orderState": 20},
+        ]), None):
+            with self.subTest(rest_available=rest_feed is not None):
+                events = []
+                with contextlib.redirect_stdout(io.StringIO()):
+                    await execute_watch_trade(
+                        watch, self.lim, self.now, settings=GlobalSettings(dry_run=False),
+                        session=_FakeSession(response_body=respond),
+                        token_reader=lambda _: make_test_jwt(self.now + 3600),
+                        rest_feed=rest_feed, clock=lambda: self.now, sleep=lambda _: asyncio.sleep(0),
+                        emit=lambda kind, wid, sym, payload, ts: events.append(Event(ts, kind, wid, sym, payload)),
+                    )
+
+                statuses = [e.payload for e in events if e.event == "order_status"]
+                self.assertEqual([p for p in statuses if "error" in p], [
+                    {"index": i, "error": "Fill status unresolved: order submission outcome unknown"}
+                    for i in (1, 2)
+                ])
+                fills = [p for p in statuses if "executed_qty" in p]
+                self.assertEqual([(p["order_id"], p["executed_qty"]) for p in fills],
+                                 [("123", 25_000)] if rest_feed else [])
 
     async def test_event_emission_failure_blocks_live_trade(self):
         # CORE-13: if the event sink fails (disk full, permissions), live

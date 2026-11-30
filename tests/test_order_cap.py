@@ -58,15 +58,14 @@ class _FakeSession:
 class TestOrderCapHolds(unittest.TestCase):
     def setUp(self):
         self.cfg = RunConfig(
-            order_cap=8,
+            order_cap=2,
             base_rate_per_sec=100.0,
             peak_rate_per_sec=100.0,
             tail_min_seconds=1.0,
         )
 
     def test_cap_not_exceeded_with_high_rtt(self):
-        # 200 ms RTT x 100 req/s would have put ~20 requests in flight before
-        # the first response; the old code accepted 21-30 against a cap of 8.
+        # Even with a high requested rate, the next request waits for the verdict.
         async def go():
             open_event = asyncio.Event()
             open_event.set()
@@ -79,13 +78,12 @@ class TestOrderCapHolds(unittest.TestCase):
             return session, sent, accepted
 
         session, sent, accepted = asyncio.run(go())
-        self.assertEqual(accepted, [8])
-        self.assertEqual(session.accepted, 8)
-        self.assertLessEqual(session.max_in_flight, 8)
+        self.assertEqual(accepted, [2])
+        self.assertEqual(session.accepted, 2)
+        self.assertEqual(session.max_in_flight, 1)
 
-    def test_not_yet_open_probes_free_slots(self):
-        # Rejections release their in-flight slot, so probing before the open
-        # keeps going instead of stalling at the cap.
+    def test_definitive_group_rejection_does_not_count_toward_order_cap(self):
+        # The symbol can stay closed beyond the configured target.
         async def go():
             open_event = asyncio.Event()
             session = _FakeSession(0.02, open_event)
@@ -93,17 +91,17 @@ class TestOrderCapHolds(unittest.TestCase):
             now = time.time()
             task = asyncio.create_task(
                 run_open_window(
-                    session, now, now + 0.5, orders, [{}], config=self.cfg, log_fn=lambda *a, **kw: None
+                    session, now, now + 0.05, orders, [{}], config=self.cfg, log_fn=lambda *a, **kw: None
                 )
             )
-            await asyncio.sleep(0.4)
+            await asyncio.sleep(0.2)
             open_event.set()
             sent, accepted = await task
             return session, sent, accepted
 
         session, sent, accepted = asyncio.run(go())
-        self.assertEqual(accepted, [8])
-        self.assertGreater(session.sent, 8)  # kept probing while closed
+        self.assertEqual(accepted, [2])
+        self.assertEqual(session.sent, 3)
 
 
 if __name__ == "__main__":

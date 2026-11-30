@@ -6,6 +6,7 @@ order bursts land on the exact server-side market open.
 
 import asyncio
 from datetime import datetime, timezone
+from dataclasses import dataclass
 import email.utils
 import socket
 import struct
@@ -14,6 +15,16 @@ from typing import Any
 
 NTP_DELTA = 2208988800  # seconds between 1900-01-01 and 1970-01-01
 DEFAULT_NTP_HOSTS = ("time.google.com", "pool.ntp.org", "ir.pool.ntp.org")
+
+
+@dataclass(frozen=True)
+class ServerTime:
+    """Broker server-time sync result."""
+
+    server_ms: float          # broker epoch milliseconds at response construction
+    diff_ms: float            # server_ms - client-sent ms (as reported by broker)
+    offset_seconds: float     # estimated server - local offset, RTT-corrected
+    rtt_seconds: float
 
 
 def query_sntp(host: str, port: int = 123, timeout: float = 1.5) -> tuple[float, float]:
@@ -125,17 +136,93 @@ async def query_http_date(session: Any, url: str, timeout: float = 2.0) -> tuple
     return offset, rtt
 
 
+async def query_server_time(
+    session: Any,
+    base_url: str,
+    token: str | None = None,
+    timeout: float = 2.0,
+    now_ms: float | None = None,
+    rtt_ms: float | None = None,
+) -> ServerTime:
+    """Broker-native millisecond clock sync (EasyTrader).
+
+    GET {base}/easy/api/account/server-time/{clientEpochMs}
+      -> {"diff": <server - client ms>, "serverTimestamp": <server epoch ms>}
+
+    Verified live 2026-11-28: diff == serverTimestamp - clientSentMs.
+    Offset seconds = (serverTimestamp - (sent + rtt/2)) / 1000, matching the
+    mid-flight estimation used by query_http_date/query_sntp.
+    """
+    sent_ms = time.time() * 1000.0 if now_ms is None else float(now_ms)
+    url = base_url.rstrip("/") + "/easy/api/account/server-time/" + str(int(sent_ms))
+
+    headers: dict[str, str] = {}
+    if token:
+        tok = token.strip()
+        headers["Authorization"] = tok if tok.lower().startswith("bearer ") else f"Bearer {tok}"
+
+    t0_perf = time.perf_counter()
+    try:
+        async with session.get(url, headers=headers, timeout=timeout) as resp:
+            if resp.status != 200:
+                raise OSError(f"server-time returned HTTP {resp.status} from {url}")
+            try:
+                data = await resp.json()
+            except Exception as e:
+                raise OSError(f"server-time returned non-JSON body from {url}: {e}") from e
+    except OSError:
+        raise
+    except Exception as e:
+        raise OSError(f"server-time request failed for {url}: {e}") from e
+    measured_rtt_ms = (time.perf_counter() - t0_perf) * 1000.0
+    rtt = measured_rtt_ms if rtt_ms is None else float(rtt_ms)
+
+    if not isinstance(data, dict):
+        raise ValueError(f"server-time body not an object: {data!r}")
+    try:
+        server_ms = float(data["serverTimestamp"])
+        diff_ms = float(data["diff"])
+    except (KeyError, TypeError, ValueError) as e:
+        raise ValueError(f"server-time body missing numeric serverTimestamp/diff: {data!r}") from e
+
+    offset_seconds = (server_ms - (sent_ms + rtt / 2.0)) / 1000.0
+    return ServerTime(
+        server_ms=server_ms,
+        diff_ms=diff_ms,
+        offset_seconds=offset_seconds,
+        rtt_seconds=rtt / 1000.0,
+    )
+
+
+def mts_base_from_order_url(order_url: str) -> str:
+    """Derive mtsPath base from an order endpoint URL."""
+    for marker in ("/core/api", "/easy/api", "/ms/api"):
+        idx = order_url.find(marker)
+        if idx != -1:
+            return order_url[:idx]
+    return order_url.rstrip("/")
+
+
 async def get_clock_offset(
     session: Any = None,
     url: str | None = None,
     prefer_ntp: bool = True,
     ntp_hosts: tuple[str, ...] = DEFAULT_NTP_HOSTS,
+    base_url: str | None = None,
+    token: str | None = None,
 ) -> tuple[float, float, str]:
-    """Determine best clock offset using NTP first, falling back to HTTP Date.
+    """Determine best clock offset.
 
-    Returns:
-        (offset_seconds, rtt_seconds, source_description)
+    Preference order: broker server-time (ms, no NTP needed) -> NTP -> HTTP Date.
+    Returns (offset_seconds, rtt_seconds, source_description).
     """
+    if session is not None and base_url:
+        try:
+            st = await query_server_time(session, base_url, token=token)
+            return st.offset_seconds, st.rtt_seconds, f"server-time:{base_url}"
+        except Exception:
+            pass  # Fall back to NTP/HTTP below
+
     if prefer_ntp:
         try:
             offset, rtt, host = await asyncio.to_thread(query_ntp_pools, hosts=ntp_hosts)

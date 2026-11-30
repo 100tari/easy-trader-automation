@@ -1,0 +1,48 @@
+name: Tests
+
+on:
+  pull_request:
+
+permissions:
+  contents: read
+
+jobs:
+  unit:
+    runs-on: ubuntu-latest
+    env:
+      QT_QPA_PLATFORM: offscreen
+    steps:
+      - uses: actions/checkout@v4
+      - uses: astral-sh/setup-uv@v3
+      - name: Install Qt runtime libraries
+        run: sudo apt-get update && sudo apt-get install -y libegl1 libgl1
+      - run: uv sync --locked
+      - run: uv run --no-sync python -m unittest discover -p "test_*.py"
+      - name: Run opt-in loopback broker test
+        timeout-minutes: 2
+        run: uv run --no-sync python -m unittest tests.integration_simulated_broker
+
+  windows-smoke:
+    runs-on: windows-latest
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@v4
+      - uses: astral-sh/setup-uv@v3
+      - run: pwsh build/build.ps1
+      - name: Smoke-test frozen CLI entry points
+        shell: pwsh
+        timeout-minutes: 5
+        env:
+          # Fail before login if the trading CLI reaches configuration instead of help.
+          ORDERS_TO_PLACE: invalid-json-for-help-only-smoke
+        run: |
+          $exe = (Resolve-Path 'dist/easytrader-race-to-open.exe').Path
+          $work = New-Item -ItemType Directory -Path (Join-Path $env:RUNNER_TEMP 'frozen-cli-smoke')
+          # The Windows executable is windowed; check process exit, not stdout.
+          foreach ($flag in '--run-trading-script', '--run-watcher') {
+            Write-Host "Checking $flag --help"
+            $process = Start-Process -FilePath $exe -ArgumentList $flag, '--help' -WorkingDirectory $work.FullName -Wait -PassThru
+            if ($process.ExitCode -ne 0) {
+              throw "$flag --help failed (exit $($process.ExitCode))"
+            }
+          }

@@ -108,55 +108,49 @@ async def execute_watch_trade(
             clock(),
         )
 
+        if res.classification == "accepted" and not res.order_id:
+            reason = "broker did not return an order ID"
+        elif res.classification in ("unknown", "network_error") and not (
+            isinstance(res.data, dict) and res.data.get("isSuccessful") is False
+        ):
+            reason = "order submission outcome unknown"
+        else:
+            continue
+        emit("order_status", watch.id, watch.symbol,
+             {"index": idx, "error": f"Fill status unresolved: {reason}"}, clock())
+
     if not settings.dry_run and rest_feed is not None:
-        await _reconcile_fills(watch, plan, chunk_results, rest_feed, clock, sleep, emit)
+        await _reconcile_fills(watch, chunk_results, rest_feed, clock, sleep, emit)
 
 
 async def _reconcile_fills(
     watch: WatchSettings,
-    plan,
     chunk_results: list,
     rest_feed: BrokerRestFeed,
     clock: Callable[[], float],
     sleep: Callable[[float], Any],
     emit: Callable[[str, str | None, str | None, dict, float], bool],
 ) -> None:
+    order_ids = dict.fromkeys(
+        c.order_id for c in chunk_results if c.classification == "accepted" and c.order_id
+    )
+    if not order_ids:
+        return
     try:
         await sleep(1.0)
         orders = await rest_feed.orders(account=watch.account)
-        order_ids = list(dict.fromkeys(c.order_id for c in chunk_results if c.order_id))
-        if order_ids:
-            for oid in order_ids:
-                matching = next(
-                    (o for o in orders if str(o.get("id")) == str(oid) or str(o.get("orderId")) == str(oid)),
-                    None,
-                )
-                if matching:
-                    emit(
-                        "order_status",
-                        watch.id,
-                        watch.symbol,
-                        {
-                            "order_id": oid,
-                            "executed_qty": matching.get("executedQuantity", 0),
-                            "order_state": matching.get("orderState"),
-                            "order_state_str": matching.get("orderStateStr", ""),
-                        },
-                        clock(),
-                    )
-        else:
-            for matching in (
-                o for o in orders
-                if o.get("symbolIsin") == watch.isin
-                and o.get("side") == plan.side
-                and o.get("price") == plan.price
-            ):
+        for oid in order_ids:
+            matching = next(
+                (o for o in orders if oid in (str(o.get("id") or ""), str(o.get("orderId") or ""))),
+                None,
+            )
+            if matching:
                 emit(
                     "order_status",
                     watch.id,
                     watch.symbol,
                     {
-                        "order_id": str(matching.get("id", "")),
+                        "order_id": oid,
                         "executed_qty": matching.get("executedQuantity", 0),
                         "order_state": matching.get("orderState"),
                         "order_state_str": matching.get("orderStateStr", ""),

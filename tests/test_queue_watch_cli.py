@@ -13,6 +13,7 @@ from queue_watch.signals import SignalConfig
 from queue_watch.cli import main, run_replay
 from queue_watch.trade import execute_watch_trade
 from queue_watch.watcher import Event, Watcher
+from tests.test_broker_auth import make_jwt
 
 
 class TestCliImportAndHelp(unittest.TestCase):
@@ -215,6 +216,7 @@ class TestRunReplay(unittest.IsolatedAsyncioTestCase):
         watcher = Watcher(
             GlobalSettings(dry_run=True, chunk_gap_s=0.03, session_start="00:00:00", session_end="23:59:59"),
             [w], feed, on_event=events.append, clock=lambda: feed.now, sleep=_slow_sleep,
+            token_reader=lambda _: make_jwt(3600),
         )
 
         ret = await asyncio.wait_for(run_replay(watcher, feed, [key], speed=0.0), timeout=1.0)

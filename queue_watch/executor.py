@@ -3,7 +3,7 @@ import asyncio
 from dataclasses import dataclass
 from typing import Any, Callable
 
-from broker.orders import ACCEPT_ID_FIELDS, classify_response, send_order
+from broker.orders import classify_response, order_response_id, send_order
 from queue_watch.models import Limits
 from queue_watch.sizing import split_quantity
 
@@ -139,13 +139,7 @@ async def execute_plan(
             status, data = None, str(e)
 
         cls = classify_response(status, data)
-        order_id = None
-        if cls == "accepted" and isinstance(data, dict):
-            for field in ACCEPT_ID_FIELDS:
-                val = data.get(field)
-                if val:
-                    order_id = str(val)
-                    break
+        order_id = order_response_id(data) if cls == "accepted" else None
 
         if cls in ("not_yet_open", "real_failure"):
             budget.release(qty)
@@ -155,7 +149,7 @@ async def execute_plan(
             classification=cls,
             status=status,
             data=data,
-            order_id=order_id,
+            order_id=str(order_id) if order_id is not None else None,
         )
 
     tasks = []

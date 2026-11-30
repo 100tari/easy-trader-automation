@@ -16,6 +16,11 @@ class TestValidateTiming(unittest.TestCase):
     def test_good_config_has_no_errors(self):
         self.assertEqual(validate_timing(GOOD_TIMING), [])
 
+    def test_now_ignores_unused_schedule_but_still_validates_order_cap(self):
+        timing = dict(GOOD_TIMING, RAMP_START_TIME="invalid", TARGET_OPEN_TIME="")
+        self.assertEqual(validate_timing(timing, now_mode=True), [])
+        self.assertEqual(len(validate_timing(dict(timing, ORDER_CAP="0"), now_mode=True)), 1)
+
     def test_short_time_formats_allowed(self):
         t = dict(GOOD_TIMING, RAMP_START_TIME="08:44", TARGET_OPEN_TIME="08:45:00")
         self.assertEqual(validate_timing(t), [])
@@ -61,6 +66,10 @@ class TestValidateOrders(unittest.TestCase):
         errs = validate_orders([{"symbol": "x", "price": 0.0, "quantity": 100, "side": 0}])
         self.assertEqual(len(errs), 1)
         self.assertIn("Order 1", errs[0])
+
+    def test_explicit_daily_limit_needs_no_fixed_price(self):
+        order = {"symbol": "x", "quantity": 100, "side": 0, "price_mode": "daily_limit"}
+        self.assertEqual(validate_orders([order]), [])
 
     def test_zero_quantity_rejected(self):
         self.assertEqual(len(validate_orders([{"symbol": "x", "price": 10, "quantity": 0, "side": 0}])), 1)

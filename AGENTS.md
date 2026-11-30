@@ -9,3 +9,7 @@ Every production change must follow red-green-refactor TDD:
 3. **Refactor**: Clean up while keeping all tests green.
 4. **Commit**: One commit per task/fix. Run full test suite (`python -m unittest discover -p "test_*.py"`) and verify green before committing.
 5. **No production code without a failing test first.**
+
+## Opening-window investigations
+
+Start with “Offline Log Calibration” in [README.md](README.md). From the project environment, replay local logs offline with `python -m tools.analyze_logs`. For background, also see `docs/cheetahplus-market-open-investigation.md` if present in your checkout.

@@ -54,7 +54,6 @@ class _FakeSession:
 
 class OrderCoreTests(unittest.TestCase):
     def test_runner_uses_shared_order_primitives(self):
-        self.assertIs(race_runner.classify_response, order_core.classify_response)
         self.assertIs(race_runner.send_order, order_core.send_order)
 
     def test_order_url_reads_env_at_call_time(self):

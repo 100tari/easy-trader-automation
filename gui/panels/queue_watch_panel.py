@@ -5,7 +5,7 @@ import os
 from pathlib import Path
 import time
 
-from PyQt6.QtCore import Qt, QTime, pyqtSignal
+from PyQt6.QtCore import QSignalBlocker, Qt, QTime, pyqtSignal
 from PyQt6.QtWidgets import (
     QCheckBox,
     QDialog,
@@ -21,6 +21,7 @@ from PyQt6.QtWidgets import (
     QWidget,
 )
 
+from gui.i18n import tr
 from gui.panels.watch_edit_dialog import WatchEditDialog
 from gui.paths import default_queue_events_path, default_queue_state_path
 from gui.watcher_runner import WatcherRunner
@@ -53,6 +54,7 @@ TABLE_COLUMNS = [
     "Armed",
     "Actions",
 ]
+ACTION_ROW_PADDING = 10  # QSS item padding above and below the cell widget, plus grid.
 
 
 class QueueWatchPanel(QWidget):
@@ -73,6 +75,8 @@ class QueueWatchPanel(QWidget):
         self.watches: list[WatchSettings] = []
         self._arm_checkboxes: dict[str, QCheckBox] = {}
         self._globals: GlobalSettings = GlobalSettings()
+        self._applied_dry_run: bool | None = None
+        self._watcher_status = "Idle"
 
         self.runner = WatcherRunner(self)
         self.runner.process_started.connect(self._on_process_started)
@@ -101,40 +105,43 @@ class QueueWatchPanel(QWidget):
         # 2. Controls Row
         ctrl_layout = QHBoxLayout()
 
-        self.dry_run_cb = QCheckBox("Dry-run", self)
+        self.dry_run_cb = QCheckBox(tr("Dry-run"), self)
         self.dry_run_cb.setChecked(True)
-        self.dry_run_cb.toggled.connect(self._on_control_changed)
+        self.dry_run_cb.toggled.connect(self._on_mode_toggled)
         ctrl_layout.addWidget(self.dry_run_cb)
 
-        ctrl_layout.addWidget(QLabel("Session:", self))
+        self.lbl_session = QLabel(tr("Session:"), self)
+        ctrl_layout.addWidget(self.lbl_session)
         self.session_start_edit = QTimeEdit(QTime(9, 0, 0), self)
         self.session_start_edit.setDisplayFormat("HH:mm:ss")
         self.session_start_edit.timeChanged.connect(self._on_control_changed)
         ctrl_layout.addWidget(self.session_start_edit)
 
-        ctrl_layout.addWidget(QLabel("to", self))
+        self.lbl_to = QLabel(tr("to"), self)
+        ctrl_layout.addWidget(self.lbl_to)
         self.session_end_edit = QTimeEdit(QTime(12, 30, 0), self)
         self.session_end_edit.setDisplayFormat("HH:mm:ss")
         self.session_end_edit.timeChanged.connect(self._on_control_changed)
         ctrl_layout.addWidget(self.session_end_edit)
 
-        self.add_watch_btn = QPushButton("+ Add watch", self)
+        self.add_watch_btn = QPushButton(tr("+ Add Watch"), self)
+        self.add_btn = self.add_watch_btn
         self.add_watch_btn.clicked.connect(self._add_watch_dialog)
         ctrl_layout.addWidget(self.add_watch_btn)
 
-        self.save_btn = QPushButton("Save state", self)
+        self.save_btn = QPushButton(tr("Save state"), self)
         self.save_btn.clicked.connect(lambda: self.save_state())
         ctrl_layout.addWidget(self.save_btn)
 
-        self.reload_btn = QPushButton("Reload", self)
+        self.reload_btn = QPushButton(tr("Reload"), self)
         self.reload_btn.clicked.connect(lambda: self.reload_state())
         ctrl_layout.addWidget(self.reload_btn)
 
-        self.toggle_btn = QPushButton("Start watcher", self)
+        self.toggle_btn = QPushButton(tr("Start Watcher"), self)
         self.toggle_btn.clicked.connect(self._toggle_watcher)
         ctrl_layout.addWidget(self.toggle_btn)
 
-        self.status_label = QLabel("Idle", self)
+        self.status_label = QLabel(tr("Idle"), self)
         self.status_label.setProperty("role", "qw-status-idle")
         ctrl_layout.addWidget(self.status_label)
 
@@ -144,7 +151,7 @@ class QueueWatchPanel(QWidget):
         # 3. Watch Table
         self.table = QTableWidget(self)
         self.table.setColumnCount(len(TABLE_COLUMNS))
-        self.table.setHorizontalHeaderLabels(TABLE_COLUMNS)
+        self.table.setHorizontalHeaderLabels([tr(c) for c in TABLE_COLUMNS])
         self.table.horizontalHeader().setSectionResizeMode(QHeaderView.ResizeMode.ResizeToContents)
         self.table.horizontalHeader().setStretchLastSection(True)
         layout.addWidget(self.table)
@@ -152,9 +159,24 @@ class QueueWatchPanel(QWidget):
     def _on_control_changed(self) -> None:
         self._update_start_button_state()
 
+    def _on_mode_toggled(self) -> None:
+        if self._applied_dry_run is not None:
+            with QSignalBlocker(self.dry_run_cb):
+                self.dry_run_cb.setChecked(self._applied_dry_run)
+            return
+        for watch in self.watches:
+            if watch.action in ("buy", "sell") and watch.armed:
+                watch.armed = False
+                watch.arm_id = 0
+                checkbox = self._arm_checkboxes.get(watch.id)
+                if checkbox is not None:
+                    with QSignalBlocker(checkbox):
+                        checkbox.setChecked(False)
+        self._update_start_button_state()
+
     def get_globals(self) -> GlobalSettings:
         g = copy.deepcopy(self._globals)
-        g.dry_run = self.dry_run_cb.isChecked()
+        g.dry_run = self.dry_run_cb.isChecked() if self._applied_dry_run is None else self._applied_dry_run
         g.session_start = self.session_start_edit.time().toString("HH:mm:ss")
         g.session_end = self.session_end_edit.time().toString("HH:mm:ss")
         return g
@@ -176,8 +198,8 @@ class QueueWatchPanel(QWidget):
         for row, w in enumerate(self.watches):
             self.table.setItem(row, 0, QTableWidgetItem(w.id))
             self.table.setItem(row, 1, QTableWidgetItem(w.symbol))
-            self.table.setItem(row, 2, QTableWidgetItem(w.queue_side))
-            self.table.setItem(row, 3, QTableWidgetItem(w.action))
+            self.table.setItem(row, 2, QTableWidgetItem(tr(w.queue_side.capitalize())))
+            self.table.setItem(row, 3, QTableWidgetItem(tr(w.action)))
 
             sig_desc = []
             if w.signals.drop_from_peak_pct:
@@ -210,16 +232,17 @@ class QueueWatchPanel(QWidget):
             act_layout = QHBoxLayout(actions_widget)
             act_layout.setContentsMargins(2, 2, 2, 2)
 
-            edit_btn = QPushButton("Edit", actions_widget)
+            edit_btn = QPushButton(tr("Edit"), actions_widget)
             edit_btn.clicked.connect(lambda _, r=row: self._edit_watch(r))
             act_layout.addWidget(edit_btn)
 
-            del_btn = QPushButton("Delete", actions_widget)
+            del_btn = QPushButton(tr("Delete"), actions_widget)
             del_btn.setProperty("role", "delete-btn")
             del_btn.clicked.connect(lambda _, r=row: self._delete_watch(r))
             act_layout.addWidget(del_btn)
 
             self.table.setCellWidget(row, 11, actions_widget)
+            self.table.setRowHeight(row, actions_widget.sizeHint().height() + ACTION_ROW_PADDING)
 
         # Combined quantity warnings
         warns = combined_quantity_warnings(self.watches)
@@ -286,26 +309,29 @@ class QueueWatchPanel(QWidget):
         self._update_start_button_state()
 
     def _confirm_arm_trade(self, w: WatchSettings) -> bool:
-        """Prompt user to confirm live trade arming with resolved quantity snapshot."""
+        """Confirm the applied mode, account, and size before arming."""
         try:
             qty = resolved_quantity(w)
-        except Exception as e:
+        except Exception:
             qty = w.qty_value
 
-        msg = (
-            f"Are you sure you want to arm live {w.action.upper()} for {w.symbol}?\n\n"
-            f"Symbol: {w.symbol} ({w.isin})\n"
-            f"Action: {w.action.upper()}\n"
-            f"Order Size: {qty:,} shares\n"
-            f"Account: #{w.account}\n"
+        dialog = QMessageBox(self)
+        dialog.setIcon(QMessageBox.Icon.Warning)
+        dialog.setWindowTitle(tr("Arm Watch Confirmation"))
+        dialog.setTextFormat(Qt.TextFormat.PlainText)
+        dialog.setText(
+            tr("Mode: {mode}\nSymbol: {symbol} ({isin})\nAction: {action}\n"
+               "Order size: {qty:,} shares\nAccount: #{account}").format(
+                mode=tr("Dry-run" if self.get_globals().dry_run else "Live"),
+                symbol=w.symbol, isin=w.isin, action=tr(w.action),
+                qty=qty, account=w.account,
+            )
         )
-        res = QMessageBox.question(
-            self,
-            f"Confirm {w.action.upper()} Arming",
-            msg,
-            QMessageBox.StandardButton.Yes | QMessageBox.StandardButton.No,
-        )
-        return res == QMessageBox.StandardButton.Yes
+        accept = dialog.addButton(tr("Arm watch"), QMessageBox.ButtonRole.AcceptRole)
+        cancel = dialog.addButton(tr("Cancel"), QMessageBox.ButtonRole.RejectRole)
+        dialog.setDefaultButton(cancel)
+        dialog.exec()
+        return dialog.clickedButton() is accept
 
     def _add_watch_dialog(self) -> None:
         dlg = WatchEditDialog(parent=self)
@@ -352,10 +378,13 @@ class QueueWatchPanel(QWidget):
 
     def reload_state(self, path: str | None = None) -> None:
         """Load state from file, filling defaults if missing."""
+        if self._applied_dry_run is not None or self.runner.is_running():
+            return
         target_path = Path(path or self.state_path)
         if not target_path.is_file():
             self._globals = GlobalSettings()
-            self.dry_run_cb.setChecked(True)
+            with QSignalBlocker(self.dry_run_cb):
+                self.dry_run_cb.setChecked(True)
             self.session_start_edit.setTime(QTime(9, 0, 0))
             self.session_end_edit.setTime(QTime(12, 30, 0))
             self.watches = []
@@ -368,7 +397,8 @@ class QueueWatchPanel(QWidget):
             raw = strip_runtime(raw)
             g = globals_from_dict(raw.get("globals", {}))
             self._globals = g
-            self.dry_run_cb.setChecked(g.dry_run)
+            with QSignalBlocker(self.dry_run_cb):
+                self.dry_run_cb.setChecked(g.dry_run)
             self.session_start_edit.setTime(QTime.fromString(g.session_start, "HH:mm:ss"))
             self.session_end_edit.setTime(QTime.fromString(g.session_end, "HH:mm:ss"))
             self.watches = [watch_from_dict(w) for w in raw.get("watches", [])]
@@ -386,23 +416,39 @@ class QueueWatchPanel(QWidget):
             self.runner.start(self.state_path, self.events_path)
 
     def _on_process_started(self) -> None:
-        self.toggle_btn.setText("Stop watcher")
-        self.status_label.setText("Running")
+        self._applied_dry_run = self.dry_run_cb.isChecked()
+        self._watcher_status = "Running"
+        self.dry_run_cb.setEnabled(False)
+        self.reload_btn.setEnabled(False)
         self.status_label.setProperty("role", "qw-status-running")
+        self._render_watcher_status()
 
     def _on_process_finished(self, exit_code: int) -> None:
-        self.toggle_btn.setText("Start watcher")
+        self._applied_dry_run = None
+        self.dry_run_cb.setEnabled(True)
+        self.reload_btn.setEnabled(True)
         if exit_code != 0:
             if any(w.action in ("sell", "buy") and w.armed for w in self.watches):
                 self.banner_label.setText("Watcher stopped unexpectedly while trade watches were armed!")
                 self.banner_label.setVisible(True)
                 self.warning_emitted.emit("Watcher process exited unexpectedly")
-            self.status_label.setText("Stopped (error)")
+            self._watcher_status = "Stopped (error)"
             self.status_label.setProperty("role", "qw-status-error")
         else:
-            self.status_label.setText("Idle")
+            self._watcher_status = "Idle"
             self.status_label.setProperty("role", "qw-status-idle")
+        self._render_watcher_status()
         self._update_start_button_state()
+
+    def _render_watcher_status(self) -> None:
+        running = self._applied_dry_run is not None
+        self.toggle_btn.setText(tr("Stop Watcher" if running else "Start Watcher"))
+        status = tr(self._watcher_status)
+        if running:
+            status = tr("Running: {mode}").format(mode=tr("Dry-run" if self._applied_dry_run else "Live"))
+        self.status_label.setText(status)
+        self.status_label.style().unpolish(self.status_label)
+        self.status_label.style().polish(self.status_label)
 
     def _on_event(self, event_data: dict) -> None:
         ev_type = event_data.get("event")
@@ -434,3 +480,21 @@ class QueueWatchPanel(QWidget):
 
     def _on_runner_error(self, err: str) -> None:
         pass
+
+    def retranslate_ui(self) -> None:
+        self.dry_run_cb.setText(tr("Dry-run"))
+        self.lbl_session.setText(tr("Session:"))
+        self.lbl_to.setText(tr("to"))
+        self.add_watch_btn.setText(tr("+ Add Watch"))
+        self.save_btn.setText(tr("Save state"))
+        self.reload_btn.setText(tr("Reload"))
+        self._render_watcher_status()
+        self.table.setHorizontalHeaderLabels([tr(c) for c in TABLE_COLUMNS])
+        for row, watch in enumerate(self.watches):
+            self.table.item(row, 2).setText(tr(watch.queue_side.capitalize()))
+            self.table.item(row, 3).setText(tr(watch.action))
+            actions = self.table.cellWidget(row, 11)
+            if actions is not None:
+                for button, text in zip(actions.findChildren(QPushButton), ("Edit", "Delete")):
+                    button.setText(tr(text))
+                self.table.setRowHeight(row, actions.sizeHint().height() + ACTION_ROW_PADDING)
