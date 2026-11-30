@@ -26,6 +26,7 @@ from race_to_open.runner import (
     warm_up_connections,
 )
 from race_to_open.scheduling import (
+    first_slot,
     parse_time_today,
     resolve_run_epochs,
     sleep_until,
@@ -116,6 +117,7 @@ async def _run_live(now_mode: bool, state_path: Path, confirmed_target: float | 
     clock_samples = None
     clock_best_rtt_ms = None
     clock_spread_ms = None
+    lead_seconds = 0.0
     if now_mode:
         horizon_epoch = time.time()
     else:
@@ -205,12 +207,22 @@ async def _run_live(now_mode: bool, state_path: Path, confirmed_target: float | 
                     if clk_src.startswith(("ntp:", "server-time:")):
                         clock_source = clk_src
                         clock_offset = measured_offset
-                        ramp_epoch -= clock_offset
-                        target_epoch -= clock_offset
+                        comp_target, lead_seconds = first_slot(
+                            target_epoch,
+                            clock_offset=clock_offset,
+                            best_rtt=clock_rtt,
+                            margin=cfg.lead_margin_ms / 1000.0,
+                            lead_max=cfg.lead_max_ms / 1000.0,
+                            enabled=cfg.lead_compensation,
+                        )
+                        ramp_epoch -= clock_offset + lead_seconds
+                        target_epoch = comp_target
                         if cfg.send_end_epoch is not None:
                             cfg.send_end_epoch -= clock_offset
                         print(f"[clock] Sync via {clock_source}: offset={clock_offset*1000:+.1f}ms, "
                               f"rtt={clock_rtt*1000:.1f}ms")
+                        if lead_seconds > 0:
+                            print(f"[clock] Lead compensation: {lead_seconds*1000:+.1f}ms before server open")
                     else:
                         clock_source = "http-date"
                         print("[clock] HTTP Date too coarse for dispatch; using unadjusted local clock.")
@@ -237,6 +249,7 @@ async def _run_live(now_mode: bool, state_path: Path, confirmed_target: float | 
                 clock_samples=clock_samples,
                 clock_best_rtt_ms=clock_best_rtt_ms,
                 clock_spread_ms=clock_spread_ms,
+                lead_ms=round(lead_seconds * 1000.0, 1),
             )
         except Exception as e:
             print(f"log_run_meta failed (non-fatal): {e}")

@@ -153,6 +153,7 @@ def log_run_meta(
     clock_samples: int | None = None,
     clock_best_rtt_ms: float | None = None,
     clock_spread_ms: float | None = None,
+    lead_ms: float = 0.0,
 ) -> None:
     """Log one metadata line per run_open_window invocation for offline calibration."""
     os.makedirs("logs", exist_ok=True)
@@ -179,6 +180,7 @@ def log_run_meta(
         "clock_samples": clock_samples,
         "clock_best_rtt_ms": None if clock_best_rtt_ms is None else round(clock_best_rtt_ms, 1),
         "clock_spread_ms": None if clock_spread_ms is None else round(clock_spread_ms, 1),
+        "lead_ms": round(lead_ms, 1),
         "min_dispatch_gap_ms": round(MIN_DISPATCH_GAP_SECONDS * 1000),
     }
     date_str = datetime.now().strftime("%Y-%m-%d")
