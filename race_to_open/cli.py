@@ -186,19 +186,17 @@ async def _run_live(now_mode: bool, state_path: Path, confirmed_target: float | 
 
         if not now_mode and cfg.auto_clock_sync:
             now = time.time()
-            max_sync_s = min(2.0, max(0.0, max(ramp_epoch, target_epoch) - now))
-            if max_sync_s > 0.1:
+            sync_budget = min(max(1.0, cfg.warmup_lead_seconds - 1.0), max(0.0, max(ramp_epoch, target_epoch) - now - 0.2))
+            if sync_budget > 0.1:
                 try:
-                    sync_res = await asyncio.wait_for(
-                        get_clock_offset(
-                            session,
-                            cfg.url,
-                            base_url=mts_base_from_order_url(cfg.url),
-                            token=headers_list[0].get("authorization") if headers_list else None,
-                            sample_count=cfg.clock_samples,
-                            max_spread_seconds=cfg.clock_max_spread_ms / 1000.0,
-                        ),
-                        timeout=max_sync_s,
+                    sync_res = await get_clock_offset(
+                        session,
+                        cfg.url,
+                        base_url=mts_base_from_order_url(cfg.url),
+                        token=headers_list[0].get("authorization") if headers_list else None,
+                        sample_count=cfg.clock_samples,
+                        max_spread_seconds=cfg.clock_max_spread_ms / 1000.0,
+                        timeout=sync_budget,
                     )
                     measured_offset, clock_rtt, clk_src = sync_res[:3]
                     clock_samples = getattr(sync_res, "samples", None)
@@ -207,10 +205,11 @@ async def _run_live(now_mode: bool, state_path: Path, confirmed_target: float | 
                     if clk_src.startswith(("ntp:", "server-time:")):
                         clock_source = clk_src
                         clock_offset = measured_offset
+                        order_path_rtt = clock_rtt if clk_src.startswith("server-time:") else None
                         comp_target, lead_seconds = first_slot(
                             target_epoch,
                             clock_offset=clock_offset,
-                            best_rtt=clock_rtt,
+                            best_rtt=order_path_rtt,
                             margin=cfg.lead_margin_ms / 1000.0,
                             lead_max=cfg.lead_max_ms / 1000.0,
                             enabled=cfg.lead_compensation,
