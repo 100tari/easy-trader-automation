@@ -10,9 +10,6 @@ import urllib.request
 from pathlib import Path
 from urllib.parse import urlsplit
 
-from broker.browser import open_login_browser, profile_path
-from broker.registry import DEFAULT_BROKER
-
 
 def _write_env_file(path: str, content: str) -> None:
     """Write .env content atomically with owner-only permissions (0600).
