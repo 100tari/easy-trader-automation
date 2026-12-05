@@ -240,6 +240,118 @@ async def get_token_via_browser(account_idx=1, min_valid_seconds=300):
             print(f"[{account_idx}] Error: Could not retrieve a valid token within the timeout.")
             return None
 
+async def get_token_via_headless_browser(account_idx: int = 1) -> str | None:
+    """Automated Playwright login — fills credentials, captures token, closes.
+
+    Runs Chromium in headless mode (no visible window), navigates to the
+    EasyTrader portal, fills the login form from ``EASYTRADER_USERNAME`` /
+    ``EASYTRADER_PASSWORD``, and intercepts the bearer token from the first
+    API call the SPA makes after a successful login.
+
+    Returns the ``Bearer eyJ...`` token string, or ``None`` if the login
+    could not be completed (CAPTCHA, wrong page, network error, etc.).
+    The caller should persist with ``save_token_to_env()``.
+    """
+    from playwright.async_api import async_playwright, TimeoutError as PwTimeout
+
+    suffix = f"_{account_idx}" if account_idx > 1 else ""
+    username = os.environ.get(f"EASYTRADER_USERNAME{suffix}") or os.environ.get("EASYTRADER_USERNAME")
+    password = os.environ.get(f"EASYTRADER_PASSWORD{suffix}") or os.environ.get("EASYTRADER_PASSWORD")
+    if not username or not password:
+        return None
+
+    token = None
+    print(f"[{account_idx}] Attempting headless browser login...")
+
+    async with async_playwright() as p:
+        browser = await p.chromium.launch(headless=True)
+        context = await browser.new_context(
+            viewport={"width": 1280, "height": 800},
+            user_agent=(
+                "Mozilla/5.0 (Windows NT 10.0; Win64; x64) "
+                "AppleWebKit/537.36 Chrome/152.0.7977.167 Safari/537.36"
+            ),
+        )
+        page = await context.new_page()
+
+        async def _capture_token(request):
+            nonlocal token
+            try:
+                if "api-mts.orbis.easytrader.ir" in request.url and not token:
+                    auth = request.headers.get("authorization")
+                    if auth and auth.lower().startswith("bearer "):
+                        token = auth
+            except Exception:
+                pass
+
+        page.on("request", lambda req: asyncio.create_task(_capture_token(req)))
+
+        try:
+            await page.goto("https://d.easytrader.ir/", wait_until="networkidle", timeout=30_000)
+        except PwTimeout:
+            print(f"[{account_idx}] Headless browser: page load timed out.")
+            await browser.close()
+            return None
+        except Exception as exc:
+            print(f"[{account_idx}] Headless browser: navigation error: {exc}")
+            await browser.close()
+            return None
+
+        # If already logged in the token may already be captured
+        if "Login" not in page.url:
+            print(f"[{account_idx}] Session appears active, waiting for API call...")
+            for _ in range(10):
+                if token:
+                    break
+                await asyncio.sleep(0.5)
+        else:
+            try:
+                await page.wait_for_selector("#user-name", timeout=10_000)
+                await page.wait_for_selector("#password", timeout=10_000)
+            except PwTimeout:
+                print(f"[{account_idx}] Headless browser: login form not found.")
+                await browser.close()
+                return None
+
+            # Detect CAPTCHA — cannot automate
+            captcha = await page.query_selector('input[name="Captcha"]')
+            if captcha:
+                print(f"[{account_idx}] Headless browser: CAPTCHA detected, cannot automate.")
+                await browser.close()
+                return None
+
+            await page.fill("#user-name", username)
+            await page.fill("#password", password)
+
+            try:
+                await page.click('button[type="submit"]')
+                # Wait for redirect back to d.easytrader.ir
+                await page.wait_for_url("https://d.easytrader.ir/**", timeout=30_000)
+                await page.wait_for_load_state("networkidle", timeout=15_000)
+            except PwTimeout:
+                print(f"[{account_idx}] Headless browser: login redirect timed out.")
+                await browser.close()
+                return None
+            except Exception as exc:
+                print(f"[{account_idx}] Headless browser: login error: {exc}")
+                await browser.close()
+                return None
+
+            # Give the SPA time to fire API calls
+            for _ in range(15):
+                if token:
+                    break
+                await asyncio.sleep(1)
+
+        await browser.close()
+
+    if token:
+        print(f"[{account_idx}] Headless browser: token captured successfully.")
+    else:
+        print(f"[{account_idx}] Headless browser: no token intercepted.")
+    return token
+
+
 async def get_token_via_password_grant(
     username: str, password: str, account_idx: int = 1,
 ) -> str | None:
@@ -312,8 +424,9 @@ async def get_valid_token(account_idx=1, min_valid_seconds=300):
     """
     Checks the existing token. If it is still valid for at least
     ``min_valid_seconds`` more seconds, returns it. Otherwise tries the
-    password-grant flow when credentials are configured, and falls back to
-    the interactive Playwright browser login.
+    headless browser login first (auto-fills credentials), then the
+    password-grant flow, and finally falls back to the interactive
+    Playwright browser login.
 
     Callers that will use the token later (the trading run) pass the time
     until the run ends here, so a token that would expire mid-run is
@@ -334,11 +447,23 @@ async def get_valid_token(account_idx=1, min_valid_seconds=300):
     print(f"[{account_idx}] Token is missing, or expires within {min_valid_seconds:.0f}s. "
           "Need to obtain a fresh one.")
 
-    # ── Try the headless password grant before opening a browser ──────
-    # Per-account overrides: EASYTRADER_USERNAME_2, EASYTRADER_PASSWORD_2, etc.
+    # ── Try headless browser (auto-fill credentials) ──────────────────
+    # This produces a token from the production easy_pkce client that the
+    # order API accepts. It uses Playwright in headless mode (no visible
+    # window) and fills credentials automatically.
     suffix = f"_{account_idx}" if account_idx > 1 else ""
     username = os.environ.get(f"EASYTRADER_USERNAME{suffix}") or os.environ.get("EASYTRADER_USERNAME")
     password = os.environ.get(f"EASYTRADER_PASSWORD{suffix}") or os.environ.get("EASYTRADER_PASSWORD")
+    if username and password:
+        print(f"[{account_idx}] Attempting headless browser login...")
+        token = await get_token_via_headless_browser(account_idx)
+        if token:
+            save_token_to_env(token, account_idx)
+            print(f"[{account_idx}] Saved new token from headless browser login.")
+            return token
+        print(f"[{account_idx}] Headless browser failed — trying password grant.")
+
+    # ── Try the password grant (fast, but token may be rejected by order API) ──
     if username and password:
         print(f"[{account_idx}] Attempting password-grant login...")
         pw_token = await get_token_via_password_grant(username, password, account_idx)
@@ -346,7 +471,7 @@ async def get_valid_token(account_idx=1, min_valid_seconds=300):
             save_token_to_env(pw_token, account_idx)
             print(f"[{account_idx}] Saved new token from password grant.")
             return pw_token
-        print(f"[{account_idx}] Password grant failed — falling back to browser login.")
+        print(f"[{account_idx}] Password grant failed — falling back to interactive browser.")
 
     # ── Fallback: interactive browser login ───────────────────────────
     return await get_token_via_browser(account_idx, min_valid_seconds)
