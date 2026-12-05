@@ -110,6 +110,8 @@ Configure your parameters inside `.env`:
 | `NUM_ACCOUNTS` | `2` | Number of trading accounts to login and submit orders for. |
 | `EASYTRADER_BEARER_TOKEN_1` | `Bearer ey...` | Auth token for Account 1 (automatically populated by helper). |
 | `EASYTRADER_BEARER_TOKEN_2` | `Bearer ey...` | Auth token for Account 2 (automatically populated by helper). |
+| `EASYTRADER_USERNAME` | `1234567890` | Username / national code for the OIDC password-grant login (optional, replaces browser login when set alongside password). |
+| `EASYTRADER_PASSWORD` | `********` | Password for the OIDC password-grant login. Per-account overrides: `EASYTRADER_USERNAME_2`, `EASYTRADER_PASSWORD_2`, etc. |
 | `ORDERS_TO_PLACE` | `[{"symbol": "وبملت", "quantity": 100000, "side": 0}]` | JSON array of target order details (fully resolved at startup). |
 
 - **`symbol`**: The Persian ticker symbol name (e.g. `"وبملت"` or `"بتیس"`). If specified, the script automatically resolves its standard 12-character ISIN (`symbolIsin`) and full title (`symbolName`) at startup using `pytse-client`.
