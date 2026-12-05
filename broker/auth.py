@@ -1,4 +1,3 @@
-import datetime
 import json
 import os
 import time
@@ -7,6 +6,7 @@ import asyncio
 import urllib.error
 import urllib.parse
 import urllib.request
+from datetime import datetime
 from pathlib import Path
 from urllib.parse import urlsplit
 
