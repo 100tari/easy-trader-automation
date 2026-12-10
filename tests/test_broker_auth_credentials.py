@@ -299,5 +299,47 @@ class TestHeadlessHorizon(AuthEnvTestCase):
         save.assert_not_called()
 
 
+class TestHeadlessCookies(AuthEnvTestCase):
+    """queue_watch/tokens.py:read_ls_cookie() needs EASYTRADER_LS_COOKIE_<n>,
+    which only the interactive browser path used to write."""
+
+    LS_COOKIE = {"name": "SESSION", "value": "x", "domain": ".easytrader.ir"}
+    PORTAL_COOKIE = {"name": "PORTAL", "value": "y", "domain": "d.easytrader.ir"}
+
+    def _login(self, account_idx, cookies):
+        page = FakePage(token=bearer(make_jwt(7200)))
+        with FakePlaywrightHarness(page, cookies=cookies):
+            return asyncio.run(
+                auth_helper.get_token_via_headless_browser(
+                    account_idx, "u", "p", min_valid_seconds=60,
+                )
+            )
+
+    def test_saves_only_ls_scoped_cookies(self):
+        with mock.patch.object(auth_helper, "save_cookie_to_env") as save:
+            self._login(1, [self.LS_COOKIE, self.PORTAL_COOKIE])
+
+        save.assert_called_once_with("SESSION=x", 1)
+
+    def test_skips_save_when_no_ls_cookie(self):
+        with mock.patch.object(auth_helper, "save_cookie_to_env") as save:
+            self._login(1, [self.PORTAL_COOKIE])
+
+        save.assert_not_called()
+
+    def test_saves_under_account_suffix(self):
+        with mock.patch.object(auth_helper, "save_cookie_to_env") as save:
+            self._login(2, [self.LS_COOKIE])
+
+        save.assert_called_once_with("SESSION=x", 2)
+
+    def test_cookie_readable_by_queue_watch(self):
+        from queue_watch.tokens import read_ls_cookie
+
+        self._login(1, [self.LS_COOKIE])
+
+        self.assertEqual(read_ls_cookie(1), "SESSION=x")
+
+
 if __name__ == "__main__":
     unittest.main()

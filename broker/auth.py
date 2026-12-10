@@ -169,6 +169,25 @@ def save_cookie_to_env(cookie_str, account_idx=1):
     _persist_env_lines(env_lines)
     os.environ[key_name] = cookie_str
 
+def _persist_ls_cookies(cookies, account_idx: int) -> None:
+    """Save only the cookies the Lightstreamer host would actually receive.
+
+    Host-only cookies for d.easytrader.ir or other subdomains must not be
+    replayed to ls.easytrader.ir (FEED-7). `cookies` is the raw list from
+    ``context.cookies()``, read before the context is closed.
+    """
+    ls_cookies = [
+        c for c in cookies or []
+        if _cookie_matches_host(c.get("domain", ""), "ls.easytrader.ir")
+    ]
+    if not ls_cookies:
+        return
+
+    cookie_str = "; ".join(f"{c['name']}={c['value']}" for c in ls_cookies)
+    save_cookie_to_env(cookie_str, account_idx)
+    print(f"[{account_idx}] Captured session cookies for Lightstreamer.")
+
+
 async def get_token_via_browser(account_idx=1, min_valid_seconds=300):
     """Launches Playwright headed browser to intercept the token from EasyTrader."""
     from playwright.async_api import async_playwright
@@ -232,23 +251,12 @@ async def get_token_via_browser(account_idx=1, min_valid_seconds=300):
             pass
 
         await context.close()
-        
+
         if token:
             print(f"[{account_idx}] Successfully intercepted a valid OIDC Bearer token!")
             save_token_to_env(token, account_idx)
             if cookies:
-                # Only persist cookies that the Lightstreamer host would
-                # actually receive. Host-only cookies for d.easytrader.ir or
-                # other subdomains must not be replayed to ls.easytrader.ir.
-                ls_host = "ls.easytrader.ir"
-                et_cookies = [
-                    c for c in cookies
-                    if _cookie_matches_host(c.get("domain", ""), ls_host)
-                ]
-                if et_cookies:
-                    cookie_str = "; ".join(f"{c['name']}={c['value']}" for c in et_cookies)
-                    save_cookie_to_env(cookie_str, account_idx)
-                    print(f"[{account_idx}] Captured session cookies for Lightstreamer.")
+                _persist_ls_cookies(cookies, account_idx)
             return token
         else:
             print(f"[{account_idx}] Error: Could not retrieve a valid token within the timeout.")
@@ -360,10 +368,19 @@ async def get_token_via_headless_browser(
                     break
                 await asyncio.sleep(1)
 
+        # Read the session cookies before the context goes away: Queue Watch
+        # needs EASYTRADER_LS_COOKIE_<n> for the Lightstreamer feed.
+        cookies = []
+        try:
+            cookies = await context.cookies()
+        except Exception:
+            pass
+
         await browser.close()
 
     if token:
         print(f"[{account_idx}] Headless browser: token captured successfully.")
+        _persist_ls_cookies(cookies, account_idx)
     else:
         print(f"[{account_idx}] Headless browser: no token intercepted.")
     return token
