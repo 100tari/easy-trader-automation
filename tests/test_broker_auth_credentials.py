@@ -9,6 +9,7 @@ import contextlib
 import io
 import os
 import sys
+import time
 import types
 import unittest
 from unittest import mock
@@ -45,15 +46,20 @@ def bearer(jwt: str) -> str:
 
 
 class FakePage:
-    def __init__(self, token=None, captcha=False, url=LOGIN_URL):
+    def __init__(self, token=None, captcha=False, url=LOGIN_URL, fail=None):
         self.url = url
         self._handlers = []
         self._pending = (
             FakeRequest(API_URL, {"authorization": token}) if token else None
         )
         self._captcha = captcha
+        self._fail = fail or {}
         self.filled = {}
         self.goto_kwargs = None
+
+    def _maybe_fail(self, step):
+        if step in self._fail:
+            raise FakeTimeout(f"{step} timed out")
 
     def on(self, event, callback):
         if event == "request":
@@ -69,9 +75,11 @@ class FakePage:
 
     async def goto(self, url, **kwargs):
         self.goto_kwargs = kwargs
+        self._maybe_fail("goto")
         await self._fire_pending()
 
     async def wait_for_selector(self, selector, **kwargs):
+        self._maybe_fail(f"selector:{selector}")
         return object()
 
     async def query_selector(self, selector):
@@ -84,10 +92,10 @@ class FakePage:
         pass
 
     async def wait_for_url(self, url, **kwargs):
-        pass
+        self._maybe_fail("wait_for_url")
 
     async def wait_for_load_state(self, state, **kwargs):
-        pass
+        self._maybe_fail("wait_for_load_state")
 
 
 class FakeContext:
@@ -339,6 +347,145 @@ class TestHeadlessCookies(AuthEnvTestCase):
         self._login(1, [self.LS_COOKIE])
 
         self.assertEqual(read_ls_cookie(1), "SESSION=x")
+
+
+class TestTimeoutReporting(AuthEnvTestCase):
+    """A failed headless login must say WHICH step timed out and for how long.
+
+    'Headless browser: no token intercepted.' does not tell an operator
+    whether the portal never loaded, the form was missing, or the SPA simply
+    never fired an API call.
+    """
+
+    def _run(self, **page_kwargs):
+        page = FakePage(**page_kwargs)
+        captured = io.StringIO()
+        with FakePlaywrightHarness(page), contextlib.redirect_stdout(captured), \
+                mock.patch.object(auth_helper, "save_token_to_env"):
+            token = asyncio.run(
+                auth_helper.get_token_via_headless_browser(
+                    1, "u", "p", min_valid_seconds=60,
+                )
+            )
+        return token, captured.getvalue()
+
+    def assertReports(self, out, step, limit_ms, reached):
+        self.assertIn(f"step={step}", out)
+        self.assertIn(f"limit_ms={limit_ms}", out)
+        self.assertIn(f"reached={reached}", out)
+        self.assertIn("elapsed_ms=", out)
+
+    def test_reports_page_load_timeout_source(self):
+        token, out = self._run(fail={"goto": True})
+
+        self.assertIsNone(token)
+        self.assertReports(out, "page_load", 30000, "launched")
+
+    def test_reports_login_form_timeout_source(self):
+        token, out = self._run(fail={"selector:#user-name": True})
+
+        self.assertIsNone(token)
+        self.assertReports(out, "login_form", 10000, "portal_loaded")
+        self.assertIn("selector=#user-name", out)
+
+    def test_reports_password_field_timeout_source(self):
+        token, out = self._run(fail={"selector:#password": True})
+
+        self.assertIsNone(token)
+        self.assertIn("selector=#password", out)
+
+    def test_reports_redirect_timeout_source(self):
+        token, out = self._run(fail={"wait_for_url": True})
+
+        self.assertIsNone(token)
+        self.assertReports(out, "login_redirect", 30000, "form_filled")
+
+    def test_reports_networkidle_timeout_source(self):
+        token, out = self._run(fail={"wait_for_load_state": True})
+
+        self.assertIsNone(token)
+        self.assertReports(out, "redirect_settle", 15000, "redirected")
+
+    def test_reports_no_token_after_poll(self):
+        token, out = self._run()  # form fills, no API call ever fires
+
+        self.assertIsNone(token)
+        self.assertReports(out, "token_capture", 15000, "redirected")
+
+    def test_reports_missing_credentials(self):
+        page = FakePage()
+        captured = io.StringIO()
+        with FakePlaywrightHarness(page), contextlib.redirect_stdout(captured):
+            token = asyncio.run(
+                auth_helper.get_token_via_headless_browser(1, "", "", min_valid_seconds=60)
+            )
+
+        self.assertIsNone(token)
+        self.assertIn("reason=no_credentials", captured.getvalue())
+        self.assertIn("reached=start", captured.getvalue())
+
+    def test_reports_captcha_as_abort_source(self):
+        token, out = self._run(captcha=True)
+
+        self.assertIsNone(token)
+        self.assertIn("reason=captcha", out)
+        # More precise than portal_loaded: the form was located before the
+        # CAPTCHA field was found, so report how far the flow actually got.
+        self.assertIn("reached=form_found", out)
+
+    def test_success_line_includes_elapsed_ms(self):
+        token, out = self._run(token=bearer(make_jwt(7200)))
+
+        self.assertIsNotNone(token)
+        self.assertRegex(out, r"result=ok")
+        self.assertRegex(out, r"elapsed_ms=\d+")
+
+
+class TestInteractiveTimeoutReporting(AuthEnvTestCase):
+    def test_interactive_timeout_names_its_limit(self):
+        """The headed browser waits 180s for a human; say so explicitly."""
+        page = FakePage(url="https://d.easytrader.ir/account/login")
+
+        class FakePersistent:
+            def __init__(self):
+                self.pages = [page]
+
+            async def cookies(self):
+                return []
+
+            async def close(self):
+                pass
+
+        class Chromium(FakeChromium):
+            async def launch_persistent_context(self, **kwargs):
+                return FakePersistent()
+
+        module = types.ModuleType("playwright.async_api")
+        module.async_playwright = lambda: FakeAsyncPlaywright(
+            types.SimpleNamespace(chromium=Chromium(None))
+        )
+        module.TimeoutError = FakeTimeout
+        packages = {"playwright": types.ModuleType("playwright"),
+                    "playwright.async_api": module}
+
+        # Jump only broker.auth's clock past the limit so the 180s poll exits
+        # immediately. broker.auth.time is the global module, so patch a
+        # stand-in onto broker.auth instead of time.monotonic itself, which
+        # asyncio's event loop also calls.
+        stub = types.SimpleNamespace(
+            time=time.time, monotonic=mock.Mock(side_effect=[0.0, 0.0, 181.0] * 4),
+        )
+        captured = io.StringIO()
+        with mock.patch.dict(sys.modules, packages), \
+                mock.patch.object(auth_helper, "time", stub), \
+                mock.patch("asyncio.sleep", fast_sleep), \
+                contextlib.redirect_stdout(captured):
+            token = asyncio.run(auth_helper.get_token_via_browser(1, min_valid_seconds=60))
+
+        self.assertIsNone(token)
+        out = captured.getvalue()
+        self.assertIn("step=interactive_login", out)
+        self.assertIn("limit_ms=180000", out)
 
 
 if __name__ == "__main__":

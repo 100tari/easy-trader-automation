@@ -169,6 +169,42 @@ def save_cookie_to_env(cookie_str, account_idx=1):
     _persist_env_lines(env_lines)
     os.environ[key_name] = cookie_str
 
+# Per-step limits for the automated (headless) login. Kept in one place so a
+# timeout message can name the exact number it waited for.
+HEADLESS_TIMEOUTS = {
+    "page_load": 30_000,
+    "login_form": 10_000,
+    "login_redirect": 30_000,
+    "redirect_settle": 15_000,
+    "token_capture": 15_000,
+}
+INTERACTIVE_LOGIN_WAIT = 180  # seconds a human gets to finish the login form
+
+
+def _report_login_failure(
+    account_idx: int,
+    reason: str,
+    step: str,
+    limit_ms: float,
+    started: float,
+    reached: str,
+    *,
+    detail: str = "",
+) -> None:
+    """Say exactly where a login stopped and how long it waited.
+
+    reason=timeout for an expired Playwright wait, reason=captcha /
+    no_credentials / form_missing when the flow ended early by itself.
+    One machine-greppable line per attempt, on stdout.
+    """
+    elapsed_ms = (time.monotonic() - started) * 1000.0
+    suffix = f" detail={detail}" if detail else ""
+    print(
+        f"[{account_idx}] Login {reason}: step={step} limit_ms={limit_ms:.0f} "
+        f"elapsed_ms={elapsed_ms:.0f} reached={reached}{suffix}"
+    )
+
+
 def _persist_ls_cookies(cookies, account_idx: int) -> None:
     """Save only the cookies the Lightstreamer host would actually receive.
 
@@ -234,10 +270,10 @@ async def get_token_via_browser(account_idx=1, min_valid_seconds=300):
         print("Waiting for token interception...")
         print("==================================================================")
 
-        max_wait_seconds = 180  # 3 minutes timeout for user to log in
-        start_time = time.time()
+        max_wait_seconds = INTERACTIVE_LOGIN_WAIT
+        wait_started = time.monotonic()
         
-        while not token and (time.time() - start_time) < max_wait_seconds:
+        while not token and (time.monotonic() - wait_started) < max_wait_seconds:
             # Check if user closed the browser window manually
             if len(context.pages) == 0:
                 print("Browser window was closed by the user.")
@@ -259,7 +295,11 @@ async def get_token_via_browser(account_idx=1, min_valid_seconds=300):
                 _persist_ls_cookies(cookies, account_idx)
             return token
         else:
-            print(f"[{account_idx}] Error: Could not retrieve a valid token within the timeout.")
+            _report_login_failure(
+                account_idx, "reason=timeout", "interactive_login",
+                INTERACTIVE_LOGIN_WAIT * 1000.0, wait_started,
+                "window_closed" if not context.pages else "waiting_for_login",
+            )
             return None
 
 async def get_token_via_headless_browser(
@@ -279,14 +319,20 @@ async def get_token_via_headless_browser(
     """
     from playwright.async_api import async_playwright, TimeoutError as PwTimeout
 
+    started = time.monotonic()
     if not username or not password:
+        _report_login_failure(
+            account_idx, "reason=no_credentials", "credentials", 0, started, "start",
+        )
         return None
 
     token = None
+    reached = "start"
     print(f"[{account_idx}] Attempting headless browser login...")
 
     async with async_playwright() as p:
         browser = await p.chromium.launch(headless=True)
+        reached = "launched"
         cookies = []
         try:
             context = await browser.new_context(
@@ -309,47 +355,94 @@ async def get_token_via_headless_browser(
 
             page.on("request", lambda req: asyncio.create_task(_capture_token(req)))
 
+            step_started = time.monotonic()
             try:
-                await page.goto("https://d.easytrader.ir/", wait_until="networkidle", timeout=30_000)
+                await page.goto(
+                    "https://d.easytrader.ir/",
+                    wait_until="networkidle",
+                    timeout=HEADLESS_TIMEOUTS["page_load"],
+                )
             except PwTimeout:
-                print(f"[{account_idx}] Headless browser: page load timed out.")
+                _report_login_failure(
+                    account_idx, "reason=timeout", "page_load",
+                    HEADLESS_TIMEOUTS["page_load"], step_started, reached,
+                )
                 return None
             except Exception as exc:
-                print(f"[{account_idx}] Headless browser: navigation error: {exc}")
+                _report_login_failure(
+                    account_idx, "reason=navigation_error", "page_load",
+                    HEADLESS_TIMEOUTS["page_load"], step_started, reached, detail=str(exc),
+                )
                 return None
+            reached = "portal_loaded"
 
             # A token captured while the portal loaded needs no form filling.
             if not token:
-                try:
-                    await page.wait_for_selector("#user-name", timeout=10_000)
-                    await page.wait_for_selector("#password", timeout=10_000)
-                except PwTimeout:
-                    print(f"[{account_idx}] Headless browser: login form not found.")
-                    return None
+                step_started = time.monotonic()
+                for selector in ("#user-name", "#password"):
+                    try:
+                        await page.wait_for_selector(
+                            selector, timeout=HEADLESS_TIMEOUTS["login_form"],
+                        )
+                    except PwTimeout:
+                        _report_login_failure(
+                            account_idx, "reason=timeout", "login_form",
+                            HEADLESS_TIMEOUTS["login_form"], step_started, reached,
+                            detail=f"selector={selector}",
+                        )
+                        return None
+                reached = "form_found"
 
                 # Detect CAPTCHA — cannot automate
                 captcha = await page.query_selector('input[name="Captcha"]')
                 if captcha:
-                    print(f"[{account_idx}] Headless browser: CAPTCHA detected, cannot automate.")
+                    _report_login_failure(
+                        account_idx, "reason=captcha", "captcha", 0, step_started, reached,
+                    )
                     return None
 
                 await page.fill("#user-name", username)
                 await page.fill("#password", password)
+                reached = "form_filled"
 
+                step_started = time.monotonic()
                 try:
                     await page.click('button[type="submit"]')
                     # Wait for redirect back to d.easytrader.ir
-                    await page.wait_for_url("https://d.easytrader.ir/**", timeout=30_000)
-                    await page.wait_for_load_state("networkidle", timeout=15_000)
+                    await page.wait_for_url(
+                        "https://d.easytrader.ir/**",
+                        timeout=HEADLESS_TIMEOUTS["login_redirect"],
+                    )
                 except PwTimeout:
-                    print(f"[{account_idx}] Headless browser: login redirect timed out.")
+                    _report_login_failure(
+                        account_idx, "reason=timeout", "login_redirect",
+                        HEADLESS_TIMEOUTS["login_redirect"], step_started, reached,
+                    )
                     return None
                 except Exception as exc:
-                    print(f"[{account_idx}] Headless browser: login error: {exc}")
+                    _report_login_failure(
+                        account_idx, "reason=login_error", "login_redirect",
+                        HEADLESS_TIMEOUTS["login_redirect"], step_started, reached,
+                        detail=str(exc),
+                    )
+                    return None
+                reached = "redirected"
+
+                step_started = time.monotonic()
+                try:
+                    await page.wait_for_load_state(
+                        "networkidle", timeout=HEADLESS_TIMEOUTS["redirect_settle"],
+                    )
+                except PwTimeout:
+                    _report_login_failure(
+                        account_idx, "reason=timeout", "redirect_settle",
+                        HEADLESS_TIMEOUTS["redirect_settle"], step_started, reached,
+                    )
                     return None
 
                 # Give the SPA time to fire API calls
-                for _ in range(15):
+                step_started = time.monotonic()
+                for _ in range(int(HEADLESS_TIMEOUTS["token_capture"])):
                     if token:
                         break
                     await asyncio.sleep(1)
@@ -364,10 +457,18 @@ async def get_token_via_headless_browser(
             await browser.close()
 
     if token:
-        print(f"[{account_idx}] Headless browser: token captured successfully.")
+        elapsed_ms = (time.monotonic() - started) * 1000.0
+        reached = "token_captured"
+        print(
+            f"[{account_idx}] Headless browser: result=ok step=done "
+            f"elapsed_ms={elapsed_ms:.0f} reached={reached}"
+        )
         _persist_ls_cookies(cookies, account_idx)
     else:
-        print(f"[{account_idx}] Headless browser: no token intercepted.")
+        _report_login_failure(
+            account_idx, "reason=timeout", "token_capture",
+            HEADLESS_TIMEOUTS["token_capture"], step_started, reached,
+        )
     return token
 
 async def get_valid_token(account_idx=1, min_valid_seconds=300):
