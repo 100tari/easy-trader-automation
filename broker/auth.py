@@ -4,11 +4,6 @@ import time
 import base64
 import asyncio
 import tempfile
-import datetime
-import urllib.error
-import urllib.parse
-import urllib.request
-from datetime import datetime
 from pathlib import Path
 
 
@@ -352,81 +347,12 @@ async def get_token_via_headless_browser(account_idx: int = 1) -> str | None:
     return token
 
 
-async def get_token_via_password_grant(
-    username: str, password: str, account_idx: int = 1,
-) -> str | None:
-    """Obtain a Bearer token via the OIDC Resource Owner Password Credentials grant.
-
-    Posts credentials directly to the EasyTrader token endpoint, bypassing the
-    interactive browser login.  The token is not persisted here — the caller
-    should call ``save_token_to_env()`` on success.
-
-    Returns the ``Bearer eyJ...`` token string on success, or ``None`` on any
-    failure so the caller can fall back to the browser.
-    """
-    token_url = "https://login.emofid.com/connect/token"
-    scope = "easy2_api mts_api openid profile login_delegation-api"
-    # Clients that accept the password grant on the production issuer.
-    client_ids = ("easy_pkce_patternUrl", "easy_pkce_test")
-
-    for client_id in client_ids:
-        body = urllib.parse.urlencode({
-            "grant_type": "password",
-            "client_id": client_id,
-            "scope": scope,
-            "username": username,
-            "password": password,
-        }).encode("utf-8")
-
-        req = urllib.request.Request(
-            token_url,
-            data=body,
-            headers={"Content-Type": "application/x-www-form-urlencoded"},
-            method="POST",
-        )
-        try:
-            with urllib.request.urlopen(req, timeout=15) as resp:
-                data = json.loads(resp.read().decode("utf-8"))
-                raw_token = data.get("access_token")
-                if raw_token:
-                    token = f"Bearer {raw_token}" if not raw_token.lower().startswith("bearer ") else raw_token
-                    exp_claim = get_token_expiry(token)
-                    expires = f", expires {datetime.fromtimestamp(exp_claim).isoformat()}" if exp_claim else ""
-                    print(f"[{account_idx}] Password grant succeeded (client: {client_id}{expires}).")
-                    return token
-        except urllib.error.HTTPError as exc:
-            body = exc.read().decode("utf-8", errors="replace")
-            # "invalid_grant" means wrong credentials — no point trying
-            # another client; "unauthorized_client" means this client
-            # blocks the password grant — try the next one.
-            if "invalid_grant" in body:
-                print(f"[{account_idx}] Password grant rejected: wrong username or password.")
-                return None
-            if exc.code != 400:
-                print(f"[{account_idx}] Password grant HTTP {exc.code} ({client_id}).")
-                continue
-            detail = ""
-            try:
-                detail = json.loads(body).get("error", "")
-            except Exception:
-                detail = body[:80]
-            print(f"[{account_idx}] Password grant refused ({client_id}): {detail}.")
-        except (urllib.error.URLError, OSError) as exc:
-            print(f"[{account_idx}] Password grant connection error ({client_id}): {exc}.")
-            continue
-        except json.JSONDecodeError:
-            print(f"[{account_idx}] Password grant: non-json response ({client_id}).")
-            continue
-    return None
-
-
 async def get_valid_token(account_idx=1, min_valid_seconds=300):
     """
     Checks the existing token. If it is still valid for at least
     ``min_valid_seconds`` more seconds, returns it. Otherwise tries the
-    headless browser login first (auto-fills credentials), then the
-    password-grant flow, and finally falls back to the interactive
-    Playwright browser login.
+    headless browser login first (auto-fills credentials), and finally
+    falls back to the interactive Playwright browser login.
 
     Callers that will use the token later (the trading run) pass the time
     until the run ends here, so a token that would expire mid-run is
@@ -448,9 +374,9 @@ async def get_valid_token(account_idx=1, min_valid_seconds=300):
           "Need to obtain a fresh one.")
 
     # ── Try headless browser (auto-fill credentials) ──────────────────
-    # This produces a token from the production easy_pkce client that the
-    # order API accepts. It uses Playwright in headless mode (no visible
-    # window) and fills credentials automatically.
+    # Playwright drives the real login form headlessly, so the token comes
+    # from the production easy_pkce client the order API accepts — unlike a
+    # password-grant token, which the gateway rejects with 403.
     suffix = f"_{account_idx}" if account_idx > 1 else ""
     username = os.environ.get(f"EASYTRADER_USERNAME{suffix}") or os.environ.get("EASYTRADER_USERNAME")
     password = os.environ.get(f"EASYTRADER_PASSWORD{suffix}") or os.environ.get("EASYTRADER_PASSWORD")
@@ -461,17 +387,7 @@ async def get_valid_token(account_idx=1, min_valid_seconds=300):
             save_token_to_env(token, account_idx)
             print(f"[{account_idx}] Saved new token from headless browser login.")
             return token
-        print(f"[{account_idx}] Headless browser failed — trying password grant.")
-
-    # ── Try the password grant (fast, but token may be rejected by order API) ──
-    if username and password:
-        print(f"[{account_idx}] Attempting password-grant login...")
-        pw_token = await get_token_via_password_grant(username, password, account_idx)
-        if pw_token:
-            save_token_to_env(pw_token, account_idx)
-            print(f"[{account_idx}] Saved new token from password grant.")
-            return pw_token
-        print(f"[{account_idx}] Password grant failed — falling back to interactive browser.")
+        print(f"[{account_idx}] Headless browser failed — falling back to interactive login.")
 
     # ── Fallback: interactive browser login ───────────────────────────
     return await get_token_via_browser(account_idx, min_valid_seconds)

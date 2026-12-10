@@ -109,5 +109,87 @@ class TestEnvFileEncoding(unittest.TestCase):
         self.assertIn("EASYTRADER_BEARER_TOKEN_1=Bearer test-new", content)
 
 
+CRED_KEYS = (
+    "EASYTRADER_USERNAME",
+    "EASYTRADER_PASSWORD",
+    "EASYTRADER_USERNAME_1",
+    "EASYTRADER_PASSWORD_1",
+    "EASYTRADER_USERNAME_2",
+    "EASYTRADER_PASSWORD_2",
+    "EASYTRADER_USERNAME_3",
+    "EASYTRADER_PASSWORD_3",
+    "EASYTRADER_BEARER_TOKEN_1",
+    "EASYTRADER_BEARER_TOKEN_2",
+    "EASYTRADER_BEARER_TOKEN_3",
+)
+
+
+class AuthEnvTestCase(unittest.TestCase):
+    """Isolates the working directory and every credential/token variable."""
+
+    def setUp(self):
+        self._cwd = os.getcwd()
+        self._tmp = tempfile.TemporaryDirectory()
+        os.chdir(self._tmp.name)  # load_env() must not see the real .env
+        self._saved = {k: os.environ.get(k) for k in CRED_KEYS}
+        for k in CRED_KEYS:
+            os.environ.pop(k, None)
+
+    def tearDown(self):
+        os.chdir(self._cwd)
+        self._tmp.cleanup()
+        for k, v in self._saved.items():
+            if v is None:
+                os.environ.pop(k, None)
+            else:
+                os.environ[k] = v
+
+    def set_env(self, **kwargs):
+        for name, value in kwargs.items():
+            os.environ[name] = value
+
+
+class TestNoPasswordGrant(AuthEnvTestCase):
+    """The password-grant token is rejected by the order API (403), so the
+    flow must not exist and must never run behind an automated login attempt."""
+
+    def test_password_grant_function_is_gone(self):
+        self.assertFalse(hasattr(auth_helper, "get_token_via_password_grant"))
+
+    def test_headless_failure_goes_straight_to_interactive_browser(self):
+        self.set_env(
+            EASYTRADER_USERNAME="u1",
+            EASYTRADER_PASSWORD="p1",
+            EASYTRADER_BEARER_TOKEN_1=make_jwt(60),
+        )
+        fresh = make_jwt(40000)
+        with mock.patch.object(
+            auth_helper, "get_token_via_headless_browser",
+            mock.AsyncMock(return_value=None),
+        ) as headless, mock.patch.object(
+            auth_helper, "get_token_via_browser", mock.AsyncMock(return_value=fresh),
+        ) as browser:
+            token = asyncio.run(auth_helper.get_valid_token(1, min_valid_seconds=3600))
+
+        headless.assert_awaited_once()
+        browser.assert_awaited_once_with(1, 3600)
+        self.assertEqual(token, fresh)
+
+    def test_no_network_login_attempted(self):
+        self.set_env(EASYTRADER_USERNAME="u1", EASYTRADER_PASSWORD="p1")
+        boom = AssertionError("network login must not run")
+        with mock.patch.object(
+            auth_helper, "get_token_via_headless_browser",
+            mock.AsyncMock(return_value=None),
+        ), mock.patch.object(
+            auth_helper, "get_token_via_browser", mock.AsyncMock(return_value=None),
+        ), mock.patch(
+            "urllib.request.urlopen", side_effect=boom,
+        ):
+            token = asyncio.run(auth_helper.get_valid_token(1, min_valid_seconds=60))
+
+        self.assertIsNone(token)
+
+
 if __name__ == "__main__":
     unittest.main()
