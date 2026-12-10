@@ -29,6 +29,15 @@ sequenceDiagram
         alt Token exists and is valid (not expired JWT)
             Helper-->>Script: Return token i
         else Token missing, expired, or invalid
+            alt EASYTRADER_USERNAME/PASSWORD set for account i
+                Helper->>Browser: Launch headless Chromium, fill the login form
+                Browser->>Broker: Submit login and load the dashboard
+                alt Token covers the run horizon
+                    Browser-->>Helper: Intercepts Bearer token i and LS cookies
+                else Token too short, CAPTCHA, or login failed
+                    Helper->>Helper: Fall back to interactive login
+                end
+            end
             Helper->>Browser: Launch Chromium with profile ./.playwright_session_i
             Browser->>Broker: Navigate to d.easytrader.ir
             alt Session i is still active
@@ -39,6 +48,7 @@ sequenceDiagram
             end
             Browser-->>Helper: Intercepts request headers & extracts Bearer token i
             Helper->>Helper: Saves token i to EASYTRADER_BEARER_TOKEN_i in .env
+            Helper->>Helper: Saves Lightstreamer cookies to EASYTRADER_LS_COOKIE_i
             Helper->>Browser: Close browser
             Helper-->>Script: Return token i
         end
@@ -115,6 +125,9 @@ Configure your parameters inside `.env`:
 | `NUM_ACCOUNTS` | `2` | Number of trading accounts to login and submit orders for. |
 | `EASYTRADER_BEARER_TOKEN_1` | `Bearer ey...` | Auth token for Account 1 (automatically populated by helper). |
 | `EASYTRADER_BEARER_TOKEN_2` | `Bearer ey...` | Auth token for Account 2 (automatically populated by helper). |
+| `EASYTRADER_USERNAME` | `1234567890` | Username / national code for automated (headless) login. Account 1 also accepts `EASYTRADER_USERNAME_1`. |
+| `EASYTRADER_PASSWORD` | `********` | Password for automated (headless) login. |
+| `EASYTRADER_USERNAME_2` / `EASYTRADER_PASSWORD_2` | `1234567891` / `********` | Credentials for account 2 — and `_3`, `_4`, … for later accounts. An account uses **only** its own `_N` pair; it never inherits account 1's credentials. |
 | `ORDERS_TO_PLACE` | `[{"symbol": "وبملت", "price": "max_limit", "quantity": 100000, "side": 0}]` | JSON array of target orders. Choose a fixed price or explicitly opt in to a daily limit. |
 
 - **`symbol`**: The Persian ticker symbol (e.g. `"وبملت"` or `"بتیس"`). If specified, the script verifies the instrument and daily price band before submitting.

@@ -397,9 +397,8 @@ async def get_valid_token(account_idx=1, min_valid_seconds=300):
           "Need to obtain a fresh one.")
 
     # ── Try headless browser (auto-fill credentials) ──────────────────
-    # Playwright drives the real login form headlessly, so the token comes
-    # from the production easy_pkce client the order API accepts — unlike a
-    # password-grant token, which the gateway rejects with 403.
+    # get_valid_token() resolves credentials per account; an account without
+    # its own pair skips this step instead of borrowing account 1's login.
     credentials = _credentials(account_idx)
     if credentials:
         token = await get_token_via_headless_browser(
