@@ -250,5 +250,54 @@ class TestHeadlessCredentialWiring(AuthEnvTestCase):
 import os  # noqa: E402  (kept last so the module reads top-down)
 
 
+class TestHeadlessHorizon(AuthEnvTestCase):
+    """A token that dies before the run ends must be rejected by the headless
+    path, and get_valid_token must then fall through to interactive login
+    instead of saving it and failing later in token_covers_run()."""
+
+    def test_headless_rejects_token_shorter_than_horizon(self):
+        short = bearer(make_jwt(120))
+        page = FakePage(token=short)
+        with FakePlaywrightHarness(page) as harness, \
+                mock.patch.object(auth_helper, "save_token_to_env") as save:
+            token = asyncio.run(
+                auth_helper.get_token_via_headless_browser(
+                    1, "u", "p", min_valid_seconds=3600,
+                )
+            )
+
+        self.assertIsNone(token)
+        save.assert_not_called()
+        self.assertTrue(harness.browser.closed)
+
+    def test_headless_accepts_token_covering_horizon(self):
+        long_token = bearer(make_jwt(7200))
+        page = FakePage(token=long_token)
+        with FakePlaywrightHarness(page) as harness, \
+                mock.patch.object(auth_helper, "save_token_to_env"):
+            token = asyncio.run(
+                auth_helper.get_token_via_headless_browser(
+                    1, "u", "p", min_valid_seconds=3600,
+                )
+            )
+
+        self.assertEqual(token, long_token)
+
+    def test_get_valid_token_never_returns_short_headless_token(self):
+        self.set_env(EASYTRADER_USERNAME="u1", EASYTRADER_PASSWORD="p1")
+        fresh = bearer(make_jwt(7200))
+        with mock.patch.object(
+            auth_helper, "get_token_via_headless_browser",
+            mock.AsyncMock(return_value=bearer(make_jwt(60))),
+        ), mock.patch.object(
+            auth_helper, "get_token_via_browser", mock.AsyncMock(return_value=fresh),
+        ) as browser, mock.patch.object(auth_helper, "save_token_to_env") as save:
+            token = asyncio.run(auth_helper.get_valid_token(1, min_valid_seconds=3600))
+
+        browser.assert_awaited_once_with(1, 3600)
+        self.assertEqual(token, fresh)
+        save.assert_not_called()
+
+
 if __name__ == "__main__":
     unittest.main()

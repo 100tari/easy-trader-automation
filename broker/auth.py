@@ -294,7 +294,10 @@ async def get_token_via_headless_browser(
                 if "api-mts.orbis.easytrader.ir" in request.url and not token:
                     auth = request.headers.get("authorization")
                     if auth and auth.lower().startswith("bearer "):
-                        token = auth
+                        # Same horizon rule as the interactive capture: a
+                        # token that dies before the run ends is not usable.
+                        if is_token_valid(auth, buffer_seconds=min_valid_seconds):
+                            token = auth
             except Exception:
                 pass
 
@@ -365,7 +368,6 @@ async def get_token_via_headless_browser(
         print(f"[{account_idx}] Headless browser: no token intercepted.")
     return token
 
-
 async def get_valid_token(account_idx=1, min_valid_seconds=300):
     """
     Checks the existing token. If it is still valid for at least
@@ -401,7 +403,7 @@ async def get_valid_token(account_idx=1, min_valid_seconds=300):
         token = await get_token_via_headless_browser(
             account_idx, *credentials, min_valid_seconds=min_valid_seconds,
         )
-        if token:
+        if token and is_token_valid(token, buffer_seconds=min_valid_seconds):
             save_token_to_env(token, account_idx)
             print(f"[{account_idx}] Saved new token from headless browser login.")
             return token
