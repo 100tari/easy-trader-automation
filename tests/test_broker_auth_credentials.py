@@ -1,0 +1,254 @@
+"""Credential precedence and the headless login wiring.
+
+Account N must only ever use its own ``EASYTRADER_*_N`` values. Falling back
+to the unsuffixed pair (account 1) would log account 2 in as account 1 and
+write that token to ``EASYTRADER_BEARER_TOKEN_2``.
+"""
+import asyncio
+import contextlib
+import io
+import os
+import sys
+import types
+import unittest
+from unittest import mock
+
+from broker import auth as auth_helper
+from tests.test_broker_auth import AuthEnvTestCase, make_jwt
+
+_real_sleep = asyncio.sleep
+
+
+async def fast_sleep(_seconds=0):
+    """Keep asyncio scheduling (and therefore create_task callbacks) real,
+    but collapse the headless poll loops from ~15s to nothing."""
+    await _real_sleep(0)
+
+
+class FakeTimeout(Exception):
+    pass
+
+
+class FakeRequest:
+    def __init__(self, url, headers):
+        self.url = url
+        self.headers = headers
+
+
+API_URL = "https://api-mts.orbis.easytrader.ir/core/api/v2/order"
+LOGIN_URL = "https://d.easytrader.ir/account/login"
+
+
+def bearer(jwt: str) -> str:
+    """The capture path requires the full ``authorization`` header value."""
+    return f"Bearer {jwt}"
+
+
+class FakePage:
+    def __init__(self, token=None, captcha=False, url=LOGIN_URL):
+        self.url = url
+        self._handlers = []
+        self._pending = (
+            FakeRequest(API_URL, {"authorization": token}) if token else None
+        )
+        self._captcha = captcha
+        self.filled = {}
+        self.goto_kwargs = None
+
+    def on(self, event, callback):
+        if event == "request":
+            self._handlers.append(callback)
+
+    async def _fire_pending(self):
+        if self._pending is None:
+            return
+        pending, self._pending = self._pending, None
+        for callback in self._handlers:
+            callback(pending)
+        await _real_sleep(0)  # let the create_task()d capture finish
+
+    async def goto(self, url, **kwargs):
+        self.goto_kwargs = kwargs
+        await self._fire_pending()
+
+    async def wait_for_selector(self, selector, **kwargs):
+        return object()
+
+    async def query_selector(self, selector):
+        return object() if self._captcha else None
+
+    async def fill(self, selector, value):
+        self.filled[selector] = value
+
+    async def click(self, selector, **kwargs):
+        pass
+
+    async def wait_for_url(self, url, **kwargs):
+        pass
+
+    async def wait_for_load_state(self, state, **kwargs):
+        pass
+
+
+class FakeContext:
+    def __init__(self, page, cookies):
+        self._page = page
+        self._cookies = list(cookies)
+        self.closed = False
+
+    async def new_page(self):
+        return self._page
+
+    async def cookies(self):
+        return list(self._cookies)
+
+    async def close(self):
+        self.closed = True
+
+
+class FakeBrowser:
+    def __init__(self, context):
+        self.context = context
+        self.closed = False
+
+    async def new_context(self, **kwargs):
+        return self.context
+
+    async def close(self):
+        self.closed = True
+
+
+class FakeChromium:
+    def __init__(self, browser):
+        self._browser = browser
+
+    async def launch(self, **kwargs):
+        return self._browser
+
+
+class FakePlaywright:
+    def __init__(self, browser):
+        self.chromium = FakeChromium(browser)
+
+
+class FakeAsyncPlaywright:
+    def __init__(self, playwright):
+        self._playwright = playwright
+
+    async def __aenter__(self):
+        return self._playwright
+
+    async def __aexit__(self, *exc):
+        return False
+
+
+class FakePlaywrightHarness:
+    def __init__(self, page, cookies=()):
+        self.page = page
+        self.context = FakeContext(page, cookies)
+        self.browser = FakeBrowser(self.context)
+        playwright = FakePlaywright(self.browser)
+        module = types.ModuleType("playwright.async_api")
+        module.async_playwright = lambda: FakeAsyncPlaywright(playwright)
+        module.TimeoutError = FakeTimeout
+        package = types.ModuleType("playwright")
+        package.async_api = module
+        self._modules = {"playwright": package, "playwright.async_api": module}
+
+    def __enter__(self):
+        self._patches = [
+            mock.patch.dict(sys.modules, self._modules),
+            mock.patch("asyncio.sleep", fast_sleep),
+        ]
+        for patcher in self._patches:
+            patcher.start()
+        return self
+
+    def __exit__(self, *exc):
+        for patcher in reversed(self._patches):
+            patcher.stop()
+        return False
+
+
+class TestCredentials(AuthEnvTestCase):
+    def test_account_1_prefers_suffixed_vars(self):
+        self.set_env(EASYTRADER_USERNAME_1="u1", EASYTRADER_PASSWORD_1="p1")
+        self.assertEqual(auth_helper._credentials(1), ("u1", "p1"))
+
+    def test_account_1_falls_back_to_unsuffixed(self):
+        self.set_env(EASYTRADER_USERNAME="u", EASYTRADER_PASSWORD="p")
+        self.assertEqual(auth_helper._credentials(1), ("u", "p"))
+
+    def test_account_2_uses_its_own_vars(self):
+        self.set_env(
+            EASYTRADER_USERNAME="u1", EASYTRADER_PASSWORD="p1",
+            EASYTRADER_USERNAME_2="u2", EASYTRADER_PASSWORD_2="p2",
+        )
+        self.assertEqual(auth_helper._credentials(2), ("u2", "p2"))
+
+    def test_account_2_does_not_borrow_account_1s_username(self):
+        self.set_env(EASYTRADER_USERNAME="u1", EASYTRADER_PASSWORD="p1")
+        self.assertIsNone(auth_helper._credentials(2))
+
+    def test_account_2_does_not_borrow_account_1s_password(self):
+        self.set_env(EASYTRADER_USERNAME="u1", EASYTRADER_PASSWORD="p1",
+                     EASYTRADER_USERNAME_2="u2")
+        self.assertIsNone(auth_helper._credentials(2))
+
+    def test_account_3_ignores_account_2_values(self):
+        self.set_env(EASYTRADER_USERNAME_2="u2", EASYTRADER_PASSWORD_2="p2")
+        self.assertIsNone(auth_helper._credentials(3))
+
+    def test_missing_credentials_returns_none(self):
+        self.assertIsNone(auth_helper._credentials(1))
+        self.assertIsNone(auth_helper._credentials(2))
+
+
+class TestHeadlessCredentialWiring(AuthEnvTestCase):
+    def test_headless_is_skipped_when_account_has_no_own_credentials(self):
+        self.set_env(EASYTRADER_USERNAME="u1", EASYTRADER_PASSWORD="p1")
+        browser = mock.AsyncMock(return_value=None)
+        with mock.patch.object(
+            auth_helper, "get_token_via_headless_browser",
+            mock.AsyncMock(return_value=None),
+        ) as headless, mock.patch.object(
+            auth_helper, "get_token_via_browser", browser,
+        ), mock.patch.object(auth_helper, "save_token_to_env") as save:
+            token = asyncio.run(auth_helper.get_valid_token(2, min_valid_seconds=60))
+
+        headless.assert_not_awaited()
+        browser.assert_awaited_once_with(2, 60)
+        save.assert_not_called()
+        self.assertIsNone(token)
+        self.assertNotIn("EASYTRADER_BEARER_TOKEN_2", os.environ)
+
+    def test_headless_receives_resolved_credentials(self):
+        self.set_env(EASYTRADER_USERNAME_2="u2", EASYTRADER_PASSWORD_2="p2")
+        with mock.patch.object(
+            auth_helper, "get_token_via_headless_browser",
+            mock.AsyncMock(return_value=None),
+        ) as headless, mock.patch.object(
+            auth_helper, "get_token_via_browser", mock.AsyncMock(return_value=None),
+        ):
+            asyncio.run(auth_helper.get_valid_token(2, min_valid_seconds=3600))
+
+        headless.assert_awaited_once_with(2, "u2", "p2", min_valid_seconds=3600)
+
+    def test_attempt_message_printed_once(self):
+        self.set_env(EASYTRADER_USERNAME="u1", EASYTRADER_PASSWORD="p1")
+        harness = FakePlaywrightHarness(FakePage(token=bearer(make_jwt(40000))))
+        captured = io.StringIO()
+        with harness, mock.patch.object(auth_helper, "save_token_to_env"), \
+                contextlib.redirect_stdout(captured):
+            asyncio.run(auth_helper.get_valid_token(1, min_valid_seconds=60))
+
+        self.assertEqual(
+            captured.getvalue().count("Attempting headless browser login"), 1,
+        )
+
+
+import os  # noqa: E402  (kept last so the module reads top-down)
+
+
+if __name__ == "__main__":
+    unittest.main()

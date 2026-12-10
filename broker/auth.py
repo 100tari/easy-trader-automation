@@ -112,6 +112,25 @@ def _persist_env_lines(env_lines: list[str]) -> None:
     write_env_file(".env", "".join(env_lines))
 
 
+def _credentials(account_idx: int) -> tuple[str, str] | None:
+    """Login credentials for one account, or None when that account has none.
+
+    Account 1 may be configured with the suffixed pair (``_1``) or the plain
+    ``EASYTRADER_USERNAME`` / ``EASYTRADER_PASSWORD``. Every other account
+    reads only its own ``_N`` pair: falling back to account 1's values would
+    log account N in as account 1 and save that token under account N.
+    """
+    def pair(name: str) -> str | None:
+        if account_idx == 1:
+            return os.environ.get(f"{name}_1") or os.environ.get(name)
+        return os.environ.get(f"{name}_{account_idx}")
+
+    username, password = pair("EASYTRADER_USERNAME"), pair("EASYTRADER_PASSWORD")
+    if not username or not password:
+        return None
+    return username, password
+
+
 def _cookie_matches_host(domain: str, host: str) -> bool:
     """True if a cookie scoped to `domain` would be sent to `host`.
 
@@ -235,23 +254,23 @@ async def get_token_via_browser(account_idx=1, min_valid_seconds=300):
             print(f"[{account_idx}] Error: Could not retrieve a valid token within the timeout.")
             return None
 
-async def get_token_via_headless_browser(account_idx: int = 1) -> str | None:
+async def get_token_via_headless_browser(
+    account_idx: int, username: str, password: str, min_valid_seconds: int = 300,
+) -> str | None:
     """Automated Playwright login — fills credentials, captures token, closes.
 
     Runs Chromium in headless mode (no visible window), navigates to the
-    EasyTrader portal, fills the login form from ``EASYTRADER_USERNAME`` /
-    ``EASYTRADER_PASSWORD``, and intercepts the bearer token from the first
-    API call the SPA makes after a successful login.
+    EasyTrader portal, fills the login form with ``username`` / ``password``
+    (resolved per account by the caller), and intercepts the bearer token
+    from the first API call the SPA makes after a successful login.
 
-    Returns the ``Bearer eyJ...`` token string, or ``None`` if the login
-    could not be completed (CAPTCHA, wrong page, network error, etc.).
+    Returns the ``Bearer eyJ...`` token string only when it is valid for at
+    least ``min_valid_seconds``, or ``None`` if the login could not be
+    completed (CAPTCHA, wrong page, network error, etc.).
     The caller should persist with ``save_token_to_env()``.
     """
     from playwright.async_api import async_playwright, TimeoutError as PwTimeout
 
-    suffix = f"_{account_idx}" if account_idx > 1 else ""
-    username = os.environ.get(f"EASYTRADER_USERNAME{suffix}") or os.environ.get("EASYTRADER_USERNAME")
-    password = os.environ.get(f"EASYTRADER_PASSWORD{suffix}") or os.environ.get("EASYTRADER_PASSWORD")
     if not username or not password:
         return None
 
@@ -377,12 +396,11 @@ async def get_valid_token(account_idx=1, min_valid_seconds=300):
     # Playwright drives the real login form headlessly, so the token comes
     # from the production easy_pkce client the order API accepts — unlike a
     # password-grant token, which the gateway rejects with 403.
-    suffix = f"_{account_idx}" if account_idx > 1 else ""
-    username = os.environ.get(f"EASYTRADER_USERNAME{suffix}") or os.environ.get("EASYTRADER_USERNAME")
-    password = os.environ.get(f"EASYTRADER_PASSWORD{suffix}") or os.environ.get("EASYTRADER_PASSWORD")
-    if username and password:
-        print(f"[{account_idx}] Attempting headless browser login...")
-        token = await get_token_via_headless_browser(account_idx)
+    credentials = _credentials(account_idx)
+    if credentials:
+        token = await get_token_via_headless_browser(
+            account_idx, *credentials, min_valid_seconds=min_valid_seconds,
+        )
         if token:
             save_token_to_env(token, account_idx)
             print(f"[{account_idx}] Saved new token from headless browser login.")
