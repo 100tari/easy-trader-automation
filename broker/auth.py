@@ -287,96 +287,81 @@ async def get_token_via_headless_browser(
 
     async with async_playwright() as p:
         browser = await p.chromium.launch(headless=True)
-        context = await browser.new_context(
-            viewport={"width": 1280, "height": 800},
-            user_agent=(
-                "Mozilla/5.0 (Windows NT 10.0; Win64; x64) "
-                "AppleWebKit/537.36 Chrome/152.0.7977.167 Safari/537.36"
-            ),
-        )
-        page = await context.new_page()
-
-        async def _capture_token(request):
-            nonlocal token
-            try:
-                if "api-mts.orbis.easytrader.ir" in request.url and not token:
-                    auth = request.headers.get("authorization")
-                    if auth and auth.lower().startswith("bearer "):
-                        # Same horizon rule as the interactive capture: a
-                        # token that dies before the run ends is not usable.
-                        if is_token_valid(auth, buffer_seconds=min_valid_seconds):
-                            token = auth
-            except Exception:
-                pass
-
-        page.on("request", lambda req: asyncio.create_task(_capture_token(req)))
-
-        try:
-            await page.goto("https://d.easytrader.ir/", wait_until="networkidle", timeout=30_000)
-        except PwTimeout:
-            print(f"[{account_idx}] Headless browser: page load timed out.")
-            await browser.close()
-            return None
-        except Exception as exc:
-            print(f"[{account_idx}] Headless browser: navigation error: {exc}")
-            await browser.close()
-            return None
-
-        # If already logged in the token may already be captured
-        if "Login" not in page.url:
-            print(f"[{account_idx}] Session appears active, waiting for API call...")
-            for _ in range(10):
-                if token:
-                    break
-                await asyncio.sleep(0.5)
-        else:
-            try:
-                await page.wait_for_selector("#user-name", timeout=10_000)
-                await page.wait_for_selector("#password", timeout=10_000)
-            except PwTimeout:
-                print(f"[{account_idx}] Headless browser: login form not found.")
-                await browser.close()
-                return None
-
-            # Detect CAPTCHA — cannot automate
-            captcha = await page.query_selector('input[name="Captcha"]')
-            if captcha:
-                print(f"[{account_idx}] Headless browser: CAPTCHA detected, cannot automate.")
-                await browser.close()
-                return None
-
-            await page.fill("#user-name", username)
-            await page.fill("#password", password)
-
-            try:
-                await page.click('button[type="submit"]')
-                # Wait for redirect back to d.easytrader.ir
-                await page.wait_for_url("https://d.easytrader.ir/**", timeout=30_000)
-                await page.wait_for_load_state("networkidle", timeout=15_000)
-            except PwTimeout:
-                print(f"[{account_idx}] Headless browser: login redirect timed out.")
-                await browser.close()
-                return None
-            except Exception as exc:
-                print(f"[{account_idx}] Headless browser: login error: {exc}")
-                await browser.close()
-                return None
-
-            # Give the SPA time to fire API calls
-            for _ in range(15):
-                if token:
-                    break
-                await asyncio.sleep(1)
-
-        # Read the session cookies before the context goes away: Queue Watch
-        # needs EASYTRADER_LS_COOKIE_<n> for the Lightstreamer feed.
         cookies = []
         try:
-            cookies = await context.cookies()
-        except Exception:
-            pass
+            context = await browser.new_context(
+                viewport={"width": 1280, "height": 800},
+            )
+            page = await context.new_page()
 
-        await browser.close()
+            async def _capture_token(request):
+                nonlocal token
+                try:
+                    if "api-mts.orbis.easytrader.ir" in request.url and not token:
+                        auth = request.headers.get("authorization")
+                        if auth and auth.lower().startswith("bearer "):
+                            # Same horizon rule as the interactive capture: a
+                            # token that dies before the run ends is not usable.
+                            if is_token_valid(auth, buffer_seconds=min_valid_seconds):
+                                token = auth
+                except Exception:
+                    pass
+
+            page.on("request", lambda req: asyncio.create_task(_capture_token(req)))
+
+            try:
+                await page.goto("https://d.easytrader.ir/", wait_until="networkidle", timeout=30_000)
+            except PwTimeout:
+                print(f"[{account_idx}] Headless browser: page load timed out.")
+                return None
+            except Exception as exc:
+                print(f"[{account_idx}] Headless browser: navigation error: {exc}")
+                return None
+
+            # A token captured while the portal loaded needs no form filling.
+            if not token:
+                try:
+                    await page.wait_for_selector("#user-name", timeout=10_000)
+                    await page.wait_for_selector("#password", timeout=10_000)
+                except PwTimeout:
+                    print(f"[{account_idx}] Headless browser: login form not found.")
+                    return None
+
+                # Detect CAPTCHA — cannot automate
+                captcha = await page.query_selector('input[name="Captcha"]')
+                if captcha:
+                    print(f"[{account_idx}] Headless browser: CAPTCHA detected, cannot automate.")
+                    return None
+
+                await page.fill("#user-name", username)
+                await page.fill("#password", password)
+
+                try:
+                    await page.click('button[type="submit"]')
+                    # Wait for redirect back to d.easytrader.ir
+                    await page.wait_for_url("https://d.easytrader.ir/**", timeout=30_000)
+                    await page.wait_for_load_state("networkidle", timeout=15_000)
+                except PwTimeout:
+                    print(f"[{account_idx}] Headless browser: login redirect timed out.")
+                    return None
+                except Exception as exc:
+                    print(f"[{account_idx}] Headless browser: login error: {exc}")
+                    return None
+
+                # Give the SPA time to fire API calls
+                for _ in range(15):
+                    if token:
+                        break
+                    await asyncio.sleep(1)
+
+            # Read the session cookies before the context goes away: Queue Watch
+            # needs EASYTRADER_LS_COOKIE_<n> for the Lightstreamer feed.
+            try:
+                cookies = await context.cookies()
+            except Exception:
+                pass
+        finally:
+            await browser.close()
 
     if token:
         print(f"[{account_idx}] Headless browser: token captured successfully.")
