@@ -38,6 +38,7 @@ class FakeClock:
         self._start = time.monotonic()
         self.offset = 0.0
         self.sleeps = []
+        self.before_sleep = None
 
     def monotonic(self):
         return self._start + self.offset
@@ -46,6 +47,8 @@ class FakeClock:
         return time.time()
 
     async def sleep(self, seconds=0):
+        if self.before_sleep is not None:
+            self.before_sleep()
         self.sleeps.append(seconds)
         self.offset += seconds
         await _real_sleep(0)
@@ -221,6 +224,17 @@ class FakePlaywrightHarness:
         package = types.ModuleType("playwright")
         package.async_api = module
         self._modules = {"playwright": package, "playwright.async_api": module}
+        self._target = auth_helper
+
+    def _playwright_modules(self, chromium):
+        playwright = FakePlaywright(self.browser)
+        playwright.chromium = chromium
+        module = types.ModuleType("playwright.async_api")
+        module.async_playwright = lambda: FakeAsyncPlaywright(playwright)
+        module.TimeoutError = FakeTimeout
+        package = types.ModuleType("playwright")
+        package.async_api = module
+        return {"playwright": package, "playwright.async_api": module}
 
     def __enter__(self):
         self._patches = [
@@ -236,6 +250,37 @@ class FakePlaywrightHarness:
         for patcher in reversed(self._patches):
             patcher.stop()
         return False
+
+
+class FakePersistentContext(FakeContext):
+    """The headed login's launch_persistent_context result."""
+
+    def __init__(self, page):
+        super().__init__(page, [])
+
+
+class FakePersistentChromium:
+    """Chromium whose launch_persistent_context returns a headed context."""
+
+    def __init__(self, context):
+        self._context = context
+
+    async def launch_persistent_context(self, **kwargs):
+        return self._context
+
+
+class FakeInteractiveHarness(FakePlaywrightHarness):
+    """Harness for the headed (interactive) login path."""
+
+    def __init__(self, persistent_context):
+        self.context = persistent_context
+        self.page = persistent_context.pages[0]
+        self.browser = FakeBrowser(persistent_context)
+        self.clock = FakeClock()
+        self._modules = self._playwright_modules(
+            FakePersistentChromium(persistent_context)
+        )
+        self._target = auth_helper
 
 class TestCredentials(AuthEnvTestCase):
     def test_account_1_prefers_suffixed_vars(self):
@@ -589,6 +634,45 @@ class TestHeadlessPollBudget(AuthEnvTestCase):
         self.assertIn("step=token_capture", out)
         self.assertIn("limit_ms=15000", out)
         self.assertRegex(out, r"elapsed_ms=1[45]\d{3}")
+
+
+class TestInteractiveWindowState(AuthEnvTestCase):
+    """`reached` must describe what happened before the context was closed.
+
+    get_token_via_browser read context.pages *after* await context.close(),
+    and closing empties the page list, so every real timeout reported
+    reached=window_closed even when the window was still open.
+    """
+
+    def _run(self, empty_pages=False):
+        page = FakePage(url="https://d.easytrader.ir/account/login")
+        persistent = FakePersistentContext(page)
+        captured = io.StringIO()
+        with FakeInteractiveHarness(persistent) as harness, \
+                contextlib.redirect_stdout(captured):
+            if empty_pages:
+                # The user shuts the window: the page list empties mid-wait.
+                harness.clock.before_sleep = lambda: setattr(persistent, "pages", [])
+            token = asyncio.run(
+                auth_helper.get_token_via_browser(1, min_valid_seconds=60)
+            )
+        return token, captured.getvalue(), harness
+
+    def test_reports_waiting_for_login_when_window_still_open(self):
+        token, out, harness = self._run()
+
+        self.assertIsNone(token)
+        self.assertIn("step=interactive_login", out)
+        self.assertIn("reached=waiting_for_login", out)
+        self.assertAlmostEqual(
+            harness.clock.slept_seconds, auth_helper.INTERACTIVE_LOGIN_WAIT, places=1,
+        )
+
+    def test_reports_window_closed_when_user_shuts_browser(self):
+        token, out, _ = self._run(empty_pages=True)
+
+        self.assertIsNone(token)
+        self.assertIn("reached=window_closed", out)
 
 
 if __name__ == "__main__":

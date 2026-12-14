@@ -275,11 +275,13 @@ async def get_token_via_browser(account_idx=1, min_valid_seconds=300):
 
         max_wait_seconds = INTERACTIVE_LOGIN_WAIT
         wait_started = time.monotonic()
-        
+        window_closed = False
+
         while not token and (time.monotonic() - wait_started) < max_wait_seconds:
             # Check if user closed the browser window manually
             if len(context.pages) == 0:
                 print("Browser window was closed by the user.")
+                window_closed = True
                 break
             await asyncio.sleep(0.5)
 
@@ -301,7 +303,7 @@ async def get_token_via_browser(account_idx=1, min_valid_seconds=300):
             _report_login_failure(
                 account_idx, "reason=timeout", "interactive_login",
                 INTERACTIVE_LOGIN_WAIT * 1000.0, wait_started,
-                "window_closed" if not context.pages else "waiting_for_login",
+                "window_closed" if window_closed else "waiting_for_login",
             )
             return None
 
