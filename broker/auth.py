@@ -459,6 +459,15 @@ async def get_token_via_headless_browser(
                 cookies = await context.cookies()
             except Exception:
                 pass
+        except Exception as exc:
+            # A changed or disabled control (fill, query_selector, load state)
+            # is not a Playwright timeout: report it and fall back to the
+            # interactive login instead of aborting the run.
+            _report_login_failure(
+                account_idx, "reason=unexpected_error", "unknown", 0,
+                started, reached, detail=f"{type(exc).__name__}: {exc}",
+            )
+            return None
         finally:
             await browser.close()
 
@@ -508,9 +517,16 @@ async def get_valid_token(account_idx=1, min_valid_seconds=300):
     # its own pair skips this step instead of borrowing account 1's login.
     credentials = _credentials(account_idx)
     if credentials:
-        token = await get_token_via_headless_browser(
-            account_idx, *credentials, min_valid_seconds=min_valid_seconds,
-        )
+        try:
+            token = await get_token_via_headless_browser(
+                account_idx, *credentials, min_valid_seconds=min_valid_seconds,
+            )
+        except Exception as exc:
+            # get_token_via_headless_browser reports its own failures and
+            # returns None; anything escaping it (a missing browser binary,
+            # a Playwright import error) must still fall back, not abort.
+            print(f"[{account_idx}] Headless login error ({exc}); falling back to interactive login.")
+            token = None
         if token and is_token_valid(token, buffer_seconds=min_valid_seconds):
             save_token_to_env(token, account_idx)
             print(f"[{account_idx}] Saved new token from headless browser login.")

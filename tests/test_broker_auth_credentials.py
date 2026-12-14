@@ -675,5 +675,59 @@ class TestInteractiveWindowState(AuthEnvTestCase):
         self.assertIn("reached=window_closed", out)
 
 
+class TestHeadlessUnexpectedErrors(AuthEnvTestCase):
+    """A changed or disabled control must fall back, never crash the run.
+
+    Everything except the explicit Playwright timeouts escaped: the headless
+    body has only try/finally, and get_valid_token does not guard the call.
+    """
+
+    def _run(self, **page_kwargs):
+        page = FakePage(**page_kwargs)
+        captured = io.StringIO()
+        with FakePlaywrightHarness(page), contextlib.redirect_stdout(captured), \
+                mock.patch.object(auth_helper, "save_token_to_env"):
+            token = asyncio.run(
+                auth_helper.get_token_via_headless_browser(
+                    1, "u", "p", min_valid_seconds=60,
+                )
+            )
+        return token, captured.getvalue()
+
+    def test_form_fill_error_is_reported_not_raised(self):
+        token, out = self._run(error={"fill:#user-name": True})
+
+        self.assertIsNone(token)
+        self.assertIn("reason=unexpected_error", out)
+        self.assertIn("RuntimeError", out)
+        self.assertIn("fill:#user-name", out)
+
+    def test_captcha_probe_error_is_reported_not_raised(self):
+        token, out = self._run(error={"query_selector": True})
+
+        self.assertIsNone(token)
+        self.assertIn("reason=unexpected_error", out)
+
+    def test_load_state_error_is_reported_not_raised(self):
+        token, out = self._run(error={"wait_for_load_state": True})
+
+        self.assertIsNone(token)
+        self.assertIn("reason=unexpected_error", out)
+
+    def test_get_valid_token_falls_back_when_headless_raises(self):
+        self.set_env(EASYTRADER_USERNAME="u1", EASYTRADER_PASSWORD="p1")
+        fresh = bearer(make_jwt(7200))
+        with mock.patch.object(
+            auth_helper, "get_token_via_headless_browser",
+            mock.AsyncMock(side_effect=RuntimeError("browser exploded")),
+        ), mock.patch.object(
+            auth_helper, "get_token_via_browser", mock.AsyncMock(return_value=fresh),
+        ) as browser, mock.patch.object(auth_helper, "save_token_to_env"):
+            token = asyncio.run(auth_helper.get_valid_token(1, min_valid_seconds=60))
+
+        browser.assert_awaited_once()
+        self.assertEqual(token, fresh)
+
+
 if __name__ == "__main__":
     unittest.main()
