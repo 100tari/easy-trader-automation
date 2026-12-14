@@ -777,5 +777,59 @@ class TestRedirectSettleKeepsToken(AuthEnvTestCase):
         self.assertLess(harness.clock.slept_seconds, 1.0)
 
 
+class TestLoginErrorBranches(AuthEnvTestCase):
+    """The branches the reviewer named as untested, plus the main happy path."""
+
+    def _run(self, **page_kwargs):
+        page = FakePage(**page_kwargs)
+        captured = io.StringIO()
+        with FakePlaywrightHarness(page) as harness, \
+                contextlib.redirect_stdout(captured), \
+                mock.patch.object(auth_helper, "save_cookie_to_env") as save_cookie:
+            token = asyncio.run(
+                auth_helper.get_token_via_headless_browser(
+                    1, "u", "p", min_valid_seconds=60,
+                )
+            )
+        return token, captured.getvalue(), harness, save_cookie
+
+    def test_reports_navigation_error_source(self):
+        token, out, _, _ = self._run(error={"goto": True})
+
+        self.assertIsNone(token)
+        self.assertIn("reason=navigation_error", out)
+        self.assertIn("step=page_load", out)
+        self.assertIn("detail=goto exploded", out)
+
+    def test_reports_login_error_source(self):
+        token, out, _, _ = self._run(error={"wait_for_url": True})
+
+        self.assertIsNone(token)
+        self.assertIn("reason=login_error", out)
+        self.assertIn("step=login_redirect", out)
+
+    def test_form_fill_then_submit_captures_token_end_to_end(self):
+        """The main path: fill, submit, capture during redirect, save cookie."""
+        token_value = bearer(make_jwt(7200))
+        page = FakePage(token=token_value, token_after="click")
+        ls_cookie = {"name": "SESSION", "value": "x", "domain": ".easytrader.ir"}
+        captured = io.StringIO()
+        with FakePlaywrightHarness(page, cookies=[ls_cookie]) as harness, \
+                contextlib.redirect_stdout(captured), \
+                mock.patch.object(auth_helper, "save_cookie_to_env") as save_cookie:
+            token = asyncio.run(
+                auth_helper.get_token_via_headless_browser(
+                    1, "u", "p", min_valid_seconds=60,
+                )
+            )
+
+        self.assertEqual(token, token_value)
+        self.assertTrue(page.submit_clicked)
+        self.assertEqual(page.filled["#user-name"], "u")
+        self.assertEqual(page.filled["#password"], "p")
+        save_cookie.assert_called_once_with("SESSION=x", 1)
+        self.assertIn("result=ok", captured.getvalue())
+
+
 if __name__ == "__main__":
     unittest.main()
