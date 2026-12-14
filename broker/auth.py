@@ -433,17 +433,23 @@ async def get_token_via_headless_browser(
                     return None
                 reached = "redirected"
 
-                step_started = time.monotonic()
-                try:
-                    await page.wait_for_load_state(
-                        "networkidle", timeout=HEADLESS_TIMEOUTS_MS["redirect_settle"],
-                    )
-                except PwTimeout:
-                    _report_login_failure(
-                        account_idx, "reason=timeout", "redirect_settle",
-                        HEADLESS_TIMEOUTS_MS["redirect_settle"], step_started, reached,
-                    )
-                    return None
+                # A SPA that keeps polling or holds a WebSocket open may never
+                # reach networkidle. If the token already arrived during the
+                # redirect there is nothing to settle for, so don't wait.
+                if not token:
+                    step_started = time.monotonic()
+                    try:
+                        await page.wait_for_load_state(
+                            "networkidle", timeout=HEADLESS_TIMEOUTS_MS["redirect_settle"],
+                        )
+                    except PwTimeout:
+                        # The token may have arrived while settling.
+                        if not token:
+                            _report_login_failure(
+                                account_idx, "reason=timeout", "redirect_settle",
+                                HEADLESS_TIMEOUTS_MS["redirect_settle"], step_started, reached,
+                            )
+                            return None
 
                 # Give the SPA time to fire API calls. The budget is in
                 # milliseconds; poll against a monotonic deadline so the loop

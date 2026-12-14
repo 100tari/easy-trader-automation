@@ -94,6 +94,7 @@ class FakePage:
         self.filled = {}
         self.goto_kwargs = None
         self.submit_clicked = False
+        self.load_state_calls = 0
 
     def _maybe_fail(self, step):
         if step in self._fail:
@@ -153,6 +154,13 @@ class FakePage:
         await self._fire_pending()
 
     async def wait_for_load_state(self, state, **kwargs):
+        self.load_state_calls += 1
+        if self._token_after == "settle" and self._token:
+            # The token arrives while we are waiting for the page to settle.
+            self._pending = FakeRequest(
+                API_URL, {"authorization": self._token},
+            )
+            await self._fire_pending()
         self._maybe_fail("wait_for_load_state")
         self._maybe_error("wait_for_load_state")
 
@@ -727,6 +735,46 @@ class TestHeadlessUnexpectedErrors(AuthEnvTestCase):
 
         browser.assert_awaited_once()
         self.assertEqual(token, fresh)
+
+
+class TestRedirectSettleKeepsToken(AuthEnvTestCase):
+    """A token captured during redirect must survive a networkidle timeout.
+
+    The SPA can keep polling/WebSockets open, so 'networkidle' may never
+    arrive; that is not a login failure and must not discard a valid token.
+    """
+
+    def test_keeps_token_that_arrives_while_settle_times_out(self):
+        token_value = bearer(make_jwt(7200))
+        page = FakePage(token=token_value, token_after="settle",
+                        fail={"wait_for_load_state": True})
+        with FakePlaywrightHarness(page), \
+                contextlib.redirect_stdout(io.StringIO()):
+            token = asyncio.run(
+                auth_helper.get_token_via_headless_browser(
+                    1, "u", "p", min_valid_seconds=60,
+                )
+            )
+
+        self.assertEqual(page.load_state_calls, 1)
+        self.assertEqual(token, token_value)
+
+    def test_skips_settle_wait_when_token_already_captured(self):
+        token_value = bearer(make_jwt(7200))
+        page = FakePage(token=token_value, token_after="click")
+        with FakePlaywrightHarness(page) as harness, \
+                mock.patch.object(auth_helper, "save_token_to_env"), \
+                contextlib.redirect_stdout(io.StringIO()):
+            token = asyncio.run(
+                auth_helper.get_token_via_headless_browser(
+                    1, "u", "p", min_valid_seconds=60,
+                )
+            )
+
+        self.assertEqual(token, token_value)
+        # No point settling, or polling, for a token that already arrived.
+        self.assertEqual(page.load_state_calls, 0)
+        self.assertLess(harness.clock.slept_seconds, 1.0)
 
 
 if __name__ == "__main__":
