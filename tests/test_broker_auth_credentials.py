@@ -26,6 +26,35 @@ async def fast_sleep(_seconds=0):
     await _real_sleep(0)
 
 
+class FakeClock:
+    """Monotonic clock the harness controls; each sleep advances it.
+
+    A deadline-based poll loop needs time to move, but the real clock does
+    not move while sleeps are collapsed, so the loop would spin forever.
+    ``time()`` stays real so JWT expiry checks keep working.
+    """
+
+    def __init__(self):
+        self._start = time.monotonic()
+        self.offset = 0.0
+        self.sleeps = []
+
+    def monotonic(self):
+        return self._start + self.offset
+
+    def time(self):
+        return time.time()
+
+    async def sleep(self, seconds=0):
+        self.sleeps.append(seconds)
+        self.offset += seconds
+        await _real_sleep(0)
+
+    @property
+    def slept_seconds(self):
+        return sum(self.sleeps)
+
+
 class FakeTimeout(Exception):
     pass
 
@@ -46,20 +75,31 @@ def bearer(jwt: str) -> str:
 
 
 class FakePage:
-    def __init__(self, token=None, captcha=False, url=LOGIN_URL, fail=None):
+    def __init__(self, token=None, captcha=False, url=LOGIN_URL, fail=None,
+                 error=None, token_after="goto"):
         self.url = url
         self._handlers = []
+        self._token = token
+        self._token_after = token_after
         self._pending = (
-            FakeRequest(API_URL, {"authorization": token}) if token else None
+            FakeRequest(API_URL, {"authorization": token})
+            if token and token_after == "goto" else None
         )
         self._captcha = captcha
         self._fail = fail or {}
+        self._error = error or {}
         self.filled = {}
         self.goto_kwargs = None
+        self.submit_clicked = False
 
     def _maybe_fail(self, step):
         if step in self._fail:
             raise FakeTimeout(f"{step} timed out")
+
+    def _maybe_error(self, step):
+        """Raise a non-timeout Playwright error (changed/disabled control)."""
+        if step in self._error:
+            raise RuntimeError(f"{step} exploded")
 
     def on(self, event, callback):
         if event == "request":
@@ -76,32 +116,49 @@ class FakePage:
     async def goto(self, url, **kwargs):
         self.goto_kwargs = kwargs
         self._maybe_fail("goto")
+        self._maybe_error("goto")
         await self._fire_pending()
 
     async def wait_for_selector(self, selector, **kwargs):
         self._maybe_fail(f"selector:{selector}")
+        self._maybe_error(f"selector:{selector}")
         return object()
 
     async def query_selector(self, selector):
+        self._maybe_fail("query_selector")
+        self._maybe_error("query_selector")
         return object() if self._captcha else None
 
     async def fill(self, selector, value):
+        self._maybe_fail(f"fill:{selector}")
+        self._maybe_error(f"fill:{selector}")
         self.filled[selector] = value
 
     async def click(self, selector, **kwargs):
-        pass
+        self._maybe_fail("click")
+        self._maybe_error("click")
+        self.submit_clicked = True
+        if self._token_after == "click" and self._token:
+            # The SPA fires its first authenticated call while redirecting.
+            self._pending = FakeRequest(
+                API_URL, {"authorization": self._token},
+            )
 
     async def wait_for_url(self, url, **kwargs):
         self._maybe_fail("wait_for_url")
+        self._maybe_error("wait_for_url")
+        await self._fire_pending()
 
     async def wait_for_load_state(self, state, **kwargs):
         self._maybe_fail("wait_for_load_state")
+        self._maybe_error("wait_for_load_state")
 
 
 class FakeContext:
     def __init__(self, page, cookies):
         self._page = page
         self._cookies = list(cookies)
+        self.pages = [page]
         self.closed = False
 
     async def new_page(self):
@@ -112,6 +169,7 @@ class FakeContext:
 
     async def close(self):
         self.closed = True
+        self.pages = []
 
 
 class FakeBrowser:
@@ -155,6 +213,7 @@ class FakePlaywrightHarness:
         self.page = page
         self.context = FakeContext(page, cookies)
         self.browser = FakeBrowser(self.context)
+        self.clock = FakeClock()
         playwright = FakePlaywright(self.browser)
         module = types.ModuleType("playwright.async_api")
         module.async_playwright = lambda: FakeAsyncPlaywright(playwright)
@@ -166,7 +225,8 @@ class FakePlaywrightHarness:
     def __enter__(self):
         self._patches = [
             mock.patch.dict(sys.modules, self._modules),
-            mock.patch("asyncio.sleep", fast_sleep),
+            mock.patch("asyncio.sleep", self.clock.sleep),
+            mock.patch.object(auth_helper, "time", self.clock),
         ]
         for patcher in self._patches:
             patcher.start()
@@ -176,7 +236,6 @@ class FakePlaywrightHarness:
         for patcher in reversed(self._patches):
             patcher.stop()
         return False
-
 
 class TestCredentials(AuthEnvTestCase):
     def test_account_1_prefers_suffixed_vars(self):
