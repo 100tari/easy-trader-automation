@@ -547,5 +547,49 @@ class TestInteractiveTimeoutReporting(AuthEnvTestCase):
         self.assertIn("limit_ms=180000", out)
 
 
+class TestHeadlessPollBudget(AuthEnvTestCase):
+    """The capture poll is a wall-clock budget, not a sleep count.
+
+    HEADLESS_TIMEOUTS is in milliseconds; treating 15_000 as a number of 1s
+    sleeps makes a headless login with no token hang for ~4.2 hours before
+    falling back instead of 15 seconds.
+    """
+
+    def test_poll_reads_the_budget_as_seconds(self):
+        self.assertLessEqual(auth_helper.HEADLESS_TIMEOUTS_MS["token_capture"], 60_000)
+
+    def test_poll_stops_after_the_budget_not_after_15000_sleeps(self):
+        page = FakePage()  # form fills and submits, but no token ever arrives
+        with FakePlaywrightHarness(page) as harness, \
+                mock.patch.object(auth_helper, "save_token_to_env"):
+            token = asyncio.run(
+                auth_helper.get_token_via_headless_browser(
+                    1, "u", "p", min_valid_seconds=60,
+                )
+            )
+
+        budget = auth_helper.HEADLESS_TIMEOUTS_MS["token_capture"] / 1000.0
+        self.assertIsNone(token)
+        self.assertLessEqual(len(harness.clock.sleeps), budget * 4 + 1)
+        self.assertAlmostEqual(harness.clock.slept_seconds, budget, places=6)
+
+    def test_timeout_report_matches_the_time_actually_waited(self):
+        page = FakePage()
+        captured = io.StringIO()
+        with FakePlaywrightHarness(page) as harness, \
+                contextlib.redirect_stdout(captured), \
+                mock.patch.object(auth_helper, "save_token_to_env"):
+            asyncio.run(
+                auth_helper.get_token_via_headless_browser(
+                    1, "u", "p", min_valid_seconds=60,
+                )
+            )
+
+        out = captured.getvalue()
+        self.assertIn("step=token_capture", out)
+        self.assertIn("limit_ms=15000", out)
+        self.assertRegex(out, r"elapsed_ms=1[45]\d{3}")
+
+
 if __name__ == "__main__":
     unittest.main()

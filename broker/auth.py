@@ -169,15 +169,18 @@ def save_cookie_to_env(cookie_str, account_idx=1):
     _persist_env_lines(env_lines)
     os.environ[key_name] = cookie_str
 
-# Per-step limits for the automated (headless) login. Kept in one place so a
-# timeout message can name the exact number it waited for.
-HEADLESS_TIMEOUTS = {
+# Per-step limits for the automated (headless) login, in milliseconds. Kept
+# in one place, with the unit in the name, so a timeout message can name the
+# exact number it waited for and no caller can pass the value to a sleep()
+# that expects seconds.
+HEADLESS_TIMEOUTS_MS = {
     "page_load": 30_000,
     "login_form": 10_000,
     "login_redirect": 30_000,
     "redirect_settle": 15_000,
     "token_capture": 15_000,
 }
+TOKEN_POLL_INTERVAL_S = 0.25
 INTERACTIVE_LOGIN_WAIT = 180  # seconds a human gets to finish the login form
 
 
@@ -360,18 +363,18 @@ async def get_token_via_headless_browser(
                 await page.goto(
                     "https://d.easytrader.ir/",
                     wait_until="networkidle",
-                    timeout=HEADLESS_TIMEOUTS["page_load"],
+                    timeout=HEADLESS_TIMEOUTS_MS["page_load"],
                 )
             except PwTimeout:
                 _report_login_failure(
                     account_idx, "reason=timeout", "page_load",
-                    HEADLESS_TIMEOUTS["page_load"], step_started, reached,
+                    HEADLESS_TIMEOUTS_MS["page_load"], step_started, reached,
                 )
                 return None
             except Exception as exc:
                 _report_login_failure(
                     account_idx, "reason=navigation_error", "page_load",
-                    HEADLESS_TIMEOUTS["page_load"], step_started, reached, detail=str(exc),
+                    HEADLESS_TIMEOUTS_MS["page_load"], step_started, reached, detail=str(exc),
                 )
                 return None
             reached = "portal_loaded"
@@ -382,12 +385,12 @@ async def get_token_via_headless_browser(
                 for selector in ("#user-name", "#password"):
                     try:
                         await page.wait_for_selector(
-                            selector, timeout=HEADLESS_TIMEOUTS["login_form"],
+                            selector, timeout=HEADLESS_TIMEOUTS_MS["login_form"],
                         )
                     except PwTimeout:
                         _report_login_failure(
                             account_idx, "reason=timeout", "login_form",
-                            HEADLESS_TIMEOUTS["login_form"], step_started, reached,
+                            HEADLESS_TIMEOUTS_MS["login_form"], step_started, reached,
                             detail=f"selector={selector}",
                         )
                         return None
@@ -411,18 +414,18 @@ async def get_token_via_headless_browser(
                     # Wait for redirect back to d.easytrader.ir
                     await page.wait_for_url(
                         "https://d.easytrader.ir/**",
-                        timeout=HEADLESS_TIMEOUTS["login_redirect"],
+                        timeout=HEADLESS_TIMEOUTS_MS["login_redirect"],
                     )
                 except PwTimeout:
                     _report_login_failure(
                         account_idx, "reason=timeout", "login_redirect",
-                        HEADLESS_TIMEOUTS["login_redirect"], step_started, reached,
+                        HEADLESS_TIMEOUTS_MS["login_redirect"], step_started, reached,
                     )
                     return None
                 except Exception as exc:
                     _report_login_failure(
                         account_idx, "reason=login_error", "login_redirect",
-                        HEADLESS_TIMEOUTS["login_redirect"], step_started, reached,
+                        HEADLESS_TIMEOUTS_MS["login_redirect"], step_started, reached,
                         detail=str(exc),
                     )
                     return None
@@ -431,21 +434,22 @@ async def get_token_via_headless_browser(
                 step_started = time.monotonic()
                 try:
                     await page.wait_for_load_state(
-                        "networkidle", timeout=HEADLESS_TIMEOUTS["redirect_settle"],
+                        "networkidle", timeout=HEADLESS_TIMEOUTS_MS["redirect_settle"],
                     )
                 except PwTimeout:
                     _report_login_failure(
                         account_idx, "reason=timeout", "redirect_settle",
-                        HEADLESS_TIMEOUTS["redirect_settle"], step_started, reached,
+                        HEADLESS_TIMEOUTS_MS["redirect_settle"], step_started, reached,
                     )
                     return None
 
-                # Give the SPA time to fire API calls
+                # Give the SPA time to fire API calls. The budget is in
+                # milliseconds; poll against a monotonic deadline so the loop
+                # waits 15s, never one iteration per millisecond.
                 step_started = time.monotonic()
-                for _ in range(int(HEADLESS_TIMEOUTS["token_capture"])):
-                    if token:
-                        break
-                    await asyncio.sleep(1)
+                deadline = step_started + HEADLESS_TIMEOUTS_MS["token_capture"] / 1000.0
+                while not token and time.monotonic() < deadline:
+                    await asyncio.sleep(TOKEN_POLL_INTERVAL_S)
 
             # Read the session cookies before the context goes away: Queue Watch
             # needs EASYTRADER_LS_COOKIE_<n> for the Lightstreamer feed.
@@ -467,7 +471,7 @@ async def get_token_via_headless_browser(
     else:
         _report_login_failure(
             account_idx, "reason=timeout", "token_capture",
-            HEADLESS_TIMEOUTS["token_capture"], step_started, reached,
+            HEADLESS_TIMEOUTS_MS["token_capture"], step_started, reached,
         )
     return token
 
